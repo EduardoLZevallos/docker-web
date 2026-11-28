@@ -110,7 +110,7 @@ the same start time. The Playwright preview records its process group; the
 harness stops that exact group after normal completion, failure, timeout, or
 SIGINT/SIGTERM so an interrupted run leaves no preview server behind.
 
-The 22 browser tests cover:
+The browser suite covers:
 
 - 2, 3, and 4 container networks with exactly nine inspected edges.
 - Unattached networks, multi-homed containers, created/exited containers, and
@@ -135,14 +135,23 @@ The 22 browser tests cover:
   same backend and containers.
 - An initial DinD outage where the UI shows no topology or fake fallback data
   and then recovers the real fixtures already present in Docker.
+- A newly started container on Docker's default bridge, discovered through the
+  live network without an explicit network attachment option.
+- Containers sharing a network namespace, verifying that Docker attachment
+  metadata does not invent a second graph membership.
 - A paused backend during a pending refresh: the refresh control stays disabled,
   repeated clicks do not send duplicate API requests, and the pending cycle
   completes after the backend resumes.
 - A backend outage lasting beyond the 10-second request timeout that retains
   the stale topology with real configuration and topology errors, then recovers
   through automatic polling after the same backend resumes.
-- Theme persistence across reload, keyboard list selection, keyboard fit, and a
-  narrow responsive layout with no horizontal overflow.
+- Theme persistence across reload, keyboard list selection and fit, explicit
+  keyboard/pointer zoom controls (centered, bounded, and selection-preserving),
+  pointer-centered wheel zoom, and a narrow responsive layout with no
+  horizontal overflow.
+- Dense membership topology with unattached and multi-homed containers,
+  membership filtering, and preservation of a user's panned viewport through
+  automatic polling.
 
 ## Last validated result
 
@@ -177,16 +186,24 @@ There is no unit-test script and no CRA test scaffold.
 - A configuration failure is shown with retry controls and uses the light theme plus the 30-second fallback interval unless the user has a saved theme override.
 - Theme priority is the saved user override (`localStorage` key `docker-web-theme`) followed by the backend default. Toggling the theme updates Cytoscape styles without recreating the graph.
 - The graph contains every container and network from the topology response. It renders only the supplied edges, so inactive containers remain isolated and unattached networks remain visible. Edges are labeled as Docker network membership, not traffic or reachability.
-- Graph labels use compact display names for long generated Docker names; list and details views keep the full Docker names and IDs.
+- Docker-blue pills represent containers and muted olive boxes represent networks. Compact monospace labels wrap inside each node; list and details views keep the full Docker names and IDs.
+- Selecting a node highlights its entire connected group in the visible graph, including other networks linked by a shared container. The details panel shows the selected node. Highlighted links represent Docker membership, not traffic or reachability.
+- The graph fits itself once the canvas has room to render and follows size changes until you pan or zoom. Scroll over the graph to zoom around the pointer, or drag to pan. Use the magnifying-glass buttons for centered zoom steps and Fit graph to frame all nodes again. Zoom is bounded from 0.1× to 4×.
 - Search trims the query and matches container names and raw Docker statuses case-insensitively. Matching containers are shown with their edge-connected networks and the induced supplied edges.
-- The network filter matches containers by supplied membership edges to the selected full network ID. It is container-oriented: a selected empty network is still shown as an isolated node. The published-binding filter includes only running or paused containers with at least one Docker-reported non-null host port. Both filters compose with search by intersection.
+- The network filter matches containers by supplied membership edges to the selected full network ID. It is container-oriented: a selected empty network is still shown as an isolated node. The published host ports filter includes only running or paused containers with at least one Docker-reported non-null host port; its preview counts matching containers in the current search/network scope even while unchecked. Both filters compose with search by intersection.
 - Network details show the full stable network ID, the legacy subnet, and every structured IPAM CIDR. Container details show separate IPv4/IPv6 attachment addresses, retained legacy addresses, and membership-edge status.
 - Host port bindings are labeled `unknown`, `wildcard` (`0.0.0.0` or `::`), `loopback` (IPv4 `127/8` or `::1`), or `specific`. IPv6 host addresses use bracket formatting. Running/paused host bindings are counted as Docker-reported current bindings, never as proof of a listening service or reachability. Inactive containers show retained metadata and zero current bindings.
 - The topology decoder accepts older responses that omit additive fields (`state`, `host_ip`, attachment `network_id`/`ipv4_address`/`ipv6_address`, and network `ipam_configs`) and validates their types whenever they are present.
 
 ## E2E graph bridge
 
-Set `VITE_E2E=true` when starting the dev server or building the app to install a read-only bridge. It is absent otherwise.
+Set `VITE_E2E=true` when starting the dev server or building the app to install
+a read-only bridge. It is absent otherwise. The bridge is installed alongside
+the Cytoscape instance, reports `ready: false` until the first topology
+projection is applied (including an empty projection), and is removed when the
+graph is destroyed. Its global `window.__DOCKER_WEB_GRAPH__` name is shared by
+the app and browser-test helpers; it exposes snapshots only and provides no
+mutation methods.
 
 ```sh
 VITE_E2E=true BACKEND_URL=http://127.0.0.1:8080 npm run dev
@@ -245,7 +262,7 @@ The main test IDs are:
 - Search: `search-input`, `search-clear`, `search-summary`
 - Filters: `filter-toolbar`, `network-filter`, `network-filter-id`, `published-filter`, `filter-reset`
 - Theme: `theme-toggle`
-- Graph: `topology-graph`, `fit-graph-button`, `graph-membership-note`, `search-no-results`, `topology-graph-empty`, `topology-graph-loading`
+- Graph: `topology-graph`, `fit-graph-button`, `zoom-in-button`, `zoom-out-button`, `graph-membership-note`, `search-no-results`, `topology-graph-empty`, `topology-graph-loading`
 - Lists: `topology-list`, `topology-list-containers`, `topology-list-networks`, `node-select-container-<raw-id>`, `node-select-network-<raw-id>`, `container-list-empty`, `network-list-empty`
 - Details: `details-panel`, `details-empty`, `details-container`, `details-container-id`, `details-container-image`, `details-container-state`, `details-container-status`, `details-container-created`, `details-container-ports`, `details-container-port-<index>`, `details-container-binding-count`, `details-container-binding-state`, `details-container-networks`, `details-container-network-<name>`, `details-container-network-id-<name>`, `details-container-network-ipv4-<name>`, `details-container-network-ipv6-<name>`, `details-container-network-legacy-<name>`, `details-container-network-mac-<name>`, `details-container-network-membership-<name>`, `details-container-membership-note`, `details-network`, `details-network-id`, `details-network-driver`, `details-network-scope`, `details-network-subnet`, `details-network-cidrs`, `details-network-cidr-<index>`, `details-network-internal`, `details-network-members`, `details-network-member-<raw-container-id>`, `details-network-member-empty`, `details-network-membership-note`
 - Counts: `count-total-containers`, `count-visible-containers`, `count-total-networks`, `count-visible-networks`

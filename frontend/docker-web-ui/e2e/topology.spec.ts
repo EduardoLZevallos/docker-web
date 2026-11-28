@@ -2,14 +2,12 @@ import { expect, test } from './support/test';
 import {
   expectedAttachments,
   expectedContainer,
-  expectedEdgeInternalIds,
+  expectedGraphEdgeInternalIds,
   expectedGraphLabel,
-  expectedHighlightedNetworkNodes,
-  expectedHighlightedNodes,
   expectedNetwork,
   expectedNetworkCidrs,
-  expectedNetworkEdgeInternalIds,
   expectedPortBindings,
+  graphEdgeInternalId,
 } from './support/fixtures';
 import {
   clickGraphBackground,
@@ -84,56 +82,59 @@ test.describe('real Docker topology rendered through the real backend', () => {
     }
   });
 
-  test('keeps an unattached network visible and connects a multi-homed container to both networks', async ({
+  test('graph_selection_shared_container_highlights_the_connected_networks_and_their_members', async ({
     page,
     docker,
   }) => {
-    const shared = await docker.createNetwork('shared');
-    const extra = await docker.createNetwork('extra');
+    // GIVEN backend and frontend networks joined by one shared container,
+    // alongside a separate connected group and an empty network.
+    const backend = await docker.createNetwork('backend');
+    const frontend = await docker.createNetwork('frontend');
+    const separate = await docker.createNetwork('separate');
     const idle = await docker.createNetwork('unattached', { internal: true });
-
-    const single = await docker.createContainer('single-homed', {
-      networks: [shared.name],
+    const frontendOnly = await docker.createContainer('frontend-only', {
+      networks: [frontend.name],
     });
-    const multi = await docker.createContainer('multi-homed', {
-      networks: [shared.name, extra.name],
+    const shared = await docker.createContainer('shared-service', {
+      networks: [backend.name, frontend.name],
     });
+    await docker.createContainer('separate-service', { networks: [separate.name] });
 
     const expected = docker.expectedTopology();
-    expect(expected.edges).toHaveLength(3);
-    expect(
-      expected.edges.some((edge) => edge.startsWith(`${multi.id}->`)),
-    ).toBe(true);
-    expect(
-      expected.edges.some(
-        (edge) =>
-          edge.includes(idle.id) ||
-          edge.startsWith(`${idle.id}->`) ||
-          edge.endsWith(`->${idle.id}`),
-      ),
-    ).toBe(false);
+    const highlighted = [backend.id, shared.id, frontend.id, frontendOnly.id];
+    const highlightedEdges = [
+      { containerId: shared.id, networkId: backend.id },
+      { containerId: shared.id, networkId: frontend.id },
+      { containerId: frontendOnly.id, networkId: frontend.id },
+    ].map((edge) => graphEdgeInternalId(expected, edge));
 
-    let snapshot = await openApp(page);
-    snapshot = await expectGraph(page, expected);
+    await openApp(page);
+    const snapshot = await expectGraph(page, expected);
 
-    const idleNode = graphNode(snapshot, idle.id);
-    expect(idleNode.kind).toBe('network');
-    expect(
-      snapshot.edges.some((edge) => edge.rawTargetId === idle.id),
-    ).toBe(false);
-    expect(idleNode.classes).not.toContain('selected');
+    // WHEN the backend network is clicked on the graph
+    await clickGraphNode(page, graphNode(snapshot, backend.id));
 
-    await clickGraphNode(page, graphNode(snapshot, multi.id));
+    // THEN the frontend network and its member are highlighted through the
+    // shared container. The unrelated group is excluded and details stay on backend.
     await expectSelection(page, {
-      selected: [multi.id],
-      highlighted: expectedHighlightedNodes(expected, multi.id),
-      highlightedEdges: expectedEdgeInternalIds(expected, multi.id),
+      selected: [backend.id],
+      highlighted,
+      highlightedEdges,
+    });
+    await expect(page.getByTestId('details-network-id')).toHaveText(backend.id);
+    await expect(page.getByTestId(`details-network-member-${shared.id}`)).toBeVisible();
+    await expect(page.getByTestId(`details-network-member-${frontendOnly.id}`)).toHaveCount(0);
+
+    await clickGraphNode(page, graphNode(snapshot, shared.id));
+    await expectSelection(page, {
+      selected: [shared.id],
+      highlighted,
+      highlightedEdges,
     });
 
-    const multiDetails = detailsPanel(page);
-    await expect(multiDetails).toContainText(multi.name);
+    await expect(detailsPanel(page)).toContainText(shared.name);
     for (const attachment of expectedAttachments(
-      expectedContainer(expected, multi.id),
+      expectedContainer(expected, shared.id),
       expected.networks,
     )) {
       await expect(
@@ -149,13 +150,29 @@ test.describe('real Docker topology rendered through the real backend', () => {
       ).toHaveText(`IPv6: ${attachment.ipv6Address || '—'}`);
     }
 
+    // WHEN a search hides the shared container with the frontend still selected
+    await listButton(page, 'network', frontend.id).click();
+    await page.getByTestId('search-input').fill('frontend-only');
+    await expectSelection(page, {
+      selected: [frontend.id],
+      highlighted: [frontend.id, frontendOnly.id],
+      highlightedEdges: [graphEdgeInternalId(expected, {
+        containerId: frontendOnly.id,
+        networkId: frontend.id,
+      })],
+    });
+
+    // THEN clearing the filter restores the graph, and an isolated selection
+    // highlights only itself.
+    await page.getByTestId('search-clear').click();
+    await expectGraph(page, expected);
+    await expectSelection(page, { selected: [frontend.id], highlighted, highlightedEdges });
     await listButton(page, 'network', idle.id).click();
     await expectSelection(page, {
       selected: [idle.id],
       highlighted: [idle.id],
       highlightedEdges: [],
     });
-    const idleDetails = detailsPanel(page);
     await expect(page.getByTestId('details-network-id')).toHaveText(idle.id);
     await expect(page.getByTestId('details-network-internal')).toHaveText(
       'Yes',
@@ -163,8 +180,64 @@ test.describe('real Docker topology rendered through the real backend', () => {
     await expect(
       page.getByTestId('details-network-member-empty'),
     ).toBeVisible();
+  });
 
-    expect(single.id).not.toBe(multi.id);
+  test('container_network_mode_running_without_own_attachment_excludes_peer_bridge_edge', async ({
+    page,
+    docker,
+  }) => {
+    // GIVEN a running peer on Docker's default built-in bridge and a running
+    // companion that shares the peer network namespace without its own attachment
+    const peer = await docker.createContainer('network-mode-peer');
+    const companion = await docker.createContainer('network-mode-companion', {
+      networks: [`container:${peer.id}`],
+    });
+    const bridge = docker.inspectNetwork('bridge');
+    expect(bridge.Name).toBe('bridge');
+
+    const expected = docker.expectedTopology();
+    const peerExpected = expectedContainer(expected, peer.id);
+    const companionExpected = expectedContainer(expected, companion.id);
+    expect(peerExpected.inspect.State?.Status).toBe('running');
+    expect(companionExpected.inspect.State?.Status).toBe('running');
+    expect(companionExpected.inspect.HostConfig?.NetworkMode).toBe(
+      `container:${peer.id}`,
+    );
+    expect(companionExpected.inspect.NetworkSettings?.Networks ?? {}).toEqual(
+      {},
+    );
+    expect(expectedAttachments(companionExpected, expected.networks)).toEqual(
+      [],
+    );
+    expect(
+      expectedAttachments(peerExpected, expected.networks).map((attachment) => ({
+        name: attachment.name,
+        networkId: attachment.networkId,
+      })),
+    ).toEqual([{ name: 'bridge', networkId: bridge.Id }]);
+    expect(expected.edges).toEqual([`${peer.id}->${bridge.Id}`]);
+
+    // WHEN the app renders the topology derived from real Docker inspect data
+    await openApp(page);
+    const snapshot = await expectGraph(page, expected);
+
+    // THEN the companion stays an isolated running container while only the
+    // peer is a member of the built-in bridge.
+    expect(graphNode(snapshot, companion.id).kind).toBe('container');
+
+    await listButton(page, 'container', companion.id).click();
+    await expect(page.getByTestId('details-container-networks')).toHaveText(
+      'None',
+    );
+
+    await listButton(page, 'network', bridge.Id).click();
+    await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
+    await expect(
+      page.getByTestId(`details-network-member-${peer.id}`),
+    ).toBeVisible();
+    await expect(
+      page.getByTestId(`details-network-member-${companion.id}`),
+    ).toHaveCount(0);
   });
 
   test('keeps created and exited containers visible without attachment edges', async ({
@@ -251,8 +324,8 @@ test.describe('real Docker topology rendered through the real backend', () => {
     );
     await expectSelection(page, {
       selected: [paused.id],
-      highlighted: expectedHighlightedNodes(expected, paused.id),
-      highlightedEdges: expectedEdgeInternalIds(expected, paused.id),
+      highlighted: [paused.id, network.id, running.id],
+      highlightedEdges: expectedGraphEdgeInternalIds(expected),
     });
   });
 
@@ -289,8 +362,8 @@ test.describe('real Docker topology rendered through the real backend', () => {
     await clickGraphNode(page, graphNode(snapshot, detailed.id));
     await expectSelection(page, {
       selected: [detailed.id],
-      highlighted: expectedHighlightedNodes(expected, detailed.id),
-      highlightedEdges: expectedEdgeInternalIds(expected, detailed.id),
+      highlighted: [detailed.id, network.id, peer.id],
+      highlightedEdges: expectedGraphEdgeInternalIds(expected),
     });
     await expectContainerDetails(page, {
       id: detailed.id,
@@ -315,8 +388,8 @@ test.describe('real Docker topology rendered through the real backend', () => {
     await clickGraphNode(page, graphNode(snapshot, network.id));
     await expectSelection(page, {
       selected: [network.id],
-      highlighted: expectedHighlightedNetworkNodes(expected, network.id),
-      highlightedEdges: expectedNetworkEdgeInternalIds(expected, network.id),
+      highlighted: [network.id, detailed.id, peer.id],
+      highlightedEdges: expectedGraphEdgeInternalIds(expected),
     });
 
     await expect(page.getByTestId('details-network-id')).toHaveText(network.id);

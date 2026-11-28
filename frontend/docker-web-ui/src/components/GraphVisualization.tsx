@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import cytoscape from 'cytoscape';
 import type { NodeSelection, NodeKind, ThemeName, Topology } from '../types';
 import { installGraphBridge } from '../e2e/graphBridge';
@@ -6,6 +6,29 @@ import './GraphVisualization.css';
 
 const CONTAINER_NODE_PREFIX = 'container:';
 const NETWORK_NODE_PREFIX = 'network:';
+const MIN_ZOOM = 0.1;
+const MAX_ZOOM = 4;
+const ZOOM_STEP = 1.2;
+const GRAPH_FIT_PADDING = 28;
+
+function ZoomIcon({ direction }: { direction: 'in' | 'out' }) {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="m15.25 15.25 4.25 4.25M8 10.5h5" />
+      {direction === 'in' && <path d="M10.5 8v5" />}
+    </svg>
+  );
+}
 
 interface EmptyState {
   testId: string;
@@ -19,6 +42,7 @@ interface GraphVisualizationProps {
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection | null) => void;
   emptyState: EmptyState;
+  layoutKey: string;
 }
 
 interface GraphNodeData {
@@ -48,19 +72,35 @@ function networkGraphId(rawId: string): string {
   return `${NETWORK_NODE_PREFIX}${rawId}`;
 }
 
+function membershipIndex(topology: Topology): Map<string, Set<string>> {
+  const containers = new Set(topology.containers.map((container) => container.id));
+  const networks = new Set(topology.networks.map((network) => network.id));
+  const memberships = new Map<string, Set<string>>();
+  for (const edge of topology.edges) {
+    const pair = networks.has(edge.source) && containers.has(edge.target)
+      ? [edge.target, edge.source]
+      : networks.has(edge.target) && containers.has(edge.source)
+        ? [edge.source, edge.target]
+        : null;
+    if (!pair) continue;
+    const [containerId, networkId] = pair;
+    const set = memberships.get(containerId) ?? new Set<string>();
+    set.add(networkId);
+    memberships.set(containerId, set);
+  }
+  return memberships;
+}
+
 export function compactGraphLabel(name: string, id: string): string {
   const value = name || id;
-  if (value.length <= 28) {
+  if (value.length <= 16) {
     return value;
   }
-  const parts = value.split('-').filter(Boolean);
-  if (parts.length > 2) {
-    const suffix = parts.slice(-2).join('-');
-    if (suffix.length <= 28) {
-      return suffix;
-    }
-  }
-  return `${value.slice(0, 12)}…${value.slice(-13)}`;
+  return `${value.slice(0, 7)}…\n${value.slice(-8)}`;
+}
+
+function graphNodeLabel(name: string, id: string): string {
+  return compactGraphLabel(name, id);
 }
 
 function buildGraphElements(topology: Topology): GraphElementDefinition[] {
@@ -77,7 +117,7 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
         id: internalId,
         rawId: container.id,
         kind: 'container',
-        label: compactGraphLabel(container.name, container.id),
+        label: graphNodeLabel(container.name, container.id),
       },
     });
   }
@@ -91,7 +131,7 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
         id: internalId,
         rawId: network.id,
         kind: 'network',
-        label: compactGraphLabel(network.name, network.id),
+        label: graphNodeLabel(network.name, network.id),
       },
     });
   }
@@ -153,33 +193,29 @@ function applyGraphElements(
   return structuralChange;
 }
 
-function graphStyle(theme: ThemeName): cytoscape.StylesheetJson {
-  const dark = theme === 'dark';
-  const background = dark ? '#0f172a' : '#ffffff';
-  const containerColor = dark ? '#3b82f6' : '#2563eb';
-  const networkColor = '#c026d3';
-  const edgeColor = dark ? '#64748b' : '#64748b';
-  const nodeText = dark ? '#ffffff' : '#0f172a';
-  const highlightColor = '#f59e0b';
+function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
+  // Cytoscape draws to canvas, so resolve the same palette the legend uses.
+  const tokens = getComputedStyle(canvas);
+  const color = (token: string) => tokens.getPropertyValue(token).trim();
+  const highlightColor = color('--graph-highlight');
 
   return [
     {
       selector: 'node',
       style: {
         label: 'data(label)',
-        color: nodeText,
-        'font-family': 'Arial, Helvetica, sans-serif',
-        'font-size': 11,
-        'font-weight': 600,
+        'font-family': 'ui-monospace, SFMono-Regular, Consolas, monospace',
+        'font-size': 14,
+        'font-weight': 500,
         'text-halign': 'center',
         'text-valign': 'center',
         'text-wrap': 'wrap',
-        'text-max-width': '132px',
+        'text-max-width': '92px',
         'text-overflow-wrap': 'anywhere',
-        'text-outline-width': 2,
-        'text-outline-color': background,
-        'border-width': 2,
-        'border-color': background,
+        width: 112,
+        height: 48,
+        'corner-radius': '6px',
+        'border-width': 1,
         'transition-property': 'border-color, border-width',
         'transition-duration': 150,
       },
@@ -188,25 +224,27 @@ function graphStyle(theme: ThemeName): cytoscape.StylesheetJson {
       selector: 'node[kind = "container"]',
       style: {
         shape: 'round-rectangle',
-        width: 104,
-        height: 56,
-        'background-color': containerColor,
+        'corner-radius': '24px',
+        'background-color': color('--container-fill'),
+        'border-color': color('--container-key'),
+        color: color('--container-text'),
       },
     },
     {
       selector: 'node[kind = "network"]',
       style: {
-        shape: 'diamond',
-        width: 120,
-        height: 84,
-        'background-color': networkColor,
+        shape: 'round-rectangle',
+        height: 44,
+        'background-color': color('--network-fill'),
+        'border-color': color('--network-key'),
+        color: color('--network-text'),
       },
     },
     {
       selector: 'edge',
       style: {
         width: 1.5,
-        'line-color': edgeColor,
+        'line-color': color('--graph-edge'),
         'curve-style': 'bezier',
         opacity: 0.8,
         'transition-property': 'line-color, width, opacity',
@@ -259,31 +297,73 @@ function applySelection(
   }
 
   node.addClass('selected');
-  node.closedNeighborhood().addClass('highlighted');
+  node.component().addClass('highlighted');
 }
 
-function layoutInitialGraph(cy: cytoscape.Core): void {
-  if (cy.elements().length === 0) {
-    return;
+function layoutMembership(cy: cytoscape.Core, topology: Topology): void {
+  const networks = [...topology.networks].sort((a, b) => a.id.localeCompare(b.id));
+  const containers = [...topology.containers].sort((a, b) => a.id.localeCompare(b.id));
+  const memberships = membershipIndex(topology);
+
+  const memberGroups = new Map(networks.map((network) => [network.id, [] as typeof containers]));
+  const unattached = containers.filter((container) => !memberships.has(container.id));
+  for (const container of containers) {
+    const networkIds = [...(memberships.get(container.id) ?? [])].sort();
+    const owner = networkIds[0];
+    if (owner) memberGroups.get(owner)?.push(container);
   }
 
-  cy.layout({
-    name: 'breadthfirst',
-    directed: false,
-    spacingFactor: 1.8,
-    avoidOverlap: true,
-    padding: 36,
-    animate: false,
-    fit: true,
-  }).run();
-}
-
-function viewportCenter(cy: cytoscape.Core): { x: number; y: number } {
-  const zoom = cy.zoom();
-  return {
-    x: (cy.width() / 2 - cy.pan().x) / zoom,
-    y: (cy.height() / 2 - cy.pan().y) / zoom,
+  const tileWidth = 260;
+  const slotStepX = 122;
+  const slotStepY = 58;
+  const maxColumns = Math.max(1, Math.floor(Math.max(cy.width(), 320) / tileWidth));
+  const heightsFor = (columns: number) => Array.from(
+    { length: Math.ceil(networks.length / columns) },
+    (_, row) => Math.max(64, ...networks.slice(row * columns, (row + 1) * columns)
+      .map((network) => 64 + Math.ceil((memberGroups.get(network.id)?.length ?? 0) / 2) * slotStepY)),
+  );
+  const scoreColumns = (columns: number) => {
+    const heights = heightsFor(columns);
+    const networkHeight = heights.reduce((sum, height) => sum + height, 0);
+    const isolatedRows = Math.ceil(unattached.length / Math.max(1, Math.floor(cy.width() / slotStepX)));
+    const width = columns * tileWidth;
+    const height = networkHeight + (isolatedRows ? isolatedRows * slotStepY + 54 : 0);
+    return Math.min(cy.width() / Math.max(width, 1), cy.height() / Math.max(height, 1));
   };
+  let columns = 1;
+  for (let candidate = 2; candidate <= Math.min(networks.length, maxColumns); candidate += 1) {
+    if (scoreColumns(candidate) > scoreColumns(columns)) columns = candidate;
+  }
+
+  const rowHeights = heightsFor(columns);
+  const rowTop = (row: number) => rowHeights.slice(0, row).reduce((sum, height) => sum + height, 0);
+  const originX = -(columns * tileWidth) / 2 + tileWidth / 2;
+  networks.forEach((network, index) => {
+    const column = index % columns;
+    const row = Math.floor(index / columns);
+    const x = originX + column * tileWidth;
+    const y = rowTop(row);
+    cy.getElementById(networkGraphId(network.id)).position({ x, y });
+    const members = memberGroups.get(network.id) ?? [];
+    members.forEach((container, memberIndex) => {
+      const memberRow = Math.floor(memberIndex / 2);
+      const memberColumn = memberIndex % 2;
+      cy.getElementById(containerGraphId(container.id)).position({
+        x: x + (memberColumn ? slotStepX / 2 : -slotStepX / 2),
+        y: y + 56 + memberRow * slotStepY,
+      });
+    });
+  });
+
+  const isolatedTop = rowTop(rowHeights.length) + 24;
+  const isolatedColumns = Math.max(1, Math.floor(cy.width() / slotStepX));
+  const isolatedOrigin = -((isolatedColumns - 1) * slotStepX) / 2;
+  unattached.forEach((container, index) => {
+    cy.getElementById(containerGraphId(container.id)).position({
+      x: isolatedOrigin + (index % isolatedColumns) * slotStepX,
+      y: isolatedTop + Math.floor(index / isolatedColumns) * slotStepY,
+    });
+  });
 }
 
 function GraphVisualization({
@@ -292,20 +372,39 @@ function GraphVisualization({
   selection,
   onSelect,
   emptyState,
+  layoutKey,
 }: GraphVisualizationProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
   const onSelectRef = useRef(onSelect);
   const bridgeReadyRef = useRef(false);
-  const hasLaidOutRef = useRef(false);
-  const positionCacheRef = useRef(
-    new Map<string, { x: number; y: number }>(),
-  );
-  const initialThemeRef = useRef(theme);
+  const layoutTopologyRef = useRef<Topology | null>(null);
+  const needsLayoutRef = useRef(false);
+  const autoFitRef = useRef(true);
+  const previousLayoutKeyRef = useRef(layoutKey);
 
   useEffect(() => {
     onSelectRef.current = onSelect;
   }, [onSelect]);
+
+  const updateViewport = useCallback((cy: cytoscape.Core, resized = false) => {
+    // Cytoscape caches its dimensions; the React commit may already have resized
+    // the graph header or canvas while ResizeObserver is still waiting to run.
+    cy.resize();
+    const current = layoutTopologyRef.current;
+    if (
+      !current || cy.nodes().empty() ||
+      cy.width() <= 2 * GRAPH_FIT_PADDING || cy.height() <= 2 * GRAPH_FIT_PADDING
+    ) {
+      return;
+    }
+
+    if (needsLayoutRef.current || (resized && autoFitRef.current)) {
+      cy.batch(() => layoutMembership(cy, current));
+      needsLayoutRef.current = false;
+    }
+    if (autoFitRef.current) cy.fit(cy.elements(), GRAPH_FIT_PADDING);
+  }, []);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -316,10 +415,9 @@ function GraphVisualization({
     const cy = cytoscape({
       container,
       elements: [],
-      style: graphStyle(initialThemeRef.current),
-      minZoom: 0.1,
-      maxZoom: 4,
-      wheelSensitivity: 1,
+      style: graphStyle(container),
+      minZoom: MIN_ZOOM,
+      maxZoom: MAX_ZOOM,
       boxSelectionEnabled: false,
       selectionType: 'single',
       layout: { name: 'preset' },
@@ -345,9 +443,10 @@ function GraphVisualization({
       }
     });
 
-    const resizeObserver = new ResizeObserver(() => {
-      cy.resize();
+    cy.on('dragpan scrollzoom pinchzoom', () => {
+      autoFitRef.current = false;
     });
+    const resizeObserver = new ResizeObserver(() => updateViewport(cy, true));
     resizeObserver.observe(container);
 
     const uninstallBridge = installGraphBridge(
@@ -361,15 +460,16 @@ function GraphVisualization({
       cy.destroy();
       cyRef.current = null;
     };
-  }, []);
+  }, [updateViewport]);
 
   useEffect(() => {
     const cy = cyRef.current;
-    if (!cy) {
+    const canvas = containerRef.current;
+    if (!cy || !canvas) {
       return;
     }
 
-    cy.style().fromJson(graphStyle(theme)).update();
+    cy.style().fromJson(graphStyle(canvas)).update();
   }, [theme]);
 
   useEffect(() => {
@@ -378,65 +478,68 @@ function GraphVisualization({
       return;
     }
 
+    layoutTopologyRef.current = topology;
     if (!topology) {
       cy.elements().remove();
       bridgeReadyRef.current = false;
+      needsLayoutRef.current = false;
+      autoFitRef.current = true;
       return;
     }
-
-    for (const node of cy.nodes()) {
-      positionCacheRef.current.set(node.id(), { ...node.position() });
-    }
-
-    const structuralChange = applyGraphElements(cy, topology);
+    let structuralChange = false;
+    cy.batch(() => {
+      structuralChange = applyGraphElements(cy, topology);
+    });
     bridgeReadyRef.current = true;
-
-    if (!hasLaidOutRef.current && cy.elements().length > 0) {
-      layoutInitialGraph(cy);
-      hasLaidOutRef.current = true;
-      for (const node of cy.nodes()) {
-        positionCacheRef.current.set(node.id(), { ...node.position() });
-      }
-    } else if (structuralChange) {
-      const missingNodes = cy.nodes().filter((node) => {
-        const cached = positionCacheRef.current.get(node.id());
-        if (cached) {
-          node.position(cached);
-          return false;
-        }
-        return true;
-      });
-
-      if (missingNodes.length > 0) {
-        const center = viewportCenter(cy);
-        const radiusStep = 80;
-        missingNodes.forEach((node, index) => {
-          const ring = Math.floor(index / 8);
-          const angle = ((index % 8) / 8) * Math.PI * 2;
-          const radius = radiusStep + ring * 70;
-          node.position({
-            x: center.x + Math.cos(angle) * radius,
-            y: center.y + Math.sin(angle) * radius,
-          });
-          positionCacheRef.current.set(node.id(), { ...node.position() });
-        });
-      }
+    if (cy.nodes().length === 0) {
+      needsLayoutRef.current = false;
+      autoFitRef.current = true;
+      previousLayoutKeyRef.current = layoutKey;
+      return;
     }
+    const filtersChanged = layoutKey !== previousLayoutKeyRef.current;
+    if (structuralChange || filtersChanged) {
+      needsLayoutRef.current = true;
+      if (filtersChanged) autoFitRef.current = true;
+      applySelection(cy, selection);
+      updateViewport(cy);
+    }
+    previousLayoutKeyRef.current = layoutKey;
+  }, [topology, layoutKey, selection, updateViewport]);
 
-    applySelection(cy, selection);
-  }, [topology, selection]);
+  useEffect(() => {
+    const cy = cyRef.current;
+    if (cy) applySelection(cy, selection);
+  }, [selection]);
 
   const handleFitGraph = () => {
     const cy = cyRef.current;
     if (cy && cy.elements().length > 0) {
-      cy.fit(cy.elements(), 36);
+      autoFitRef.current = true;
+      updateViewport(cy);
     }
+  };
+
+  const handleZoom = (factor: number) => {
+    const cy = cyRef.current;
+    if (!cy || cy.nodes().length === 0) return;
+    autoFitRef.current = false;
+    const zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, cy.zoom() * factor));
+    cy.zoom({
+      level: zoom,
+      renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 },
+    });
   };
 
   const nodeCount = topology
     ? topology.containers.length + topology.networks.length
     : 0;
   const showEmptyState = nodeCount === 0;
+  const noMembershipCount = useMemo(() => {
+    if (!topology) return 0;
+    const memberships = membershipIndex(topology);
+    return topology.containers.filter((container) => !memberships.has(container.id)).length;
+  }, [topology]);
 
   return (
     <section
@@ -447,9 +550,11 @@ function GraphVisualization({
         <div>
           <h2 id="graph-heading">Docker network membership</h2>
           <p className="graph-subtitle" data-testid="graph-membership-note">
-            Container and network nodes with backend-supplied attachment edges.
-            Edges mean Docker network membership only, not traffic or
-            reachability.
+            Select a node to trace its connected group. Edges show Docker network
+            membership, not traffic or reachability.
+          </p>
+          <p className="graph-controls-help" id="graph-controls-help">
+            Scroll to zoom · Drag to pan
           </p>
         </div>
         <div className="graph-header-actions">
@@ -467,14 +572,44 @@ function GraphVisualization({
               Membership edge
             </span>
           </div>
-          <button
-            type="button"
-            className="graph-fit-button"
-            onClick={handleFitGraph}
-            data-testid="fit-graph-button"
-          >
-            Fit graph
-          </button>
+          {noMembershipCount > 0 && (
+            <div className="graph-no-membership" data-testid="graph-no-membership">
+              No current membership shown ({noMembershipCount})
+            </div>
+          )}
+          <div className="graph-view-controls" role="group" aria-label="Graph view">
+            <button
+              type="button"
+              className="graph-view-button graph-zoom-button"
+              onClick={() => handleZoom(ZOOM_STEP)}
+              disabled={showEmptyState}
+              data-testid="zoom-in-button"
+              aria-label="Zoom in"
+              title="Zoom in"
+            >
+              <ZoomIcon direction="in" />
+            </button>
+            <button
+              type="button"
+              className="graph-view-button graph-zoom-button"
+              onClick={() => handleZoom(1 / ZOOM_STEP)}
+              disabled={showEmptyState}
+              data-testid="zoom-out-button"
+              aria-label="Zoom out"
+              title="Zoom out"
+            >
+              <ZoomIcon direction="out" />
+            </button>
+            <button
+              type="button"
+              className="graph-view-button"
+              disabled={showEmptyState}
+              onClick={handleFitGraph}
+              data-testid="fit-graph-button"
+            >
+              Fit graph
+            </button>
+          </div>
         </div>
       </header>
 
@@ -485,6 +620,7 @@ function GraphVisualization({
           data-testid="topology-graph"
           role="region"
           aria-label="Interactive container and network topology graph"
+          aria-describedby="graph-controls-help"
         />
         {showEmptyState && (
           <div

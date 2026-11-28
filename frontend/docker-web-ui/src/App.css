@@ -1,56 +1,50 @@
 .app {
-  --page-bg: #eef2f7;
+  --page-bg: #f4f2ee;
   --panel-bg: #ffffff;
-  --panel-muted: #f8fafc;
-  --text: #0f172a;
-  --text-muted: #475569;
-  --text-subtle: #64748b;
-  --border: #cbd5e1;
-  --border-strong: #94a3b8;
-  --accent: #2563eb;
-  --accent-strong: #1d4ed8;
+  --panel-muted: #faf9f6;
+  --text: #252420;
+  --text-muted: #55524b;
+  --text-subtle: #68645b;
+  --border: #dedbd3;
+  --border-strong: #a29d92;
+  --accent: #3d3a34;
+  --accent-strong: #26241f;
   --accent-contrast: #ffffff;
   --warning-bg: #fff7ed;
   --warning-border: #fdba74;
   --error-bg: #fef2f2;
   --error-border: #fca5a5;
-  --info-bg: #eff6ff;
-  --info-border: #93c5fd;
-  --shadow: 0 16px 38px rgba(15, 23, 42, 0.09);
+  --info-bg: #f4f3ee;
+  --info-border: #c5c1b5;
+  --shadow: 0 4px 16px rgba(38, 34, 25, 0.06);
 
   min-height: 100vh;
   display: flex;
   flex-direction: column;
-  background:
-    radial-gradient(circle at top left, rgba(37, 99, 235, 0.12), transparent 32rem),
-    var(--page-bg);
+  background: var(--page-bg);
   color: var(--text);
   transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 .app.dark-mode {
-  --page-bg: #080f1d;
-  --panel-bg: #101a2d;
-  --panel-muted: #16233b;
-  --text: #e2e8f0;
-  --text-muted: #a9b8cc;
-  --text-subtle: #8ca0ba;
-  --border: #2c3b53;
-  --border-strong: #475569;
-  --accent: #60a5fa;
-  --accent-strong: #93c5fd;
-  --accent-contrast: #06101f;
+  --page-bg: #191917;
+  --panel-bg: #222220;
+  --panel-muted: #292926;
+  --text: #f2f0e9;
+  --text-muted: #c4c1b7;
+  --text-subtle: #a7a397;
+  --border: #42413b;
+  --border-strong: #68665c;
+  --accent: #dedbd0;
+  --accent-strong: #f4f1e8;
+  --accent-contrast: #252420;
   --warning-bg: #2a1d0b;
   --warning-border: #b45309;
   --error-bg: #2a1015;
   --error-border: #991b1b;
-  --info-bg: #0c2039;
-  --info-border: #1d4ed8;
-  --shadow: 0 18px 44px rgba(0, 0, 0, 0.35);
-
-  background:
-    radial-gradient(circle at top left, rgba(37, 99, 235, 0.18), transparent 32rem),
-    var(--page-bg);
+  --info-bg: #302e29;
+  --info-border: #676252;
+  --shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
 }
 
 .app-header {
