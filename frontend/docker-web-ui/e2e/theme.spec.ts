@@ -1,5 +1,5 @@
 import { expect, test } from './support/test';
-import { expectedHighlightedNodes, expectedEdgeInternalIds } from './support/fixtures';
+import { expectedGraphEdgeInternalIds } from './support/fixtures';
 import {
   expectGraph,
   expectNoHorizontalOverflow,
@@ -74,8 +74,8 @@ test.describe('theme, keyboard, fit, and responsive behavior', () => {
     await expect(button).toHaveAttribute('aria-pressed', 'true');
     await expectSelection(page, {
       selected: [container.id],
-      highlighted: expectedHighlightedNodes(expected, container.id),
-      highlightedEdges: expectedEdgeInternalIds(expected, container.id),
+      highlighted: [container.id, network.id],
+      highlightedEdges: expectedGraphEdgeInternalIds(expected),
     });
     await expect(page.getByTestId('details-container-id')).toHaveText(
       container.id,
@@ -99,6 +99,8 @@ test.describe('theme, keyboard, fit, and responsive behavior', () => {
         timeout: 10_000,
       })
       .not.toEqual(initialViewport.pan);
+    const pannedViewport = await readGraphSnapshot(page);
+    if (!pannedViewport) throw new Error('graph snapshot unavailable after panning');
 
     const fit = page.getByTestId('fit-graph-button');
     await fit.focus();
@@ -110,24 +112,131 @@ test.describe('theme, keyboard, fit, and responsive behavior', () => {
           if (!current) {
             return false;
           }
-          const nodesInsideCanvas = current.nodes.every(
-            (node) =>
-              node.renderedPosition.x >= 0 &&
-              node.renderedPosition.y >= 0 &&
-              node.renderedPosition.x <= current.canvas.width &&
-              node.renderedPosition.y <= current.canvas.height,
+          const boundsInsideCanvas = current.nodes.every(
+            (node) => node.renderedBounds.x1 >= -1 &&
+              node.renderedBounds.y1 >= -1 &&
+              node.renderedBounds.x2 <= current.canvas.width + 1 &&
+              node.renderedBounds.y2 <= current.canvas.height + 1,
           );
-          const movedFromInitial =
-            Math.abs(current.zoom - initialViewport.zoom) > 0.001 ||
-            Math.abs(current.pan.x - initialViewport.pan.x) > 0.5 ||
-            Math.abs(current.pan.y - initialViewport.pan.y) > 0.5;
-          return nodesInsideCanvas && movedFromInitial;
+          const returnedToFit = Math.abs(current.pan.x - pannedViewport.pan.x) > 0.5 ||
+            Math.abs(current.pan.y - pannedViewport.pan.y) > 0.5;
+          return boundsInsideCanvas && returnedToFit;
         },
         { timeout: 10_000 },
       )
       .toBe(true);
     await expect(button).toHaveAttribute('aria-pressed', 'true');
   });
+
+  test(
+    'zoom_controls_and_wheel_anchor_preserve_selection_and_respect_limits',
+    async ({ page, docker }) => {
+      // GIVEN a real graph with one selected container at a desktop viewport.
+      const network = await docker.createNetwork('zoom-controls');
+      const container = await docker.createContainer('zoom-controls-container', {
+        networks: [network.name],
+      });
+      const expected = docker.expectedTopology();
+      await page.setViewportSize({ width: 900, height: 700 });
+      await openApp(page);
+      await expectGraph(page, expected);
+      await listButton(page, 'container', container.id).click();
+      const canvas = page.getByTestId('topology-graph');
+      const before = await readGraphSnapshot(page);
+      if (!before) throw new Error('graph snapshot unavailable');
+      const center = { x: before.canvas.width / 2, y: before.canvas.height / 2 };
+      const nodeBefore = before.nodes[0];
+      if (!nodeBefore) throw new Error('graph has no nodes');
+
+      // WHEN keyboard zoom increases the scale around the canvas center.
+      const zoomIn = page.getByRole('button', { name: 'Zoom in', exact: true });
+      await zoomIn.focus();
+      await zoomIn.press('Enter');
+      const zoomed = await readGraphSnapshot(page);
+      if (!zoomed) throw new Error('graph snapshot unavailable after zoom');
+      expect(zoomed.zoom).toBeGreaterThan(before.zoom);
+      const nodeAfter = zoomed.nodes.find((node) => node.rawId === nodeBefore.rawId);
+      if (!nodeAfter) throw new Error('graph node disappeared');
+      expect(nodeAfter.renderedPosition.x).toBeCloseTo(
+        center.x + (nodeBefore.renderedPosition.x - center.x) * (zoomed.zoom / before.zoom), 1,
+      );
+      expect(nodeAfter.renderedPosition.y).toBeCloseTo(
+        center.y + (nodeBefore.renderedPosition.y - center.y) * (zoomed.zoom / before.zoom), 1,
+      );
+      expect(zoomed.selectedNodeRawIds).toContain(container.id);
+
+      // WHEN repeated pointer zoom reaches the maximum and further zoom is held there.
+      for (let count = 0; count < 25; count += 1) {
+        const current = await readGraphSnapshot(page);
+        if (current?.zoom === 4) break;
+        await zoomIn.click();
+      }
+      const maxed = await readGraphSnapshot(page);
+      expect(maxed?.zoom).toBe(4);
+      await zoomIn.click();
+      expect((await readGraphSnapshot(page))?.zoom).toBe(4);
+      const zoomOut = page.getByRole('button', { name: 'Zoom out', exact: true });
+      await zoomOut.click();
+      expect((await readGraphSnapshot(page))?.zoom).toBeLessThan(maxed?.zoom ?? 4);
+
+      // WHEN repeated pointer zoom reaches the minimum and further zoom is held there.
+      for (let count = 0; count < 25; count += 1) {
+        const current = await readGraphSnapshot(page);
+        if (current?.zoom === 0.1) break;
+        await zoomOut.click();
+      }
+      expect((await readGraphSnapshot(page))?.zoom).toBe(0.1);
+      await zoomOut.click();
+      expect((await readGraphSnapshot(page))?.zoom).toBe(0.1);
+
+      // THEN selection remains present and Fit restores all rendered bounds.
+      await page.getByTestId('fit-graph-button').click();
+      const fitted = await readGraphSnapshot(page);
+      if (!fitted) throw new Error('graph snapshot unavailable after fit');
+      expect(fitted.nodes.every((node) =>
+        node.renderedBounds.x1 >= -1 && node.renderedBounds.y1 >= -1 &&
+        node.renderedBounds.x2 <= fitted.canvas.width + 1 &&
+        node.renderedBounds.y2 <= fitted.canvas.height + 1,
+      )).toBe(true);
+      expect(fitted.selectedNodeRawIds).toContain(container.id);
+
+      // WHEN the mouse wheel is used over the graph away from the center.
+      const pointer = { x: 102, y: 84 };
+      await canvas.hover({ position: pointer });
+      const pageScrollBefore = await page.evaluate(() => window.scrollY);
+      const modelAtPointer = (graph: typeof fitted) => ({
+        x: (pointer.x - graph.pan.x) / graph.zoom,
+        y: (pointer.y - graph.pan.y) / graph.zoom,
+      });
+      const anchorBefore = modelAtPointer(fitted);
+      await page.mouse.wheel(0, -100);
+      await expect.poll(async () => (await readGraphSnapshot(page))?.zoom)
+        .toBeGreaterThan(fitted.zoom);
+      const wheelZoomed = await readGraphSnapshot(page);
+      if (!wheelZoomed) throw new Error('graph snapshot unavailable after wheel zoom');
+
+      // THEN the graph zooms around the pointer; reversing the wheel zooms out.
+      const anchorAfter = modelAtPointer(wheelZoomed);
+      expect(anchorAfter.x).toBeCloseTo(anchorBefore.x, 1);
+      expect(anchorAfter.y).toBeCloseTo(anchorBefore.y, 1);
+      await page.mouse.wheel(0, 100);
+      await expect.poll(async () => (await readGraphSnapshot(page))?.zoom)
+        .toBeLessThan(wheelZoomed.zoom);
+      expect(await page.evaluate(() => window.scrollY)).toBe(pageScrollBefore);
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expectNoHorizontalOverflow(page);
+      await expect(zoomIn).toBeVisible();
+      await expect(zoomIn).toBeEnabled();
+      const narrowBefore = await readGraphSnapshot(page);
+      if (!narrowBefore) throw new Error('graph snapshot unavailable at narrow width');
+      await zoomIn.focus();
+      await zoomIn.press('Enter');
+      expect((await readGraphSnapshot(page))?.zoom).toBeGreaterThan(narrowBefore.zoom);
+      expect((await readGraphSnapshot(page))?.selectedNodeRawIds).toContain(container.id);
+      await expectNoHorizontalOverflow(page);
+    },
+  );
 
   test('keeps the graph, list, and details usable at a narrow viewport width', async ({
     page,

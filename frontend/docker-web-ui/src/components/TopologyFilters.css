@@ -75,6 +75,40 @@
   accent-color: var(--accent);
 }
 
+.published-filter-help {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  flex-basis: 100%;
+  color: var(--text-subtle);
+  font-size: 0.78rem;
+  min-width: 0;
+}
+
+.published-filter-help summary {
+  cursor: pointer;
+  padding: 6px;
+  border-radius: 6px;
+}
+
+.published-filter-help summary:focus-visible {
+  outline: 3px solid #f59e0b;
+  outline-offset: 2px;
+}
+
+.published-filter-help p {
+  min-width: 0;
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-bg);
+  color: var(--text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .filter-reset {
   border: 1px solid var(--border);
   border-radius: 9px;

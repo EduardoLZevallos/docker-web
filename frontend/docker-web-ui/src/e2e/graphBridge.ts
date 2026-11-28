@@ -1,6 +1,8 @@
 import type cytoscape from 'cytoscape';
 import type { NodeKind } from '../types';
 
+type Bounds = { x1: number; y1: number; x2: number; y2: number };
+
 export interface GraphBridgeNodeSnapshot {
   internalId: string;
   rawId: string;
@@ -10,6 +12,11 @@ export interface GraphBridgeNodeSnapshot {
     x: number;
     y: number;
   };
+  modelPosition: { x: number; y: number };
+  renderedBounds: Bounds;
+  renderedLabelBounds: Bounds;
+  renderedBodyBounds: Bounds;
+  labelFontSize: number;
   classes: string[];
 }
 
@@ -64,6 +71,11 @@ function readNodeKind(value: unknown): NodeKind {
   return value === 'network' ? 'network' : 'container';
 }
 
+function readBounds(bounds: Bounds): Bounds {
+  const { x1, y1, x2, y2 } = bounds;
+  return { x1, y1, x2, y2 };
+}
+
 function snapshotGraph(
   cy: cytoscape.Core,
   ready: boolean,
@@ -78,6 +90,18 @@ function snapshotGraph(
         x: node.renderedPosition().x,
         y: node.renderedPosition().y,
       },
+      modelPosition: { x: node.position('x'), y: node.position('y') },
+      renderedBounds: readBounds(node.renderedBoundingBox({ includeOverlays: false })),
+      renderedLabelBounds: readBounds(node.renderedBoundingBox({
+        includeNodes: false,
+        includeLabels: true,
+        includeOverlays: false,
+      })),
+      renderedBodyBounds: readBounds(node.renderedBoundingBox({
+        includeLabels: false,
+        includeOverlays: false,
+      })),
+      labelFontSize: Number.parseFloat(node.style('font-size')),
       classes: node.classes(),
     }),
   );

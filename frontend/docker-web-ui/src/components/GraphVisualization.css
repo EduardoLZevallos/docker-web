@@ -1,7 +1,15 @@
 .graph-visualization {
+  --container-fill: #e8f5ff;
+  --container-key: #1679c4;
+  --container-text: #143e61;
+  --network-fill: #edf0e2;
+  --network-key: #757d51;
+  --network-text: #42492d;
+  --graph-edge: #77736b;
+  --graph-highlight: #986113;
   display: flex;
   flex-direction: column;
-  height: clamp(460px, 63vh, 800px);
+  height: clamp(460px, 70vh, 900px);
   min-height: 0;
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -9,6 +17,17 @@
   color: var(--text);
   box-shadow: var(--shadow);
   overflow: hidden;
+}
+
+.graph-visualization.dark {
+  --container-fill: #142e42;
+  --container-key: #2496ed;
+  --container-text: #d2ebff;
+  --network-fill: #303726;
+  --network-key: #a0a977;
+  --network-text: #e1e7cc;
+  --graph-edge: #a6a195;
+  --graph-highlight: #efb760;
 }
 
 .graph-header {
@@ -35,7 +54,7 @@
 .graph-header-actions {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 8px 12px;
   flex-wrap: wrap;
   justify-content: flex-end;
 }
@@ -57,32 +76,64 @@
 
 .legend-icon {
   width: 13px;
-  height: 13px;
-  border-radius: 3px;
+  height: 10px;
 }
 
 .container-icon {
-  background: #2563eb;
+  width: 16px;
+  background-color: var(--container-fill);
+  border: 1px solid var(--container-key);
+  border-radius: 999px;
 }
 
 .network-icon {
-  background: #c026d3;
-  transform: rotate(45deg);
+  background-color: var(--network-fill);
+  border: 1px solid var(--network-key);
+  border-radius: 3px;
 }
 
-.graph-fit-button {
+.graph-view-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  padding: 7px 12px;
   background: var(--panel-bg);
-  color: var(--text);
-  font-size: 0.8rem;
-  font-weight: 650;
 }
 
-.graph-fit-button:hover {
-  border-color: var(--accent);
+.graph-view-button {
+  display: grid;
+  place-items: center;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.graph-zoom-button {
+  width: 34px;
+  padding: 0;
+}
+
+.graph-view-button:hover:not(:disabled) {
+  background: var(--panel-muted);
   color: var(--accent);
+}
+
+.graph-view-button:disabled {
+  opacity: 0.55;
+}
+
+.graph-controls-help {
+  margin-top: 6px;
+  color: var(--text-subtle);
+  font: 0.7rem ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
 .graph-canvas-wrapper {
@@ -95,13 +146,7 @@
   width: 100%;
   height: 100%;
   min-height: 0;
-  background:
-    linear-gradient(
-      135deg,
-      color-mix(in srgb, var(--panel-muted) 65%, transparent),
-      transparent 45%
-    ),
-    var(--panel-bg);
+  background-color: var(--panel-bg);
 }
 
 .graph-empty-state {
@@ -117,6 +162,11 @@
   text-align: center;
   transform: translate(-50%, -50%);
   pointer-events: none;
+}
+
+.graph-no-membership {
+  color: var(--text-muted);
+  font-size: 0.75rem;
 }
 
 .graph-empty-state h3 {
@@ -151,5 +201,5 @@
   width: 18px;
   height: 2px;
   border-radius: 999px;
-  background: #64748b;
+  background: var(--graph-edge);
 }

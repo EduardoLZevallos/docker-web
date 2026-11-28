@@ -24,6 +24,10 @@ export interface ContainerInspect {
   };
   Config?: {
     Image?: string;
+    ExposedPorts?: Record<string, Record<string, never>>;
+  };
+  HostConfig?: {
+    NetworkMode?: string;
   };
   NetworkSettings?: {
     Networks?: Record<
@@ -101,12 +105,13 @@ export interface FixturePortBinding {
 }
 
 export interface FixtureContainerOptions {
-  networks: string[];
+  networks?: string[];
   command?: string[];
   image?: string;
   start?: boolean;
   pause?: boolean;
   publishPort?: number;
+  exposePorts?: number[];
   bindings?: FixturePortBinding[];
   waitForState?: string;
 }
@@ -157,17 +162,10 @@ function sortedEdges(edges: ExpectedEdge[]): string[] {
 
 export function expectedGraphLabel(name: string, id: string): string {
   const value = name || id;
-  if (value.length <= 28) {
+  if (value.length <= 16) {
     return value;
   }
-  const parts = value.split('-').filter(Boolean);
-  if (parts.length > 2) {
-    const suffix = parts.slice(-2).join('-');
-    if (suffix.length <= 28) {
-      return suffix;
-    }
-  }
-  return `${value.slice(0, 12)}…${value.slice(-13)}`;
+  return `${value.slice(0, 7)}…\n${value.slice(-8)}`;
 }
 
 export function nodeKindForRawId(
@@ -350,50 +348,10 @@ export function expectedNetworkCidrs(
   }));
 }
 
-export function expectedEdgeInternalIds(
-  topology: ExpectedTopology,
-  selectedContainerId: string,
-): string[] {
+export function expectedGraphEdgeInternalIds(topology: ExpectedTopology): string[] {
   return topology.edgePairs
-    .filter((edge) => edge.containerId === selectedContainerId)
     .map((edge) => graphEdgeInternalId(topology, edge))
     .sort();
-}
-
-export function expectedHighlightedNodes(
-  topology: ExpectedTopology,
-  selectedContainerId: string,
-): string[] {
-  const highlighted = new Set<string>([selectedContainerId]);
-  for (const edge of topology.edgePairs) {
-    if (edge.containerId === selectedContainerId) {
-      highlighted.add(edge.networkId);
-    }
-  }
-  return [...highlighted].sort();
-}
-
-export function expectedNetworkEdgeInternalIds(
-  topology: ExpectedTopology,
-  selectedNetworkId: string,
-): string[] {
-  return topology.edgePairs
-    .filter((edge) => edge.networkId === selectedNetworkId)
-    .map((edge) => graphEdgeInternalId(topology, edge))
-    .sort();
-}
-
-export function expectedHighlightedNetworkNodes(
-  topology: ExpectedTopology,
-  selectedNetworkId: string,
-): string[] {
-  const highlighted = new Set<string>([selectedNetworkId]);
-  for (const edge of topology.edgePairs) {
-    if (edge.networkId === selectedNetworkId) {
-      highlighted.add(edge.containerId);
-    }
-  }
-  return [...highlighted].sort();
 }
 
 export interface ExpectedFilterOptions {
@@ -627,21 +585,23 @@ export class DockerFixture {
 
   async createContainer(
     stem: string,
-    options: FixtureContainerOptions,
+    options: FixtureContainerOptions = {},
   ): Promise<FixtureContainer> {
-    if (options.networks.length === 0) {
-      throw new Error(`container ${stem} must be attached to at least one network`);
+    const networks = options.networks ?? [];
+    const sharedNamespace = networks.find((network) =>
+      network.startsWith('container:'),
+    );
+    if (sharedNamespace && networks.length > 1) {
+      throw new Error(
+        `container ${stem} cannot combine ${sharedNamespace} with other networks`,
+      );
     }
 
     const name = this.resourceName(stem);
-    const args = [
-      'create',
-      '--name',
-      name,
-      ...this.labelArgs(),
-      '--network',
-      options.networks[0],
-    ];
+    const args = ['create', '--name', name, ...this.labelArgs()];
+    if (networks.length > 0) {
+      args.push('--network', networks[0]);
+    }
     if (options.publishPort) {
       args.push(
         '--publish',
@@ -661,6 +621,9 @@ export class DockerFixture {
         `${hostIp}:${hostPort}:${binding.containerPort}/${binding.protocol ?? 'tcp'}`,
       );
     }
+    for (const port of options.exposePorts ?? []) {
+      args.push('--expose', `${port}/tcp`);
+    }
     args.push(options.image ?? E2E_IMAGE);
     args.push(
       ...(options.command ?? ['sh', '-c', 'sleep 3600']),
@@ -670,7 +633,7 @@ export class DockerFixture {
     const container = { id, name };
     this.containers.push(container);
 
-    for (const network of options.networks.slice(1)) {
+    for (const network of networks.slice(1)) {
       innerDocker(this.env, ['network', 'connect', network, id]);
     }
 
@@ -694,6 +657,24 @@ export class DockerFixture {
 
   stop(container: FixtureContainer): void {
     innerDocker(this.env, ['stop', '--time', '1', container.id]);
+  }
+
+  connectNetwork(network: FixtureNetwork, container: FixtureContainer): void {
+    innerDocker(this.env, ['network', 'connect', network.id, container.id]);
+  }
+
+  disconnectNetwork(network: FixtureNetwork, container: FixtureContainer): void {
+    innerDocker(this.env, ['network', 'disconnect', network.id, container.id]);
+  }
+
+  removeNetwork(network: FixtureNetwork): void {
+    innerDocker(this.env, ['network', 'rm', network.id]);
+    const index = this.networks.findIndex(
+      (candidate) => candidate.id === network.id,
+    );
+    if (index >= 0) {
+      this.networks.splice(index, 1);
+    }
   }
 
   pause(container: FixtureContainer): void {

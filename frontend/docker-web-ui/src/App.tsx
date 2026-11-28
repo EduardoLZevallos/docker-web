@@ -199,6 +199,17 @@ function App() {
     [topology, query, networkId, publishedOnly, pinnedNetworkId],
   );
 
+  const publishedCount = useMemo(
+    () =>
+      topology
+        ? filterTopology(topology, query, {
+            networkId: networkId || null,
+            publishedOnly: true,
+          }).visibleContainers
+        : 0,
+    [topology, query, networkId],
+  );
+
   useEffect(() => {
     if (!selection) {
       return;
@@ -278,7 +289,7 @@ function App() {
       : 'Waiting for topology data.';
   const emptyNetworkMessage = display?.active
     ? hasAdvancedFilters
-      ? 'No networks match the current filters.'
+      ? 'No networks are connected to containers matching the current filters.'
       : 'No networks are connected to the matching containers.'
     : topology
       ? 'No networks returned by the backend.'
@@ -289,7 +300,7 @@ function App() {
         testId: 'search-no-results',
         title: 'No containers match',
         description: hasAdvancedFilters
-          ? 'No container matches the selected network membership and published-binding filters.'
+          ? 'No containers match the current filters.'
           : `No container name or raw status contains "${display?.query ?? ''}".`,
       }
     : topology
@@ -318,7 +329,7 @@ function App() {
     );
   }
   if (publishedOnly) {
-    filterDescriptions.push('published bindings');
+    filterDescriptions.push('published host ports');
   }
   if (display?.query) {
     filterDescriptions.push(`search "${display.query}"`);
@@ -422,6 +433,7 @@ function App() {
             networks={topology?.networks ?? []}
             networkId={networkId}
             publishedOnly={publishedOnly}
+            publishedCount={publishedCount}
             onChangeNetwork={setNetworkId}
             onChangePublishedOnly={setPublishedOnly}
             onReset={handleClearFilters}
@@ -443,6 +455,7 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
+              layoutKey={`${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
             />
           </div>
 

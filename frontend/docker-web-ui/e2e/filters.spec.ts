@@ -95,7 +95,7 @@ test.describe('network membership and published-binding filters', () => {
     await expectGraph(page, expected);
   });
 
-  test('composes network and published-binding filters with the existing search', async ({
+  test('composes_network_and_published_host_port_filters_with_existing_search', async ({
     page,
     docker,
   }) => {
@@ -108,6 +108,7 @@ test.describe('network membership and published-binding filters', () => {
     });
     const webPrivate = await docker.createContainer('web-private', {
       networks: [frontend.name],
+      exposePorts: [7070],
     });
     const apiPublished = await docker.createContainer('api-published', {
       networks: [backend.name],
@@ -137,6 +138,11 @@ test.describe('network membership and published-binding filters', () => {
     });
 
     const expected = docker.expectedTopology();
+    const exposedPrivate = docker.inspectContainer(webPrivate.id);
+    expect(exposedPrivate.Config?.ExposedPorts?.['7070/tcp']).toBeDefined();
+    expect(expectedPortBindings(expectedContainer(expected, webPrivate.id))).toEqual([
+      expect.objectContaining({ private: 7070, public: null }),
+    ]);
     expect(
       expectedPortBindings(expectedContainer(expected, apiPaused.id)).some(
         (binding) => binding.public !== null,
@@ -145,11 +151,38 @@ test.describe('network membership and published-binding filters', () => {
 
     const snapshot = await openApp(page);
     await expectGraph(page, expected);
+    const publishedFilter = page.getByRole('checkbox', {
+      name: 'Published host ports (3)',
+    });
+    await expect(publishedFilter).toBeVisible();
+    const helpSummary = page.locator(
+      'summary[aria-label="Help: published host ports"]',
+    );
+    await helpSummary.focus();
+    await page.keyboard.press('Enter');
+    await expect(
+      page.getByText(/Counts running or paused containers with at least one Docker-reported/),
+    ).toBeVisible();
+    await expect(
+      page.getByText(/does not prove a service is listening or reachable/),
+    ).toBeVisible();
+    await expect(
+      page.getByText(/explicitly filtered or pinned networks may remain visible/),
+    ).toBeVisible();
+    await listButton(page, 'container', webPrivate.id).click();
+    await expect(page.getByTestId('details-container-ports')).toContainText(
+      '7070/tcp · not published by Docker',
+    );
+    await expect(page.getByTestId('details-container-port-0')).toHaveAttribute(
+      'data-binding-kind',
+      'not-published',
+    );
     await expect(
       page.getByTestId('graph-membership-note'),
     ).toContainText('not traffic or reachability');
 
     await page.getByTestId('published-filter').check();
+    await expect(publishedFilter).toBeVisible();
     await expectGraph(
       page,
       filterExpectedTopology(expected, '', { publishedOnly: true }),
@@ -175,8 +208,13 @@ test.describe('network membership and published-binding filters', () => {
     );
     await expect(listButton(page, 'container', webPublished.id)).toBeVisible();
     await expect(listButton(page, 'container', webPrivate.id)).toBeVisible();
+    const scopedPublishedFilter = page.getByRole('checkbox', {
+      name: 'Published host ports (1)',
+    });
+    await expect(scopedPublishedFilter).toBeVisible();
 
     await page.getByTestId('published-filter').check();
+    await expect(scopedPublishedFilter).toBeVisible();
     await expectGraph(
       page,
       filterExpectedTopology(expected, 'web', {
@@ -193,7 +231,7 @@ test.describe('network membership and published-binding filters', () => {
       `network ${frontend.name} (${frontend.id})`,
     );
     await expect(page.getByTestId('search-summary')).toContainText(
-      'published bindings',
+      'published host ports',
     );
     await expect(page.getByTestId('search-summary')).toContainText(
       'search "web"',
@@ -213,6 +251,27 @@ test.describe('network membership and published-binding filters', () => {
     await expect(
       page.getByTestId('network-list-empty'),
     ).toHaveCount(0);
+    await expect(page.getByTestId('search-no-results')).toHaveCount(0);
+    await expect(page.getByTestId('container-list-empty')).toHaveText(
+      'No containers match the current filters.',
+    );
+    await expect(page.getByTestId('count-visible-containers')).toHaveText(
+      'Containers visible: 0',
+    );
+
+    await page.getByTestId('filter-reset').click();
+    await page.getByTestId('search-input').fill('no-container-can-match-this');
+    await page.getByTestId('published-filter').check();
+    await expectGraph(page, { nodes: [], edges: [] });
+    await expect(page.getByTestId('search-no-results')).toContainText(
+      'No containers match the current filters.',
+    );
+    await expect(page.getByTestId('container-list-empty')).toHaveText(
+      'No containers match the current filters.',
+    );
+    await expect(page.getByTestId('count-visible-containers')).toHaveText(
+      'Containers visible: 0',
+    );
 
     await page.getByTestId('filter-reset').click();
     await expect(page.getByTestId('search-input')).toHaveValue('');

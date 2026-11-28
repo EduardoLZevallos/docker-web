@@ -11,6 +11,11 @@ export interface GraphNodeSnapshot {
   kind: 'container' | 'network';
   label: string;
   renderedPosition: { x: number; y: number };
+  modelPosition: { x: number; y: number };
+  renderedBounds: { x1: number; y1: number; x2: number; y2: number };
+  renderedLabelBounds: GraphNodeSnapshot['renderedBounds'];
+  renderedBodyBounds: GraphNodeSnapshot['renderedBounds'];
+  labelFontSize: number;
   classes: string[];
 }
 

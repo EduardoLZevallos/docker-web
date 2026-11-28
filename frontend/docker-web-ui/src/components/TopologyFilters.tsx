@@ -6,6 +6,7 @@ interface TopologyFiltersProps {
   networks: Network[];
   networkId: string;
   publishedOnly: boolean;
+  publishedCount: number;
   onChangeNetwork: (networkId: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
   onReset: () => void;
@@ -15,6 +16,7 @@ function TopologyFilters({
   networks,
   networkId,
   publishedOnly,
+  publishedCount,
   onChangeNetwork,
   onChangePublishedOnly,
   onReset,
@@ -67,8 +69,19 @@ function TopologyFilters({
           data-testid="published-filter"
           aria-describedby="published-filter-hint"
         />
-        <span>Published bindings</span>
+        <span>Published host ports ({publishedCount})</span>
       </label>
+
+      <details className="published-filter-help">
+        <summary aria-label="Help: published host ports">Help</summary>
+        <p>
+          Counts running or paused containers with at least one Docker-reported
+          host port mapping in the current search and network scope. This does
+          not prove a service is listening or reachable.
+          Networks follow matching containers; explicitly filtered or pinned
+          networks may remain visible.
+        </p>
+      </details>
 
       {hasActiveFilters && (
         <button
@@ -86,9 +99,8 @@ function TopologyFilters({
         Docker IDs.
       </p>
       <p className="filter-hint" id="published-filter-hint">
-        “Published bindings” means Docker-reported host port mappings on
-        running or paused containers. It is not proof of a listening service or
-        reachability.
+        Preview counts containers with at least one Docker-reported host mapping
+        in the current text and network scope, whether or not checked.
       </p>
     </div>
   );
