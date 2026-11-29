@@ -1,0 +1,34 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /frontend/docker-web-ui
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /backend
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /backend
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /frontend/docker-web-ui
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /deploy/docker-socket-proxy
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /backend/tests/e2e_assets
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

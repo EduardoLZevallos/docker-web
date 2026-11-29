@@ -9,11 +9,12 @@ nginx on loopback, with `/api/*` proxied to the Rust backend on the same origin.
 
 Prerequisites:
 
-- Linux with Docker Engine and Docker Compose v2.
+- Linux with Docker Engine 28 or newer and Docker Compose v2. Docker 28+ is
+  required for the expected loopback-only published-port behavior.
 - Access to the rootful Docker socket at `/var/run/docker.sock`, normally by
   running Docker as root or as a user in the `docker` group.
-- Outbound registry access on the first build for the Rust, Node, nginx, and
-  Debian base images.
+- Outbound access to the image registries and package repositories on the
+  first build. Installing from a release bundle only requires GHCR access.
 - Port `8080` free on `127.0.0.1`. Port `5173` is reserved for the development
   and demo Vite server and is not used by this deployment.
 - `backend/Cargo.lock` present in the checkout. The backend image builds with
@@ -47,13 +48,8 @@ Stop the stack and remove its compose-owned network and private socket volume:
 docker compose down -v --remove-orphans
 ```
 
-The default compose project is `docker-web`. For a disposable test stack, use a
-unique project name so it cannot overlap the backend E2E or demo fixtures:
-
-```sh
-docker compose -p docker-web-prod-smoke-$$ up --build -d
-docker compose -p docker-web-prod-smoke-$$ down -v --remove-orphans
-```
+The default Compose project is `docker-web`. To test the deployment without
+reading your host inventory, run the isolated [production smoke](#production-smoke).
 
 ## Services
 
@@ -68,16 +64,17 @@ read-only. The backend mounts only the shared named volume
 `docker-api-socket` read-only. The web container mounts neither the host socket
 nor the private socket volume. There is no Docker TCP listener.
 
-The proxy creates the private socket directory as `root:dockerproxy` mode
-`0770` and the socket as mode `0660`; the backend runs as UID/GID `10001`.
-Only the proxy and backend can reach that socket.
+The proxy has no network interface other than loopback and runs as UID/GID
+`0:10001` with all capabilities dropped. Its private socket is mode `0660` in a
+`root:10001` directory of mode `0710`. The backend runs as UID/GID `10001`, and
+web nginx runs as a non-root user; both also drop all capabilities.
 
 ## Docker API policy
 
 The proxy is deny-by-default and accepts only `GET` requests for the client
-operations the backend uses. Bollard 0.16 with API version `1.44` emits
-unversioned Unix-socket paths, so the proxy accepts the actual request paths
-and rewrites them to the versioned Docker API before forwarding:
+operations the backend uses. The client is configured for API version `1.44`.
+The proxy accepts the following versioned and unversioned paths, and forwards
+each to its fixed API `1.44` upstream path:
 
 - `GET /_ping` or `GET /v1.44/_ping`
 - `GET /containers/json` or `GET /v1.44/containers/json` (query arguments are
@@ -108,9 +105,11 @@ path, for example:
 DOCKER_HOST_SOCKET_PATH=/run/user/1000/docker.sock docker compose up --build
 ```
 
-The default supported deployment is a rootful Docker daemon. A rootless socket
-may require additional ownership or capability adjustments to the proxy
-container.
+The supported deployment is a standard rootful Docker daemon. A nonstandard
+socket must be accessible to the proxy's configured UID/GID; rootless Docker
+is not covered by release tests. Recreate the proxy if the daemon replaces the
+socket inode. A read-only bind mount does not enforce a read-only Docker API;
+the proxy's allowlist is what restricts requests from the backend.
 
 ## Verification
 
@@ -128,48 +127,61 @@ The only published listener should be loopback:
 ss -ltnp | grep ':8080'
 ```
 
-Test the proxy boundary through the backend container without mutating Docker:
+Test the proxy boundary through its private Unix socket without mutating Docker:
 
 ```sh
-docker compose exec -T backend curl -sS --unix-socket /run/docker-api/docker.sock \
+docker compose exec -T docker-socket-proxy curl -sS --unix-socket /run/docker-api/docker.sock \
   -o /dev/null -w '%{http_code}\n' http://localhost/v1.44/_ping
-docker compose exec -T backend curl -sS --unix-socket /run/docker-api/docker.sock \
+docker compose exec -T docker-socket-proxy curl -sS --unix-socket /run/docker-api/docker.sock \
   -o /dev/null -w '%{http_code}\n' http://localhost/v1.44/images/json
 ```
 
 The first request should return `200`; the out-of-scope read should return
 `403`.
 
-## Latest production smoke
+## Production smoke
 
-Validated on 2026-11-27 from a fresh source-only snapshot (no `.env` files,
-`node_modules`, `dist`, `target`, logs, or test artifacts; includes
-`backend/Cargo.lock`, Dockerfiles, `deploy/`, and proposed frontend files) using
-a disposable compose project and the real host Docker daemon. `docker compose
-config -q` and the image build passed. The loopback stack served `/` and
-`/api/{health,config,topology}` on `127.0.0.1:8080`, reported
-`"status":"healthy","docker":true`, and the topology container/network ID sets
-matched the live daemon inventory. The production bundle contained no E2E
-bridge. The socket proxy returned `200` for the six allowlisted GETs, `403` for
-out-of-scope reads, and `405` for non-GET requests. Stopping only
-`docker-socket-proxy` produced `"status":"degraded","docker":false` and a `503`
-from `/api/topology`; starting it restored both on the same backend container
-(same ID and start time). Project containers, network, and volume were removed
-with `down -v --remove-orphans`; no prune was run.
+Run the isolated DinD acceptance smoke from the repository root. It requires an
+available outer Docker daemon and Docker Engine 28+; the test starts a private
+DinD daemon for all application resources and cleans up its owned resources.
 
-Artifacts: `/tmp/opencode/mvp_prod_smoke_20261127T223101Z_3205067/` (snapshot,
-manifest, checksums, and logs). The built `docker-web/*:local` images were left
-in place, not pruned.
+```sh
+bash backend/tests/run_production_smoke.sh build
+```
+
+The release workflow uses the same smoke in `prebuilt` mode: it loads the
+candidate image archives into the private daemon and verifies their image IDs
+before startup. No production service is started on the outer daemon.
+
+## E2E coverage in CI
+
+The `CI required` check includes two independent source-line coverage gates:
+
+| Suite | Measured baseline | CI minimum |
+| --- | ---: | ---: |
+| Rust API against isolated Docker | 337/400 (84.25%) | 84% |
+| Chromium UI against the real API and isolated Docker | 3,328/3,534 (94.17%) | 94.17% |
+
+Unit tests, mocked-browser tests, and the production smoke do not contribute
+to either percentage. The CI job summaries show the measurements and attach
+JSON reports. The thresholds in [CI](.github/workflows/ci.yml) cause the check
+to fail if new code drops either percentage below its minimum. See the
+[backend](backend/tests/e2e_assets/README.md) and
+[frontend](frontend/docker-web-ui/README.md) instructions to reproduce them.
 
 ## Known single-host limitations
 
 - One local Docker daemon per deployment. Remote Docker hosts, multiple
   contexts, Swarm managers, and Docker TCP endpoints are not supported.
-- No authentication, authorization, TLS, or multi-user isolation. The viewer
-  is intentionally published only on `127.0.0.1`. Do not expose it beyond
-  loopback without adding an authenticated reverse proxy.
-- The viewer reads the whole local daemon inventory, not a filtered per-user
-  or per-project subset.
+- No built-in authentication, authorization, TLS, or multi-user isolation. Keep
+  the published listener on loopback. For remote operator access, use an SSH
+  tunnel (`ssh -L 8080:127.0.0.1:8080 host`) or place an HTTPS reverse proxy
+  with authentication and access controls in front of it; terminate TLS and
+  restrict who can reach it. Do not expose the unauthenticated listener directly
+  to a network.
+- The viewer reads the whole local Docker daemon inventory: all containers,
+  networks, addresses, and published-port metadata visible to that daemon, not
+  a filtered per-user or per-project subset.
 - Discovery is polling only; there is no Docker event stream or historical
   timeline.
 - The proxy is an allowlist for the current read-only API needs, not a general
@@ -185,3 +197,26 @@ in place, not pruned.
 
 The development and demo paths use Vite on port `5173` and are separate from
 the production compose stack.
+
+## Release bundle
+
+Download `docker-web-vX.Y.Z.tar.gz` and `SHA256SUMS` from the same
+[GitHub release](https://github.com/EduardoLZevallos/docker-web/releases). Verify
+the archive according to [SECURITY.md](SECURITY.md) before extracting it into
+an empty directory, then run:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS
+tar -xzf docker-web-vX.Y.Z.tar.gz
+docker compose pull
+docker compose up -d --no-build --wait
+```
+
+The bundle contains `compose.yaml` and `deploy/config/config.yaml`. Release
+images are published for `linux/amd64` and `linux/arm64`. The Compose release
+images are `ghcr.io/eduardolzevallos/docker-web/backend`,
+`ghcr.io/eduardolzevallos/docker-web/web`, and
+`ghcr.io/eduardolzevallos/docker-web/docker-socket-proxy`. Verify the release
+archive and image digests against the associated GitHub release and attestations
+before deployment. For upgrades, keep local configuration changes separately
+and use the Compose file from the new verified release.

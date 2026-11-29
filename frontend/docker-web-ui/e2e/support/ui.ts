@@ -362,13 +362,13 @@ export async function expectContainerDetails(
 }
 
 export async function expectNoHorizontalOverflow(page: Page): Promise<void> {
-  const metrics = await page.evaluate(() => ({
-    clientWidth: document.documentElement.clientWidth,
-    scrollWidth: document.documentElement.scrollWidth,
-    bodyScrollWidth: document.body.scrollWidth,
-    innerWidth: window.innerWidth,
-  }));
-  expect(metrics.innerWidth).toBe(metrics.clientWidth);
-  expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.clientWidth + 1);
-  expect(metrics.bodyScrollWidth).toBeLessThanOrEqual(metrics.innerWidth + 1);
+  // A viewport change can precede React's resize handlers and graph relayout.
+  await expect.poll(() => page.evaluate(() => {
+    const root = document.documentElement;
+    return Math.max(
+      Math.abs(window.innerWidth - root.clientWidth),
+      root.scrollWidth - root.clientWidth,
+      document.body.scrollWidth - window.innerWidth,
+    );
+  })).toBeLessThanOrEqual(1);
 }

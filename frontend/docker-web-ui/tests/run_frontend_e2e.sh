@@ -131,6 +131,13 @@ elif [ -n "${PLAYWRIGHT_ARGS:-}" ]; then
 fi
 
 export VITE_E2E=true
+coverage_enabled=0
+if [ "${E2E_COVERAGE:-false}" = "true" ]; then
+    coverage_enabled=1
+    export E2E_COVERAGE=true
+    export E2E_COVERAGE_MIN="${E2E_COVERAGE_MIN:-94.17}"
+    rm -rf "$frontend_dir/coverage"
+fi
 export E2E_PLAYWRIGHT_TIMEOUT_SECONDS="${E2E_PLAYWRIGHT_TIMEOUT_SECONDS:-$overall_timeout}"
 
 if ! run_step "typecheck and E2E UI build" "$build_timeout" \
@@ -151,4 +158,11 @@ if ! run_step "Playwright against backend and private DinD" "$remaining" \
     playwright_frontend_e2e --ignored --exact --nocapture; then
     echo "error: frontend browser E2E failed" >&2
     exit 1
+fi
+
+if [ "$coverage_enabled" -eq 1 ]; then
+    if ! npm --prefix "$frontend_dir" run report:e2e-coverage; then
+        echo "error: frontend E2E coverage report failed" >&2
+        exit 1
+    fi
 fi

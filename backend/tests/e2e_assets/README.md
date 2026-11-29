@@ -123,9 +123,8 @@ were not executed.
   `--registry-mirror=https://mirror.gcr.io` to avoid anonymous Docker Hub rate
   limits; Docker falls back to Docker Hub when the mirror is unavailable. This
   affects only the inner fixture daemon, not host Docker configuration.
-- `backend/Cargo.lock` must exist locally (it is intentionally gitignored). The
-  test image builds with `cargo build --locked`; generate the lockfile with a
-  normal backend build first if it is missing.
+- `backend/Cargo.lock` must exist and is committed with the backend. Both the
+  test image build and host E2E test invocation use Cargo's `--locked` mode.
 - Run serially. Each scenario controls its own daemon and socket lifecycle, so
   parallel runs would overlap infrastructure. Invoke the target through
   `backend/tests/run_backend_e2e.sh`; the harness requires the runner-provided
@@ -145,6 +144,30 @@ against that binary. Inner fixture containers and networks carry a run-ID label.
 The fixture daemon enables IPv6 for user-defined networks with a private
 `fd00:dead:beef::/64` default-bridge range so dual-stack attachment and host
 binding coverage uses real Docker data without host network configuration.
+
+## Backend source coverage
+
+The isolated suite can instrument the real production backend binary with Rust
+LLVM source-based line coverage. On Rust 1.90.0, run:
+
+```sh
+DOCKER_WEB_E2E_COVERAGE_DIR=/tmp/docker-web-backend-coverage \
+  backend/tests/run_backend_e2e.sh --nocapture
+```
+
+The runner builds the production backend binary in its fixture image with
+`-Cinstrument-coverage`, extracts
+that same binary for `llvm-cov`, and mounts the requested host directory into
+each backend container. The binary writes unique raw profiles there, so the
+profiles survive normal teardown, forced backend stops, and harness startup
+failures. LLVM tools are installed from the active Rust toolchain's
+`llvm-tools-preview` component when needed. `coverage.json` is the
+machine-readable LLVM export; the runner prints covered/total source lines and
+checks `DOCKER_WEB_E2E_MIN_LINE_COVERAGE` (default: 84). The baseline measured
+with Rust 1.90.0 and the 39 passing isolated E2E tests was 337/400 executable
+source lines (84.25%, integer floor 84%). The report includes all five
+production Rust source files, including the `lib.rs` module root with no
+executable lines.
 
 Cleanup runs after normal return, body panic, diagnostics failure, a real
 startup panic, or deterministic startup-failure injection. It removes labeled

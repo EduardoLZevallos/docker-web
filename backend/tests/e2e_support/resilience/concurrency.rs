@@ -10,7 +10,8 @@ use std::{
 use bollard::{
     container::{ListContainersOptions, RemoveContainerOptions, StopContainerOptions},
     models::{ContainerSummary, HostConfig},
-    network::{ConnectNetworkOptions, DisconnectNetworkOptions, ListNetworksOptions},
+    network::{ConnectNetworkOptions, DisconnectNetworkOptions},
+    query_parameters::{InspectContainerOptions, ListNetworksOptions, ListNetworksOptionsBuilder},
 };
 use serde_json::Value;
 use tokio::{
@@ -553,15 +554,18 @@ async fn given_concurrent_readers_when_bounded_topology_mutations_run_then_snaps
             }
 
             assert!(
-                h.docker.inspect_container(&c4.id, None).await.is_err(),
+                h.docker
+                    .inspect_container(&c4.id, None::<InspectContainerOptions>)
+                    .await
+                    .is_err(),
                 "removed transient container {} must be absent from Docker inspect",
                 c4.id
             );
             let remaining_fixture_networks = h
                 .docker
-                .list_networks(Some(ListNetworksOptions {
-                    filters: filter.clone(),
-                }))
+                .list_networks(Some(
+                    ListNetworksOptionsBuilder::new().filters(&filter).build(),
+                ))
                 .await
                 .unwrap();
             assert!(
@@ -579,7 +583,7 @@ async fn given_concurrent_readers_when_bounded_topology_mutations_run_then_snaps
                 .collect();
             let full_networks: NetworkManifest = h
                 .docker
-                .list_networks::<String>(None)
+                .list_networks(None::<ListNetworksOptions>)
                 .await
                 .unwrap()
                 .into_iter()
@@ -593,7 +597,7 @@ async fn given_concurrent_readers_when_bounded_topology_mutations_run_then_snaps
                 expected_containers.insert(id.clone(), known_metadata(&summary));
                 let inspect = h
                     .docker
-                    .inspect_container(&id, None)
+                    .inspect_container(&id, None::<InspectContainerOptions>)
                     .await
                     .unwrap_or_else(|error| panic!("inspect surviving fixture {id}: {error}"));
                 let attachments = inspect

@@ -1,3 +1,6 @@
+// Keep existing fixture option structs while Bollard still accepts them.
+#![allow(deprecated)]
+
 mod e2e_support;
 
 use std::{collections::HashMap, fs, path::PathBuf, time::Duration};

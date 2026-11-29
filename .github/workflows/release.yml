@@ -1,0 +1,268 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  required-ci:
+    name: Required CI
+    needs: validate-tag
+    uses: ./.github/workflows/ci.yml
+
+  validate-tag:
+    name: Validate protected release tag
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      source_sha: ${{ steps.validate.outputs.source_sha }}
+    steps:
+      - name: Checkout exact tag commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify strict version, protected tag, main ancestry, and CI identity
+        id: validate
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          TAG_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$REF_PROTECTED" == true ]]
+          test "$(git rev-parse "refs/tags/$REF_NAME^{commit}")" = "$TAG_SHA"
+          git merge-base --is-ancestor "$TAG_SHA" origin/main
+          printf 'source_sha=%s\n' "$TAG_SHA" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build and scan (${{ matrix.arch }})
+    needs: [required-ci, validate-tag]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout validated source SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.validate-tag.outputs.source_sha }}
+          persist-credentials: false
+      - name: Install Ubuntu release utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends jq skopeo
+      - name: Install checksum-verified Syft and Grype
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/release-tools"
+          mkdir -p "$bin"
+          install_tool() {
+            local tool="$1" version="$2" checksum="$3"
+            local asset="${tool}_${version}_linux_${ARCH}.tar.gz"
+            curl --fail --location --retry 3 --output "$bin/$asset" "https://github.com/anchore/$tool/releases/download/v$version/$asset"
+            printf '%s  %s\n' "$checksum" "$bin/$asset" | sha256sum --check --strict
+            tar -xzf "$bin/$asset" -C "$bin" "$tool"
+          }
+          case "$ARCH" in
+            amd64)
+              install_tool syft 1.57.2 ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+              install_tool grype 0.122.1 f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538 ;;
+            arm64)
+              install_tool syft 1.57.2 8efe605309c98798e1ee0cffdcf8c05ca26819b4cd44c0b03650f1e963e9bdb6
+              install_tool grype 0.122.1 819e5be3d9516432fedb7b6b56df7306c3a16607606dfc05826eefbb00e471da ;;
+            *) exit 1 ;;
+          esac
+          "$bin/grype" db update
+          printf '%s\n' "$bin" >> "$GITHUB_PATH"
+          echo 'GRYPE_DB_AUTO_UPDATE=false' >> "$GITHUB_ENV"
+      - name: Verify native Buildx and compose
+        run: |
+          docker info
+          docker buildx version
+          docker compose version
+      - name: Install Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: frontend/docker-web-ui/package-lock.json
+      - name: Audit frontend dependencies
+        id: npm-audit
+        continue-on-error: true
+        working-directory: frontend/docker-web-ui
+        run: |
+          npm ci --ignore-scripts --no-audit
+          npm audit --audit-level=high
+      - name: Scan Rust dependency lockfile
+        id: rust-scan
+        continue-on-error: true
+        run: |
+          mkdir -p "dist/scans-${{ matrix.arch }}"
+          report="dist/scans-${{ matrix.arch }}/backend-dependencies"
+          syft scan dir:backend --override-default-catalogers rust-cargo-lock-cataloger -o "syft-json=$report.syft.json"
+          test "$(jq '[.artifacts[] | select(.type == "rust-crate")] | length' "$report.syft.json")" -gt 0
+          grype "sbom:$report.syft.json" --fail-on high -o json > "$report.grype.json"
+      - name: Build native candidate OCI archives and smoke configuration
+        run: python3 scripts/release.py build "${{ matrix.arch }}" "dist/candidate-${{ matrix.arch }}"
+      - name: Generate SBOMs and scan candidate archives
+        run: |
+          set -euo pipefail
+          artifact="dist/candidate-${{ matrix.arch }}"
+          report="dist/scans-${{ matrix.arch }}"
+          mkdir -p "$report"
+          failed=0
+          for service in backend web docker-socket-proxy; do
+            syft scan "oci-archive:$artifact/$service.oci.tar" -o "spdx-json=$artifact/$service.spdx.json" -o "syft-json=$report/$service.syft.json"
+            test "$(jq '.artifacts | length' "$report/$service.syft.json")" -gt 0
+            if ! grype "sbom:$report/$service.syft.json" --fail-on high -o json > "$report/$service.grype.json"; then
+              echo "::error title=Image scan failed::$service (linux/${{ matrix.arch }}) did not pass the High/Critical gate."
+              failed=1
+            fi
+            cp "$report/$service.grype.json" "$artifact/$service.grype.json"
+          done
+          exit "$failed"
+      - name: Upload scanner reports even when the gate blocks
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scans-${{ matrix.arch }}
+          path: dist/scans-${{ matrix.arch }}/
+          if-no-files-found: warn
+      - name: Require dependency scans to pass
+        env:
+          NPM_OUTCOME: ${{ steps.npm-audit.outcome }}
+          RUST_OUTCOME: ${{ steps.rust-scan.outcome }}
+        run: |
+          test "$NPM_OUTCOME" = success
+          test "$RUST_OUTCOME" = success
+      - name: Run prebuilt native production smoke test
+        run: bash backend/tests/run_production_smoke.sh prebuilt "dist/candidate-${{ matrix.arch }}/smoke/compose.yaml"
+      - name: Remove temporary smoke compose files
+        if: always()
+        run: rm -rf "dist/candidate-${{ matrix.arch }}/smoke"
+      - name: Upload architecture candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: candidate-${{ matrix.arch }}
+          path: dist/candidate-${{ matrix.arch }}/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish and attest release
+    needs: [required-ci, validate-tag, build]
+    runs-on: ubuntu-24.04
+    environment: production-release
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout validated source SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.validate-tag.outputs.source_sha }}
+          persist-credentials: false
+      - name: Install publisher utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends jq skopeo
+      - name: Download both architecture candidates
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: candidate-*
+          path: dist
+          merge-multiple: false
+      - name: Configure temporary registry credentials
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/docker-config"
+          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          printf '%s' "$GH_TOKEN" | docker login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          echo "REGISTRY_AUTH_FILE=$DOCKER_CONFIG/config.json" >> "$GITHUB_ENV"
+          echo "registry=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+        id: registry
+      - name: Assemble and stage candidates
+        id: publish
+        run: python3 scripts/release.py publish dist "$GITHUB_REF_NAME" "ghcr.io/${GITHUB_REPOSITORY,,}"
+      - name: Attest release archive and manifest
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: |
+            dist/release/docker-web-${{ github.ref_name }}.tar.gz
+            dist/release/release-manifest.json
+      - name: Attest published OCI indexes
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-name: ${{ steps.registry.outputs.registry }}/backend
+          subject-digest: ${{ steps.publish.outputs.backend }}
+          push-to-registry: true
+      - name: Attest web OCI index
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-name: ${{ steps.registry.outputs.registry }}/web
+          subject-digest: ${{ steps.publish.outputs.web }}
+          push-to-registry: true
+      - name: Attest docker-socket-proxy OCI index
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-name: ${{ steps.registry.outputs.registry }}/docker-socket-proxy
+          subject-digest: ${{ steps.publish.outputs.docker-socket-proxy }}
+          push-to-registry: true
+      - name: Verify attestations and anonymous digest access
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          verify() {
+            gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "$GITHUB_REF"
+          }
+          verify "dist/release/docker-web-$GITHUB_REF_NAME.tar.gz"
+          while IFS= read -r image; do
+            if ! skopeo inspect --no-creds --raw "docker://$image" >/dev/null; then
+              echo 'Enable public GHCR package visibility for all three staged packages and rerun the publish job.' >&2
+              exit 1
+            fi
+            verify "oci://$image"
+          done < <(jq -r '.images[].ref' dist/release/release-manifest.json)
+      - name: Promote immutable version tags after attestations
+        run: python3 scripts/release.py promote dist "$GITHUB_REF_NAME" "ghcr.io/${GITHUB_REPOSITORY,,}"
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            dist/release/docker-web-"$GITHUB_REF_NAME".tar.gz \
+            dist/release/SHA256SUMS \
+            dist/release/release-manifest.json \
+            dist/release/evidence/*.json \
+            --verify-tag --generate-notes

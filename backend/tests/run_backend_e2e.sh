@@ -9,6 +9,8 @@ build_pid=""
 test_pid=""
 test_isolated=0
 shutdown_timeout="${DOCKER_WEB_E2E_SHUTDOWN_TIMEOUT_SECONDS:-120}"
+coverage_dir="${DOCKER_WEB_E2E_COVERAGE_DIR:-}"
+coverage_work=""
 
 remove_image() {
     local attempt
@@ -49,6 +51,9 @@ cleanup() {
     stop_build
     if [ -n "$context" ]; then
         rm -rf "$context"
+    fi
+    if [ -n "$coverage_work" ]; then
+        rm -rf "$coverage_work"
     fi
     if ! remove_image; then
         echo "error: owned test image $tag remains after cleanup" >&2
@@ -119,7 +124,16 @@ mkdir -p "$context/backend"
 cp "$root/backend/Cargo.toml" "$root/backend/Cargo.lock" "$context/backend/"
 cp -R "$root/backend/src" "$context/backend/src"
 
+build_args=()
+if [ -n "$coverage_dir" ]; then
+    mkdir -p "$coverage_dir"
+    coverage_dir="$(realpath "$coverage_dir")"
+    coverage_profile_dir="$(mktemp -d "$coverage_dir/profiles.XXXXXXXX")"
+    build_args+=(--build-arg E2E_COVERAGE=1)
+fi
+
 docker build \
+    "${build_args[@]}" \
     --file "$root/backend/tests/e2e_assets/Dockerfile" \
     --tag "$tag" \
     "$context" &
@@ -131,6 +145,14 @@ if ! wait "$build_pid"; then
 fi
 build_pid=""
 
+if [ -n "$coverage_dir" ]; then
+    coverage_work="$(mktemp -d)"
+    container_id="$(docker create "$tag")"
+    docker cp "$container_id:/usr/local/bin/docker-web" "$coverage_work/docker-web"
+    docker rm "$container_id" >/dev/null
+    export DOCKER_WEB_E2E_COVERAGE_DIR="$coverage_profile_dir"
+fi
+
 export DOCKER_WEB_E2E_SUITE_IMAGE="$tag"
 
 test_args=(
@@ -140,10 +162,23 @@ test_args=(
     --test-threads=1
 )
 if command -v setsid >/dev/null 2>&1; then
-    setsid cargo test "${test_args[@]}" "$@" &
+    setsid cargo test --locked "${test_args[@]}" "$@" &
     test_isolated=1
 else
-    cargo test "${test_args[@]}" "$@" &
+    cargo test --locked "${test_args[@]}" "$@" &
 fi
 test_pid=$!
-wait "$test_pid"
+test_status=0
+wait "$test_pid" || test_status=$?
+test_pid=""
+if [ -n "$coverage_dir" ]; then
+    bash "$script_dir/coverage_backend_e2e.sh" "$coverage_profile_dir" "$coverage_work/docker-web"
+    coverage_status=$?
+    if [ -f "$coverage_profile_dir/coverage.json" ]; then
+        cp "$coverage_profile_dir/coverage.json" "$coverage_dir/coverage.json" || exit 1
+    fi
+    if [ "$test_status" -eq 0 ] && [ "$coverage_status" -ne 0 ]; then
+        exit "$coverage_status"
+    fi
+fi
+exit "$test_status"

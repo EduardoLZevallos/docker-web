@@ -12,6 +12,9 @@
 **/dist
 **/build
 **/target
+**/coverage
+**/playwright-report
+**/test-results*
 
 backend/tests
 frontend/docker-web-ui/e2e

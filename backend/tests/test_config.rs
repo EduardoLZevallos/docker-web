@@ -25,8 +25,6 @@ fn load_with_valid_config_file_returns_config_object() {
         log_file_path: "/var/log/app.log"
         metrics_log_file_path: "/var/log/metrics.log"
         frontend_theme: "light"
-        auth:
-          username: "admin"
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
@@ -36,9 +34,34 @@ fn load_with_valid_config_file_returns_config_object() {
     assert_eq!(config.docker_socket_path, "/var/run/docker.sock");
     assert_eq!(config.logging_level, "info");
     assert_eq!(config.frontend_theme, "light");
-    assert_eq!(config.auth.as_ref().unwrap().username, "admin");
-    assert!(config.auth.as_ref().unwrap().password_hash.is_none());
+    assert!(config.auth.is_none());
     assert!(!config.demo_mode);
+}
+
+#[test_log::test]
+fn load_with_unsupported_auth_returns_clear_secret_free_error() {
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 120
+        bind_address: "127.0.0.1:8080"
+        logging_level: "info"
+        log_file_path: "/var/log/app.log"
+        metrics_log_file_path: "/var/log/metrics.log"
+        frontend_theme: "light"
+        auth:
+          username: "admin"
+          password_hash: "must-not-be-logged"
+    "#;
+
+    let (_dir, config_path) = create_test_config(config_content);
+    let result = Config::load(config_path);
+
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected unsupported authentication to be rejected");
+    };
+    assert!(message.contains("Authentication configuration is not supported"));
+    assert!(!message.contains("must-not-be-logged"));
 }
 
 #[test_log::test]
@@ -130,7 +153,7 @@ fn with_defaults_when_called_returns_default_config() {
     assert_eq!(config.frontend_theme, "light");
     assert!(config.auth.is_none());
     assert!(!config.demo_mode);
-    
+
     // Validate that default config passes validation
     assert!(config.validate().is_ok());
 }

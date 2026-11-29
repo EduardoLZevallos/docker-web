@@ -8,6 +8,7 @@ use bollard::{
     container::{ListContainersOptions, RemoveContainerOptions, StopContainerOptions},
     models::{HealthConfig, HostConfig, RestartPolicy, RestartPolicyNameEnum},
     network::ConnectNetworkOptions,
+    query_parameters::StartContainerOptions,
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, time::Duration};
@@ -214,7 +215,10 @@ async fn inactive_fixture(
     let (net, nid) = network(h, &format!("{stem}-net")).await;
     let id = create(h, stem, cmd, &net, None, None).await;
     if action != "created" {
-        h.docker.start_container::<String>(&id, None).await.unwrap();
+        h.docker
+            .start_container(&id, None::<StartContainerOptions>)
+            .await
+            .unwrap();
     }
     match action {
         "stopped" => h
@@ -284,7 +288,7 @@ async fn given_mixed_lifecycle_states_when_topology_read_then_only_active_member
             let running =
                 create(h, "mixed-running", &["sh", "-c", "sleep 300"], &a, None, None).await;
             h.docker
-                .start_container::<String>(&running, None)
+                .start_container(&running, None::<StartContainerOptions>)
                 .await
                 .unwrap();
             h.docker
@@ -300,7 +304,7 @@ async fn given_mixed_lifecycle_states_when_topology_read_then_only_active_member
 
             let paused = create(h, "mixed-paused", &["sh", "-c", "sleep 300"], &b, None, None).await;
             h.docker
-                .start_container::<String>(&paused, None)
+                .start_container(&paused, None::<StartContainerOptions>)
                 .await
                 .unwrap();
             h.docker.pause_container(&paused).await.unwrap();
@@ -310,7 +314,7 @@ async fn given_mixed_lifecycle_states_when_topology_read_then_only_active_member
                 create(h, "mixed-created", &["sh", "-c", "sleep 300"], &a, None, None).await;
             let exited = create(h, "mixed-exited", &["sh", "-c", "exit 0"], &b, None, None).await;
             h.docker
-                .start_container::<String>(&exited, None)
+                .start_container(&exited, None::<StartContainerOptions>)
                 .await
                 .unwrap();
             fixtures::wait_state(h, &exited, "exited", LIMIT).await;
@@ -415,7 +419,10 @@ async fn given_running_container_when_both_apis_read_then_it_is_visible_with_its
             fixtures::ensure_image(h).await;
             let (net, nid) = network(h, "running-net").await;
             let id = create(h, "running", &["sh", "-c", "sleep 300"], &net, None, None).await;
-            h.docker.start_container::<String>(&id, None).await.unwrap();
+            h.docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .unwrap();
             fixtures::wait_state(h, &id, "running", LIMIT).await;
             let row = record(h, &id, "running").await;
             assert_record_status(&row, "up");
@@ -499,7 +506,10 @@ async fn given_paused_container_when_topology_read_then_it_keeps_its_network_edg
             fixtures::ensure_image(h).await;
             let (net, nid) = network(h, "pause-net").await;
             let id = create(h, "paused", &["sh", "-c", "sleep 300"], &net, None, None).await;
-            h.docker.start_container::<String>(&id, None).await.unwrap();
+            h.docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .unwrap();
             h.docker.pause_container(&id).await.unwrap();
             assert_eq!(
                 fixtures::inspect(h, &id).await.state.unwrap().paused,
@@ -532,7 +542,10 @@ async fn given_unpaused_container_when_topology_read_then_it_is_visible_with_its
             fixtures::ensure_image(h).await;
             let (net, nid) = network(h, "unpause-net").await;
             let id = create(h, "unpaused", &["sh", "-c", "sleep 300"], &net, None, None).await;
-            h.docker.start_container::<String>(&id, None).await.unwrap();
+            h.docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .unwrap();
             h.docker.pause_container(&id).await.unwrap();
             h.docker.unpause_container(&id).await.unwrap();
             fixtures::wait_state(h, &id, "running", LIMIT).await;
@@ -558,7 +571,10 @@ async fn given_running_container_when_docker_restarts_it_then_id_and_edge_are_pr
                 None,
             )
             .await;
-            h.docker.start_container::<String>(&id, None).await.unwrap();
+            h.docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .unwrap();
             let old = fixtures::inspect(h, &id).await.id.unwrap();
             h.docker
                 .restart_container(
@@ -611,7 +627,10 @@ async fn given_restarting_container_when_inspect_brackets_http_then_it_is_visibl
                 None,
             )
             .await;
-            h.docker.start_container::<String>(&id, None).await.unwrap();
+            h.docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .unwrap();
             fixtures::wait_state(h, &id, "restarting", Duration::from_secs(90)).await;
             assert_eq!(
                 fixtures::inspect(h, &id).await.id.as_deref(),
@@ -633,7 +652,10 @@ async fn given_removed_container_when_both_apis_read_then_it_is_absent_without_s
             fixtures::ensure_image(h).await;
             let (net, _) = network(h, "removed-net").await;
             let id = create(h, "removed", &["sh", "-c", "sleep 300"], &net, None, None).await;
-            h.docker.start_container::<String>(&id, None).await.unwrap();
+            h.docker
+                .start_container(&id, None::<StartContainerOptions>)
+                .await
+                .unwrap();
             h.docker
                 .remove_container(
                     &id,
@@ -693,7 +715,10 @@ async fn health_fixture(h: &E2eHarness, healthy_after: bool) {
         Some(health),
     )
     .await;
-    h.docker.start_container::<String>(&id, None).await.unwrap();
+    h.docker
+        .start_container(&id, None::<StartContainerOptions>)
+        .await
+        .unwrap();
     wait_health(h, &id, "unhealthy").await;
     if healthy_after {
         let exec = h

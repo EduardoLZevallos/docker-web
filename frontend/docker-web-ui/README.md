@@ -98,6 +98,17 @@ The backend provides `BACKEND_URL`, `E2E_DOCKER_SOCKET`, `E2E_RUN_ID`,
 `E2E_DIND_ID`, `E2E_BACKEND_ID`, `E2E_RUN_LABEL`, and, when configured,
 `E2E_OUTER_DOCKER_HOST` to the browser process.
 
+To collect real-browser frontend source-line coverage through the same isolated
+DinD suite, run `E2E_COVERAGE=true frontend/docker-web-ui/tests/run_frontend_e2e.sh`.
+Only this E2E build enables Vite source maps; normal production builds remain
+uninstrumented. Chromium precise coverage is mapped back to production TS/TSX.
+Reports are written to `coverage/`: `e2e-summary.json` contains the enforced
+line metric and `coverage-final.json` contains per-file coverage; raw Chromium
+captures are under `coverage/raw/`. Missing captures or any executable
+production TS/TSX mapping fails the run; type-only `src/types.ts` has no emitted
+browser code. The default floor is the measured baseline, 94.17% (3328/3534
+source lines); `E2E_COVERAGE_MIN` overrides it.
+
 Playwright owns its inner Docker fixtures. Every network and container is
 created with `docker --host <E2E_DOCKER_SOCKET>` and carries both the harness
 run label (`E2E_RUN_LABEL=E2E_RUN_ID`) and a per-test

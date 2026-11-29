@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  workflow_call:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.90.0
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --component rustfmt --component clippy
+          rustup default 1.90.0
+      - name: Format and lint
+        working-directory: backend
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Library, config, and broken-socket tests
+        run: |
+          cargo test --locked --manifest-path backend/Cargo.toml --lib
+          cargo test --locked --manifest-path backend/Cargo.toml --test test_config
+          cargo test --locked --manifest-path backend/Cargo.toml --test test_api get_containers_with_broken_docker_socket_returns_503
+      - name: Test release manifest and Compose handling
+        run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
+
+  backend-e2e:
+    name: Backend isolated E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Rust 1.90.0
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal --component llvm-tools-preview
+          rustup default 1.90.0
+      - name: Run isolated backend E2E and require 84% line coverage
+        env:
+          DOCKER_WEB_E2E_COVERAGE_DIR: ${{ runner.temp }}/backend-e2e-coverage
+          DOCKER_WEB_E2E_MIN_LINE_COVERAGE: '84'
+        run: bash backend/tests/run_backend_e2e.sh
+      - name: Upload backend coverage
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: backend-e2e-coverage
+          path: ${{ runner.temp }}/backend-e2e-coverage/coverage.json
+          if-no-files-found: warn
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: frontend/docker-web-ui/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: frontend/docker-web-ui
+        run: npm ci
+      - name: Typecheck, unit tests, and production build
+        working-directory: frontend/docker-web-ui
+        run: |
+          npm run typecheck
+          npm run test:unit
+          npm run build
+      - name: Install Chromium
+        working-directory: frontend/docker-web-ui
+        run: npx playwright install --with-deps chromium
+      - name: Run isolated mocked browser suite
+        working-directory: frontend/docker-web-ui
+        run: npm run test:e2e:mock
+      - name: Install Rust for isolated browser E2E launcher
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal
+          rustup default 1.90.0
+      - name: Run real browser E2E and require 94.17% line coverage
+        env:
+          E2E_COVERAGE: 'true'
+          E2E_COVERAGE_MIN: '94.17'
+        run: bash frontend/docker-web-ui/tests/run_frontend_e2e.sh
+      - name: Upload frontend coverage
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: frontend-e2e-coverage
+          path: |
+            frontend/docker-web-ui/coverage/e2e-summary.json
+            frontend/docker-web-ui/coverage/coverage-final.json
+          if-no-files-found: warn
+
+  production-smoke:
+    name: Production smoke (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify isolated build prerequisites
+        run: |
+          docker compose version
+          case "${{ matrix.platform }}/$(docker info --format '{{.Architecture}}')" in
+            linux/amd64/x86_64|linux/arm64/aarch64|linux/arm64/arm64) ;;
+            *) exit 1 ;;
+          esac
+      - name: Build and smoke-test production stack in isolated DinD
+        run: bash backend/tests/run_production_smoke.sh build
+
+  secrets:
+    name: Gitleaks full-history scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install verified Gitleaks binary
+        run: |
+          curl --fail --location --retry 3 --output gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_linux_x64.tar.gz
+          echo 'a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb  gitleaks.tar.gz' | sha256sum --check --strict
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+      - name: Scan complete Git history
+        run: gitleaks git . --log-opts=--all --redact --exit-code 1
+
+  required:
+    name: CI required
+    if: always()
+    needs: [rust, backend-e2e, frontend, production-smoke, secrets]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every CI job to succeed
+        env:
+          RUST: ${{ needs.rust.result }}
+          BACKEND_E2E: ${{ needs.backend-e2e.result }}
+          FRONTEND: ${{ needs.frontend.result }}
+          PRODUCTION_SMOKE: ${{ needs.production-smoke.result }}
+          SECRETS: ${{ needs.secrets.result }}
+        run: |
+          test "$RUST" = success
+          test "$BACKEND_E2E" = success
+          test "$FRONTEND" = success
+          test "$PRODUCTION_SMOKE" = success
+          test "$SECRETS" = success
