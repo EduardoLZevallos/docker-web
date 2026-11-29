@@ -148,7 +148,7 @@ binding coverage uses real Docker data without host network configuration.
 ## Backend source coverage
 
 The isolated suite can instrument the real production backend binary with Rust
-LLVM source-based line coverage. On Rust 1.90.0, run:
+LLVM source-based line coverage. On Rust 1.100.0, run:
 
 ```sh
 DOCKER_WEB_E2E_COVERAGE_DIR=/tmp/docker-web-backend-coverage \
@@ -163,9 +163,9 @@ profiles survive normal teardown, forced backend stops, and harness startup
 failures. LLVM tools are installed from the active Rust toolchain's
 `llvm-tools-preview` component when needed. `coverage.json` is the
 machine-readable LLVM export; the runner prints covered/total source lines and
-checks `DOCKER_WEB_E2E_MIN_LINE_COVERAGE` (default: 84). The baseline measured
-with Rust 1.90.0 and the 39 passing isolated E2E tests was 337/400 executable
-source lines (84.25%, integer floor 84%). The report includes all five
+checks `DOCKER_WEB_E2E_MIN_LINE_COVERAGE` (default: 83). The baseline measured
+with Rust 1.100.0 and the 39 passing isolated E2E tests was 311/371 executable
+source lines (83.83%, integer floor 83%). The report includes all five
 production Rust source files, including the `lib.rs` module root with no
 executable lines.
 

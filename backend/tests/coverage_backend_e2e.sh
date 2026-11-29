@@ -9,7 +9,7 @@ tool_dir="$sysroot/lib/rustlib/$(rustc -vV | awk '/^host: / {print $2}')/bin"
 profdata="$tool_dir/llvm-profdata"
 cov="$tool_dir/llvm-cov"
 report="$coverage_dir/coverage.json"
-minimum="${DOCKER_WEB_E2E_MIN_LINE_COVERAGE:-84}"
+minimum="${DOCKER_WEB_E2E_MIN_LINE_COVERAGE:-83}"
 
 if [ ! -x "$profdata" ] || [ ! -x "$cov" ]; then
     rustup component add llvm-tools-preview

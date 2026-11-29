@@ -48,10 +48,10 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal --component llvm-tools-preview
           rustup default 1.100.0
-      - name: Run isolated backend E2E and require 84% line coverage
+      - name: Run isolated backend E2E and require 83% line coverage
         env:
           DOCKER_WEB_E2E_COVERAGE_DIR: ${{ runner.temp }}/backend-e2e-coverage
-          DOCKER_WEB_E2E_MIN_LINE_COVERAGE: '84'
+          DOCKER_WEB_E2E_MIN_LINE_COVERAGE: '83'
         run: bash backend/tests/run_backend_e2e.sh
       - name: Upload backend coverage
         if: always()
