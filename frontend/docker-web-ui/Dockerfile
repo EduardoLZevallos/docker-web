@@ -20,6 +20,7 @@ RUN apk add --no-cache nginx wget
 
 COPY deploy/web/nginx.conf /etc/nginx/nginx.conf
 COPY --from=builder /app/dist /usr/share/nginx/html
+COPY LICENSE /usr/share/licenses/docker-web/LICENSE
 
 USER 65532:65532
 EXPOSE 8080

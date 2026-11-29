@@ -212,7 +212,7 @@ docker compose pull
 docker compose up -d --no-build --wait
 ```
 
-The bundle contains `compose.yaml` and `deploy/config/config.yaml`. Release
+The bundle contains `compose.yaml`, `deploy/config/config.yaml`, and `LICENSE`. Release
 images are published for `linux/amd64` and `linux/arm64`. The Compose release
 images are `ghcr.io/eduardolzevallos/docker-web/backend`,
 `ghcr.io/eduardolzevallos/docker-web/web`, and
@@ -220,3 +220,7 @@ images are `ghcr.io/eduardolzevallos/docker-web/backend`,
 archive and image digests against the associated GitHub release and attestations
 before deployment. For upgrades, keep local configuration changes separately
 and use the Compose file from the new verified release.
+
+## License
+
+Docker Web is licensed under the [MIT License](LICENSE).

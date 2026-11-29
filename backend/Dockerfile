@@ -17,6 +17,7 @@ RUN apk add --no-cache wget
 WORKDIR /app
 COPY deploy/config/config.yaml /app/config/config.yaml
 COPY --from=builder /usr/local/bin/docker-web /usr/local/bin/docker-web
+COPY LICENSE /usr/share/licenses/docker-web/LICENSE
 
 USER 10001:10001
 EXPOSE 3000

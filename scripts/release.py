@@ -191,6 +191,7 @@ def publish(directory, version, registry):
     with tarfile.open(archive, "w:gz") as tar:
         tar.add(bundle / "compose.yaml", arcname="compose.yaml")
         tar.add(bundle / CONFIG_PATH, arcname=str(CONFIG_PATH))
+        tar.add(ROOT / "LICENSE", arcname="LICENSE")
     manifest_path = release_dir / "release-manifest.json"
     json_file(manifest_path, manifest)
     checksums = [archive, manifest_path, *sorted(evidence.iterdir())]
