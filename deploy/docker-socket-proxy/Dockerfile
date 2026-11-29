@@ -10,6 +10,7 @@ RUN apk add --no-cache nginx curl \
 
 COPY deploy/docker-socket-proxy/nginx.conf /etc/nginx/nginx.conf
 COPY deploy/docker-socket-proxy/entrypoint.sh /usr/local/bin/docker-socket-proxy-entrypoint
+COPY LICENSE /usr/share/licenses/docker-web/LICENSE
 RUN chmod 0755 /usr/local/bin/docker-socket-proxy-entrypoint
 
 USER 0:10001
