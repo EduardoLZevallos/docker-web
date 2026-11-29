@@ -44,10 +44,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Rust 1.90.0
+      - name: Install Rust 1.100.0
         run: |
-          rustup toolchain install 1.90.0 --profile minimal --component llvm-tools-preview
-          rustup default 1.90.0
+          rustup toolchain install 1.100.0 --profile minimal --component llvm-tools-preview
+          rustup default 1.100.0
       - name: Run isolated backend E2E and require 84% line coverage
         env:
           DOCKER_WEB_E2E_COVERAGE_DIR: ${{ runner.temp }}/backend-e2e-coverage
