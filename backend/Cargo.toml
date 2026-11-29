@@ -31,4 +31,4 @@ futures-util = "0.3"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 tempfile = "3.8"    # For creating temporary test files
 test-log = "0.2"    # For capturing logs in tests
-testcontainers = "=0.26.0"  # For Docker integration testing
+testcontainers = "=0.26.3"  # For Docker integration testing
