@@ -1,12 +1,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use actix_web::{test, App, web};
+use actix_web::{App, test, web};
 use bollard::Docker;
-use bollard::network::CreateNetworkOptions;
+use bollard::models::{NetworkConnectRequest, NetworkCreateRequest};
 use docker_web::{api, config::Config, docker::DockerClient};
 use serde_json::Value;
 use std::time::Duration;
-use testcontainers::{core::WaitFor, runners::AsyncRunner, GenericImage};
+use testcontainers::{GenericImage, core::WaitFor, runners::AsyncRunner};
 use tokio::time::sleep;
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -29,13 +29,13 @@ fn create_test_config() -> Config {
 
 async fn create_test_network(docker: &Docker, prefix: &str) -> (String, String) {
     let name = unique_network_name(prefix);
-    let options = CreateNetworkOptions {
+    let options = NetworkCreateRequest {
         name: name.clone(),
-        driver: "bridge".to_string(),
+        driver: Some("bridge".to_string()),
         ..Default::default()
     };
     let response = docker.create_network(options).await.unwrap();
-    let id = response.id.as_ref().unwrap().clone();
+    let id = response.id.clone();
     sleep(Duration::from_secs(1)).await;
     (name, id)
 }
@@ -83,15 +83,11 @@ async fn get_health_returns_healthy_status() {
         App::new()
             .app_data(web::Data::new(docker_client))
             .app_data(web::Data::new(config))
-            .service(
-                web::scope("/api")
-                    .route("/health", web::get().to(api::health))
-            )
-    ).await;
+            .service(web::scope("/api").route("/health", web::get().to(api::health))),
+    )
+    .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/health")
-        .to_request();
+    let req = test::TestRequest::get().uri("/api/health").to_request();
 
     let resp = test::call_service(&app, req).await;
 
@@ -110,15 +106,11 @@ async fn get_config_returns_demo_mode_and_theme() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(config))
-            .service(
-                web::scope("/api")
-                    .route("/config", web::get().to(api::get_config))
-            )
-    ).await;
+            .service(web::scope("/api").route("/config", web::get().to(api::get_config))),
+    )
+    .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/config")
-        .to_request();
+    let req = test::TestRequest::get().uri("/api/config").to_request();
 
     let resp = test::call_service(&app, req).await;
 
@@ -133,8 +125,7 @@ async fn get_config_returns_demo_mode_and_theme() {
 
 #[tokio::test]
 async fn get_containers_with_test_container_returns_container_list() {
-    let nginx_image = GenericImage::new("nginx", "latest")
-        .with_wait_for(WaitFor::seconds(3));
+    let nginx_image = GenericImage::new("nginx", "latest").with_wait_for(WaitFor::seconds(3));
 
     let _container = nginx_image.start().await;
 
@@ -144,15 +135,11 @@ async fn get_containers_with_test_container_returns_container_list() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(docker_client))
-            .service(
-                web::scope("/api")
-                    .route("/containers", web::get().to(api::get_containers))
-            )
-    ).await;
+            .service(web::scope("/api").route("/containers", web::get().to(api::get_containers))),
+    )
+    .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/containers")
-        .to_request();
+    let req = test::TestRequest::get().uri("/api/containers").to_request();
 
     let resp = test::call_service(&app, req).await;
 
@@ -194,15 +181,11 @@ async fn get_networks_with_custom_network_returns_network_list() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(docker_client))
-            .service(
-                web::scope("/api")
-                    .configure(api::configure_routes)
-            )
-    ).await;
+            .service(web::scope("/api").configure(api::configure_routes)),
+    )
+    .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/networks")
-        .to_request();
+    let req = test::TestRequest::get().uri("/api/networks").to_request();
 
     let resp = test::call_service(&app, req).await;
     assert!(resp.status().is_success());
@@ -230,17 +213,17 @@ async fn get_networks_with_custom_network_returns_network_list() {
 
 #[tokio::test]
 async fn get_topology_with_custom_network_and_container_returns_combined_data() {
-    use bollard::network::ConnectNetworkOptions;
-
     let docker = Docker::connect_with_socket_defaults().unwrap();
 
     let (network_name, network_id) = create_test_network(&docker, "test_topo").await;
     let mut guard = LeakWarning::new(network_name.clone());
 
-    let nginx_image = GenericImage::new("nginx", "latest")
-        .with_wait_for(WaitFor::seconds(3));
+    let nginx_image = GenericImage::new("nginx", "latest").with_wait_for(WaitFor::seconds(3));
 
-    let container = nginx_image.start().await;
+    let container = nginx_image
+        .start()
+        .await
+        .expect("start nginx test container");
     sleep(Duration::from_secs(4)).await;
 
     let container_id = container.id().to_string();
@@ -248,8 +231,8 @@ async fn get_topology_with_custom_network_and_container_returns_combined_data() 
     docker
         .connect_network(
             &network_id,
-            ConnectNetworkOptions {
-                container: container_id.clone(),
+            NetworkConnectRequest {
+                container: Some(container_id.clone()),
                 ..Default::default()
             },
         )
@@ -262,15 +245,11 @@ async fn get_topology_with_custom_network_and_container_returns_combined_data() 
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(docker_client))
-            .service(
-                web::scope("/api")
-                    .configure(api::configure_routes)
-            )
-    ).await;
+            .service(web::scope("/api").configure(api::configure_routes)),
+    )
+    .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/topology")
-        .to_request();
+    let req = test::TestRequest::get().uri("/api/topology").to_request();
 
     let resp = test::call_service(&app, req).await;
     assert!(resp.status().is_success());
@@ -315,8 +294,7 @@ async fn get_topology_with_custom_network_and_container_returns_combined_data() 
     assert!(
         has_edge_to_custom,
         "Expected edge from container {} to custom network {}",
-        container_id,
-        custom_network_id
+        container_id, custom_network_id
     );
 
     assert!(networks.len() >= 4, "Should have at least 4 networks");
@@ -340,15 +318,11 @@ async fn get_config_with_demo_mode_true_returns_demo_mode_enabled() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(config))
-            .service(
-                web::scope("/api")
-                    .route("/config", web::get().to(api::get_config))
-            )
-    ).await;
+            .service(web::scope("/api").route("/config", web::get().to(api::get_config))),
+    )
+    .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/config")
-        .to_request();
+    let req = test::TestRequest::get().uri("/api/config").to_request();
 
     let resp = test::call_service(&app, req).await;
 
@@ -381,15 +355,11 @@ async fn get_containers_with_broken_docker_socket_returns_503() {
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(docker_client))
-            .service(
-                web::scope("/api")
-                    .route("/containers", web::get().to(api::get_containers))
-            )
-    ).await;
+            .service(web::scope("/api").route("/containers", web::get().to(api::get_containers))),
+    )
+    .await;
 
-    let req = test::TestRequest::get()
-        .uri("/api/containers")
-        .to_request();
+    let req = test::TestRequest::get().uri("/api/containers").to_request();
 
     let resp = test::call_service(&app, req).await;
 
@@ -397,6 +367,12 @@ async fn get_containers_with_broken_docker_socket_returns_503() {
         resp.status(),
         actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
         "Expected 503 when Docker is unreachable"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(actix_web::http::header::CACHE_CONTROL)
+            .unwrap(),
+        "no-store"
     );
 
     let body = test::read_body(resp).await;

@@ -7,21 +7,25 @@ services:
       dockerfile: deploy/docker-socket-proxy/Dockerfile
     image: docker-web/docker-socket-proxy:local
     restart: unless-stopped
+    network_mode: none
+    user: "0:10001"
     read_only: true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
     security_opt:
       - no-new-privileges:true
     tmpfs:
       - /tmp:mode=1777
     volumes:
-      - ${DOCKER_HOST_SOCKET_PATH:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - type: bind
+        source: ${DOCKER_HOST_SOCKET_PATH:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
       - docker-api-socket:/run/docker-api
     healthcheck:
-      test: ["CMD-SHELL", "test -S /run/docker-api/docker.sock"]
+      test: ["CMD-SHELL", "test \"$(stat -c '%u:%g:%a' /run/docker-api 2>/dev/null)\" = '0:10001:710' && test \"$(stat -c '%u:%g:%a' /run/docker-api/docker.sock 2>/dev/null)\" = '0:10001:660' && curl --fail --silent --show-error --max-time 2 --unix-socket /run/docker-api/docker.sock http://localhost/_ping"]
       interval: 10s
       timeout: 3s
       retries: 6
@@ -33,6 +37,8 @@ services:
       dockerfile: backend/Dockerfile
     image: docker-web/backend:local
     restart: unless-stopped
+    group_add:
+      - "10001"
     read_only: true
     cap_drop:
       - ALL
@@ -51,7 +57,7 @@ services:
     expose:
       - "3000"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -63,18 +69,13 @@ services:
       dockerfile: frontend/docker-web-ui/Dockerfile
     image: docker-web/web:local
     restart: unless-stopped
+    user: "65532:65532"
     read_only: true
     cap_drop:
       - ALL
-    cap_add:
-      - CHOWN
-      - SETGID
-      - SETUID
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /var/cache/nginx:mode=1777
-      - /var/run:mode=1777
       - /tmp:mode=1777
     depends_on:
       backend:

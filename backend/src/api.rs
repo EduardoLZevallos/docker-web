@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use actix_web::{web, HttpResponse, Result as ActixResult};
+use actix_web::{HttpResponse, Result as ActixResult, web};
 use serde::Serialize;
 use time::OffsetDateTime;
 
@@ -27,10 +27,7 @@ fn timestamp_now() -> String {
 /// single listed network. An attachment with a stale or unknown ID never falls
 /// back to name matching, so it cannot produce a dangling or incorrect edge.
 fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec<Edge> {
-    let network_ids: HashSet<&str> = networks
-        .iter()
-        .map(|network| network.id.as_str())
-        .collect();
+    let network_ids: HashSet<&str> = networks.iter().map(|network| network.id.as_str()).collect();
     let mut unique_name_ids: HashMap<&str, Option<&str>> = HashMap::new();
     for network in networks {
         unique_name_ids
@@ -51,9 +48,7 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
                 .as_deref()
                 .filter(|network_id| !network_id.trim().is_empty());
             let target = if let Some(network_id) = attachment_id {
-                network_ids
-                    .contains(network_id)
-                    .then_some(network_id)
+                network_ids.contains(network_id).then_some(network_id)
             } else {
                 unique_name_ids
                     .get(name.as_str())
@@ -76,12 +71,8 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
 
 fn docker_error_response(err: &DockerError) -> HttpResponse {
     let status = match err {
-        DockerError::ConnectionError(_) => {
-            actix_web::http::StatusCode::SERVICE_UNAVAILABLE
-        }
-        DockerError::ContainerError(_) => {
-            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR
-        }
+        DockerError::ConnectionError(_) => actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+        DockerError::ContainerError(_) => actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
     };
     let error_type = if matches!(err, DockerError::ConnectionError(_)) {
         "Docker connection failed"
@@ -93,7 +84,9 @@ fn docker_error_response(err: &DockerError) -> HttpResponse {
         "message": err.to_string(),
         "timestamp": timestamp_now()
     });
-    HttpResponse::build(status).json(error_resp)
+    HttpResponse::build(status)
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+        .json(error_resp)
 }
 
 /// Health check endpoint.
@@ -125,7 +118,9 @@ pub async fn get_containers(docker_client: web::Data<DockerClient>) -> ActixResu
     match docker_client.list_containers().await {
         Ok(containers) => {
             log::info!("Successfully retrieved {} containers", containers.len());
-            Ok(HttpResponse::Ok().json(containers))
+            Ok(HttpResponse::Ok()
+                .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+                .json(containers))
         }
         Err(err) => {
             log::error!("Container operation error: {}", err);
@@ -135,13 +130,13 @@ pub async fn get_containers(docker_client: web::Data<DockerClient>) -> ActixResu
 }
 
 /// List all Docker networks.
-pub async fn get_networks(
-    docker_client: web::Data<DockerClient>,
-) -> ActixResult<HttpResponse> {
+pub async fn get_networks(docker_client: web::Data<DockerClient>) -> ActixResult<HttpResponse> {
     match docker_client.list_networks().await {
         Ok(networks) => {
             log::info!("Successfully retrieved {} networks", networks.len());
-            Ok(HttpResponse::Ok().json(networks))
+            Ok(HttpResponse::Ok()
+                .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+                .json(networks))
         }
         Err(err) => {
             log::error!("Network operation error: {}", err);
@@ -180,7 +175,9 @@ pub async fn get_network_topology(
                 "timestamp": timestamp_now()
             });
 
-            Ok(HttpResponse::Ok().json(topology))
+            Ok(HttpResponse::Ok()
+                .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+                .json(topology))
         }
         (Err(container_err), _) => {
             log::error!("Failed to retrieve containers: {}", container_err);

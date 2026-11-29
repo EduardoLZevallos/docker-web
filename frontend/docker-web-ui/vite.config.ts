@@ -50,6 +50,7 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react()],
+    build: process.env.E2E_COVERAGE === 'true' ? { sourcemap: true } : undefined,
     server: {
       host: 'localhost',
       port: 5173,

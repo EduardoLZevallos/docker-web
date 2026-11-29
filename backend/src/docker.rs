@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 
-use bollard::Docker;
-use bollard::container::ListContainersOptions;
 use bollard::models::{ContainerSummary, PortTypeEnum};
-use bollard::network::ListNetworksOptions;
+use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOptions};
+use bollard::{ClientVersion, Docker};
 use thiserror::Error;
 
 use crate::config::Config;
@@ -43,10 +42,14 @@ impl DockerClient {
 
     /// Create a new Docker client connected to the socket path from `config`.
     pub fn new(config: &Config) -> Result<Self, DockerError> {
+        // API 1.44 is supported by both the Docker 26 fixture and Docker 29.
         let client = Docker::connect_with_socket(
             &config.docker_socket_path,
             config.docker_timeout_seconds,
-            bollard::API_DEFAULT_VERSION,
+            &ClientVersion {
+                major_version: 1,
+                minor_version: 44,
+            },
         )?;
         Ok(DockerClient { client })
     }
@@ -68,10 +71,7 @@ impl DockerClient {
     }
 
     async fn list_containers_with_all(&self, all: bool) -> Result<Vec<ContainerInfo>, DockerError> {
-        let options = Some(ListContainersOptions::<String> {
-            all,
-            ..Default::default()
-        });
+        let options = Some(ListContainersOptionsBuilder::new().all(all).build());
 
         let containers = self.client.list_containers(options).await?;
 
@@ -94,7 +94,7 @@ impl DockerClient {
                 .to_string(),
             image: c.image.unwrap_or_default(),
             status: c.status.unwrap_or_default(),
-            state: normalize_optional_string(c.state),
+            state: normalize_optional_string(c.state.map(|state| state.to_string())),
             created: c.created.unwrap_or_default(),
             ports: c
                 .ports
@@ -131,9 +131,7 @@ impl DockerClient {
 
     /// List all Docker networks with subnet information and attached containers.
     pub async fn list_networks(&self) -> Result<Vec<NetworkInfo>, DockerError> {
-        let options = Some(ListNetworksOptions::<String> {
-            ..Default::default()
-        });
+        let options = Some(ListNetworksOptions::default());
 
         let networks = self.client.list_networks(options).await?;
 
@@ -214,9 +212,9 @@ pub struct ContainerInfo {
     pub image: String,
     /// Human-readable Docker status string.
     pub status: String,
-    /// Raw Docker container state (for example `running`, `paused`, `exited`).
+    /// Docker container state (for example `running`, `paused`, `exited`).
     ///
-    /// `null` when Docker omits the state or reports only blank whitespace.
+    /// `null` when Docker omits the state or reports an empty string.
     pub state: Option<String>,
     pub created: i64,
     pub ports: Vec<PortInfo>,
@@ -239,7 +237,8 @@ mod tests {
     use std::collections::HashMap;
 
     use bollard::models::{
-        ContainerSummaryNetworkSettings, EndpointSettings, Ipam, IpamConfig, Network, Port,
+        ContainerSummaryNetworkSettings, ContainerSummaryStateEnum, EndpointSettings, Ipam,
+        IpamConfig, Network, Port,
     };
 
     use super::*;
@@ -250,7 +249,7 @@ mod tests {
             names: Some(vec!["/fixture".to_string()]),
             image: Some("nginx:latest".to_string()),
             created: Some(1_700_000_000),
-            state: state.map(str::to_string),
+            state: state.map(|state| state.parse().expect("valid Docker container state")),
             status: Some("Exited (0) 2 minutes ago".to_string()),
             ..Default::default()
         }
@@ -272,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn container_summary_maps_raw_state_and_edge_eligibility() {
+    fn container_summary_maps_state_and_edge_eligibility() {
         for state in ["running", "paused", "restarting"] {
             let info = DockerClient::container_info_from_summary(summary(Some(state)));
             assert_eq!(info.state.as_deref(), Some(state));
@@ -282,7 +281,7 @@ mod tests {
             );
         }
 
-        for state in ["exited", "created", "dead", "removing", "unknown"] {
+        for state in ["exited", "created", "dead", "removing"] {
             let info = DockerClient::container_info_from_summary(summary(Some(state)));
             assert_eq!(info.state.as_deref(), Some(state));
             assert!(
@@ -295,9 +294,13 @@ mod tests {
         assert_eq!(missing_state.state, None);
         assert!(!missing_state.is_edge_eligible());
 
-        let blank_state = DockerClient::container_info_from_summary(summary(Some("  ")));
-        assert_eq!(blank_state.state, None);
-        assert!(!blank_state.is_edge_eligible());
+        let empty_summary = ContainerSummary {
+            state: Some(ContainerSummaryStateEnum::EMPTY),
+            ..summary(None)
+        };
+        let empty_state = DockerClient::container_info_from_summary(empty_summary);
+        assert_eq!(empty_state.state, None);
+        assert!(!empty_state.is_edge_eligible());
     }
 
     #[test]
@@ -354,10 +357,7 @@ mod tests {
             json["networks"]["fixture-net"]["ipv4_address"],
             "172.30.0.2"
         );
-        assert_eq!(
-            json["networks"]["fixture-net"]["ipv6_address"],
-            "fd00::2"
-        );
+        assert_eq!(json["networks"]["fixture-net"]["ipv6_address"], "fd00::2");
         assert_eq!(json["networks"]["fixture-net"]["ip_address"], "172.30.0.2");
         assert_eq!(
             json["networks"]["fixture-net"]["mac_address"],
@@ -501,13 +501,12 @@ mod tests {
 
     #[test]
     fn blank_network_ipam_values_normalize_to_null() {
-        let info = DockerClient::network_info_from_response(network_with_ipam(Some(vec![
-            IpamConfig {
+        let info =
+            DockerClient::network_info_from_response(network_with_ipam(Some(vec![IpamConfig {
                 subnet: Some("   ".to_string()),
                 gateway: Some("".to_string()),
                 ..Default::default()
-            },
-        ])));
+            }])));
         let configs = info.ipam_configs.as_ref().expect("IPAM configs present");
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].subnet, None);

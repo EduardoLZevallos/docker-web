@@ -3,7 +3,12 @@ WORKDIR /src
 COPY backend/Cargo.toml ./Cargo.toml
 COPY backend/Cargo.lock ./Cargo.lock
 COPY backend/src ./src
-RUN cargo build --locked --release --bin docker-web
+ARG E2E_COVERAGE=0
+RUN if [ "$E2E_COVERAGE" = "1" ]; then \
+        RUSTFLAGS="-Cinstrument-coverage" LLVM_PROFILE_FILE="/tmp/docker-web-%p-%m.profraw" cargo build --locked --release --bin docker-web; \
+    else \
+        cargo build --locked --release --bin docker-web; \
+    fi
 
 FROM debian:bookworm-slim
 RUN apt-get update \

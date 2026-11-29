@@ -13,6 +13,7 @@
     "build:e2e": "npm run typecheck && VITE_E2E=true vite build",
     "preview": "vite preview",
     "test:e2e": "playwright test",
+    "report:e2e-coverage": "node scripts/report-e2e-coverage.mjs",
     "test:e2e:mock": "playwright test --config=playwright.mock.config.ts",
     "test:unit": "node --experimental-strip-types --test tests/unit/*.test.ts"
   },
@@ -28,6 +29,7 @@
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
     "typescript": "^7.0.2",
+    "v8-to-istanbul": "^9.3.0",
     "vite": "^8.3.8"
   }
 }

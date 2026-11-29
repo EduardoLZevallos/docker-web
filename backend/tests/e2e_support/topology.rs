@@ -4,9 +4,10 @@ use std::{
 };
 
 use bollard::{
-    container::{InspectContainerOptions, ListContainersOptions, RemoveContainerOptions},
+    container::{ListContainersOptions, RemoveContainerOptions},
     models::HostConfig,
     network::{ConnectNetworkOptions, DisconnectNetworkOptions},
+    query_parameters::{InspectContainerOptions, ListNetworksOptions},
 };
 use serde_json::Value;
 use tokio::time::{Instant, sleep};
@@ -114,7 +115,11 @@ async fn matrix(h: &E2eHarness, distribution: &[usize]) {
         baseline_containers.is_empty(),
         "clean inner daemon must have no baseline containers"
     );
-    let baseline_networks = h.docker.list_networks::<String>(None).await.unwrap();
+    let baseline_networks = h
+        .docker
+        .list_networks(None::<ListNetworksOptions>)
+        .await
+        .unwrap();
     let mut all_ids = BTreeSet::new();
     let mut all_networks: NetworkManifest = baseline_networks
         .into_iter()
@@ -211,7 +216,7 @@ async fn given_multihomed_fixtures_when_membership_changes_then_topology_tracks_
             let mut all_containers = BTreeSet::new();
             let mut all_networks: NetworkManifest = h
                 .docker
-                .list_networks::<String>(None)
+                .list_networks(None::<ListNetworksOptions>)
                 .await
                 .unwrap()
                 .into_iter()
@@ -352,7 +357,11 @@ async fn given_attached_container_when_topology_is_read_repeatedly_then_membersh
 {
     E2eHarness::run(|h| {
         Box::pin(async move {
-            let baseline_networks = h.docker.list_networks::<String>(None).await.unwrap();
+            let baseline_networks = h
+                .docker
+                .list_networks(None::<ListNetworksOptions>)
+                .await
+                .unwrap();
             let mut names: NetworkManifest = baseline_networks
                 .into_iter()
                 .filter_map(|n| Some((n.name?, n.id?)))
@@ -383,8 +392,8 @@ async fn given_attached_container_when_topology_is_read_repeatedly_then_membersh
                     .unwrap()
                     .networks
                     .unwrap()
-                    .into_iter()
-                    .map(|(name, _)| (name, true))
+                    .into_keys()
+                    .map(|name| (name, true))
                     .collect();
                 assert_eq!(memberships.len(), 1);
             }
@@ -452,7 +461,7 @@ async fn given_network_modes_when_topology_read_then_metadata_and_memberships_ma
                 shared_c.clone(),
             ]);
 
-            let docker_networks = h.docker.list_networks::<String>(None).await.unwrap();
+            let docker_networks = h.docker.list_networks(None::<ListNetworksOptions>).await.unwrap();
             let network_manifest: NetworkManifest = docker_networks
                 .iter()
                 .filter_map(|network| Some((network.name.clone()?, network.id.clone()?)))

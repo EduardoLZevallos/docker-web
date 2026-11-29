@@ -9,9 +9,10 @@ use std::{
 };
 
 use bollard::{
-    container::{Config as ContainerConfig, CreateContainerOptions, InspectContainerOptions},
+    container::{Config as ContainerConfig, CreateContainerOptions},
     models::{ContainerInspectResponse, HealthConfig, HostConfig},
     network::{ConnectNetworkOptions, CreateNetworkOptions},
+    query_parameters::{InspectContainerOptions, StartContainerOptions},
 };
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -73,8 +74,7 @@ pub async fn create_network(
         })
         .await
         .unwrap_or_else(|error| panic!("create fixture network {name}: {error}"))
-        .id
-        .expect("created network has an ID");
+        .id;
     FixtureNetwork {
         name: name.to_owned(),
         id,
@@ -173,7 +173,7 @@ pub async fn connect_container_to_network(h: &E2eHarness, container_id: &str, ne
 
 pub async fn start_container(h: &E2eHarness, id: &str) {
     h.docker
-        .start_container::<String>(id, None)
+        .start_container(id, None::<StartContainerOptions>)
         .await
         .unwrap_or_else(|error| panic!("start fixture container {id}: {error}"));
 }
@@ -279,11 +279,7 @@ fn nullable_string_field(record: &Value, key: &str, context: &str) -> Option<Str
     }
 }
 
-fn normalized_nullable_string_field(
-    record: &Value,
-    key: &str,
-    context: &str,
-) -> Option<String> {
+fn normalized_nullable_string_field(record: &Value, key: &str, context: &str) -> Option<String> {
     let value = nullable_string_field(record, key, context);
     if let Some(value) = &value {
         assert!(
@@ -352,16 +348,8 @@ fn parse_topology_attachment(attachment: &Value) -> TopologyAttachment {
 
 fn parse_topology_ipam_config(config: &Value) -> TopologyIpamConfig {
     TopologyIpamConfig {
-        subnet: normalized_nullable_string_field(
-            config,
-            "subnet",
-            "network IPAM config subnet",
-        ),
-        gateway: normalized_nullable_string_field(
-            config,
-            "gateway",
-            "network IPAM config gateway",
-        ),
+        subnet: normalized_nullable_string_field(config, "subnet", "network IPAM config subnet"),
+        gateway: normalized_nullable_string_field(config, "gateway", "network IPAM config gateway"),
     }
 }
 
@@ -455,13 +443,9 @@ impl TopologySnapshot {
                     .collect(),
                 networks: container["networks"]
                     .as_object()
-                    .unwrap_or_else(|| {
-                        panic!("container networks must be an object: {container}")
-                    })
+                    .unwrap_or_else(|| panic!("container networks must be an object: {container}"))
                     .iter()
-                    .map(|(name, attachment)| {
-                        (name.clone(), parse_topology_attachment(attachment))
-                    })
+                    .map(|(name, attachment)| (name.clone(), parse_topology_attachment(attachment)))
                     .collect(),
             })
             .collect();
@@ -492,12 +476,9 @@ impl TopologySnapshot {
                 subnet: nullable_string_field(network, "subnet", "network legacy subnet"),
                 ipam_configs: match network.get("ipam_configs") {
                     Some(Value::Null) => None,
-                    Some(Value::Array(configs)) => Some(
-                        configs
-                            .iter()
-                            .map(parse_topology_ipam_config)
-                            .collect(),
-                    ),
+                    Some(Value::Array(configs)) => {
+                        Some(configs.iter().map(parse_topology_ipam_config).collect())
+                    }
                     Some(other) => panic!("network ipam_configs must be an array or null: {other}"),
                     None => panic!("network ipam_configs is missing: {network}"),
                 },

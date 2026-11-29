@@ -34,8 +34,8 @@ async fn new_client_with_invalid_socket_fails() {
 }
 
 #[test_log::test(tokio::test)]
-async fn list_running_containers_with_testcontainer_returns_containers_list(
-) -> Result<(), DockerError> {
+async fn list_running_containers_with_testcontainer_returns_containers_list()
+-> Result<(), DockerError> {
     use testcontainers::{GenericImage, runners::AsyncRunner};
 
     let nginx_image = GenericImage::new("nginx", "alpine");
@@ -47,7 +47,10 @@ async fn list_running_containers_with_testcontainer_returns_containers_list(
 
     let containers = client.list_running_containers().await?;
 
-    assert!(!containers.is_empty(), "Expected at least one running container");
+    assert!(
+        !containers.is_empty(),
+        "Expected at least one running container"
+    );
 
     let running_container = containers.iter().find(|c| c.status.contains("Up"));
     assert!(
@@ -59,8 +62,8 @@ async fn list_running_containers_with_testcontainer_returns_containers_list(
 }
 
 #[test_log::test(tokio::test)]
-async fn list_running_containers_with_multiple_testcontainers_returns_multiple_containers(
-) -> Result<(), DockerError> {
+async fn list_running_containers_with_multiple_testcontainers_returns_multiple_containers()
+-> Result<(), DockerError> {
     use testcontainers::{GenericImage, runners::AsyncRunner};
 
     let nginx_image = GenericImage::new("nginx", "alpine");
@@ -83,7 +86,10 @@ async fn list_running_containers_with_multiple_testcontainers_returns_multiple_c
 
     for container in &containers {
         assert!(!container.id.is_empty(), "Container ID should not be empty");
-        assert!(!container.name.is_empty(), "Container name should not be empty");
+        assert!(
+            !container.name.is_empty(),
+            "Container name should not be empty"
+        );
         assert!(
             !container.status.is_empty(),
             "Container status should not be empty"
@@ -103,7 +109,10 @@ async fn list_networks_returns_default_docker_networks() -> Result<(), DockerErr
 
     let networks = client.list_networks().await?;
 
-    assert!(!networks.is_empty(), "Should have at least default networks");
+    assert!(
+        !networks.is_empty(),
+        "Should have at least default networks"
+    );
 
     let bridge = networks.iter().find(|n| n.name == "bridge");
     assert!(bridge.is_some(), "Expected 'bridge' network to exist");

@@ -1,10 +1,10 @@
+use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::str::FromStr;
 use thiserror::Error;
 use validator::{Validate, ValidationError};
-use std::path::PathBuf;
-use std::fs;
-use std::str::FromStr;
-use log::{debug, info, error};
 
 // TODO(v0.2): Add reverse_proxy_url field as an alternative to docker_socket_path
 // for connecting to Docker via an HTTP reverse proxy instead of a Unix socket.
@@ -28,13 +28,21 @@ pub struct Auth {
 
 #[derive(Debug, Serialize, Deserialize, Validate, Clone)]
 pub struct Config {
-    #[validate(range(min = 5, max = 3600, message = "Discovery interval must be between 5 and 3600 seconds"))]
+    #[validate(range(
+        min = 5,
+        max = 3600,
+        message = "Discovery interval must be between 5 and 3600 seconds"
+    ))]
     pub discovery_interval: u32,
 
     #[validate(custom = "validate_socket_path")]
     pub docker_socket_path: String,
 
-    #[validate(range(min = 1, max = 300, message = "Docker timeout must be between 1 and 300 seconds"))]
+    #[validate(range(
+        min = 1,
+        max = 300,
+        message = "Docker timeout must be between 1 and 300 seconds"
+    ))]
     pub docker_timeout_seconds: u64,
 
     #[validate(custom = "validate_bind_address")]
@@ -71,12 +79,14 @@ fn validate_bind_address(address: &str) -> Result<(), ValidationError> {
     if address.is_empty() {
         return Err(ValidationError::new("Bind address cannot be empty"));
     }
-    
+
     // Use std::net::SocketAddr for proper validation
     if std::net::SocketAddr::from_str(address).is_err() {
-        return Err(ValidationError::new("Invalid socket address format (expected IP:PORT)"));
+        return Err(ValidationError::new(
+            "Invalid socket address format (expected IP:PORT)",
+        ));
     }
-    
+
     Ok(())
 }
 
@@ -103,7 +113,9 @@ fn validate_theme(theme: &str) -> Result<(), ValidationError> {
     }
     match theme.to_lowercase().as_str() {
         "light" | "dark" => Ok(()),
-        _ => Err(ValidationError::new("Theme must be either 'light' or 'dark'")),
+        _ => Err(ValidationError::new(
+            "Theme must be either 'light' or 'dark'",
+        )),
     }
 }
 
@@ -111,30 +123,38 @@ impl Config {
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
         let path = path.into();
         debug!("Attempting to load configuration from: {:?}", path);
-        
+
         // Read the file contents
         let contents = match fs::read_to_string(&path) {
             Ok(content) => {
                 info!("Successfully read configuration file");
                 content
-            },
+            }
             Err(e) => {
                 error!("Failed to read configuration file: {}", e);
                 return Err(ConfigError::FileError(e));
             }
         };
-        
+
         // Parse YAML content
         let config: Config = match serde_yaml::from_str(&contents) {
             Ok(cfg) => {
                 info!("Successfully parsed YAML configuration");
                 cfg
-            },
+            }
             Err(e) => {
                 error!("Failed to parse YAML: {}", e);
                 return Err(ConfigError::YamlError(e));
             }
         };
+
+        // Authentication is not implemented, so reject configurations that
+        // would otherwise imply that credentials protect the API.
+        if config.auth.is_some() {
+            let message = "Authentication configuration is not supported";
+            error!("Configuration validation failed: {}", message);
+            return Err(ConfigError::ValidationError(message.to_string()));
+        }
 
         // Validate configuration
         debug!("Validating configuration...");
@@ -145,7 +165,6 @@ impl Config {
         }
 
         info!("Configuration loaded and validated successfully");
-        debug!("Config details: {:?}", config);
         Ok(config)
     }
 
@@ -158,7 +177,8 @@ impl Config {
                 .ok()
                 .and_then(|t| t.parse().ok())
                 .unwrap_or(120),
-            bind_address: std::env::var("BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
+            bind_address: std::env::var("BIND_ADDRESS")
+                .unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
             logging_level: String::from("info"),
             log_file_path: String::from("/var/log/docker-web.log"),
             metrics_log_file_path: String::from("/var/log/docker-web-metrics.log"),

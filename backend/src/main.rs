@@ -1,5 +1,5 @@
 use actix_cors::Cors;
-use actix_web::{web, App, HttpServer, http, middleware::Logger};
+use actix_web::{App, HttpServer, http, middleware::Logger, web};
 use docker_web::{api, config::Config, docker::DockerClient};
 use log::info;
 
@@ -15,13 +15,15 @@ async fn main() -> std::io::Result<()> {
         log::error!("Failed to load configuration: {}", e);
         std::process::exit(1);
     });
-    info!("Loaded configuration: bind address = {}", config.bind_address);
+    info!(
+        "Loaded configuration: bind address = {}",
+        config.bind_address
+    );
 
-    let docker_client = DockerClient::new(&config)
-        .map_err(|e| {
-            log::error!("Failed to create Docker client during startup: {}", e);
-            std::io::Error::new(std::io::ErrorKind::Other, e.to_string())
-        })?;
+    let docker_client = DockerClient::new(&config).map_err(|e| {
+        log::error!("Failed to create Docker client during startup: {}", e);
+        std::io::Error::other(e.to_string())
+    })?;
     info!("Docker client initialized successfully");
 
     let bind_address = config.bind_address.clone();
@@ -39,10 +41,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(docker_client.clone()))
             .app_data(web::Data::new(config.clone()))
             .wrap(Logger::default())
-            .service(
-                web::scope("/api")
-                    .configure(api::configure_routes)
-            )
+            .service(web::scope("/api").configure(api::configure_routes))
     })
     .bind(&bind_address)?
     .run();
@@ -51,10 +50,8 @@ async fn main() -> std::io::Result<()> {
 
     tokio::spawn(async move {
         #[cfg(unix)]
-        let mut sigterm = tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        )
-        .expect("failed to register SIGTERM handler");
+        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to register SIGTERM handler");
 
         #[cfg(unix)]
         {

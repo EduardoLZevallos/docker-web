@@ -240,9 +240,9 @@ async fn given_invalid_backend_config_when_startup_runs_then_owned_resources_are
     .await;
 }
 
-// Given a missing backend image, when Testcontainers panics during backend creation, then the
-// startup resource guard removes every owned container and volume before reporting the panic.
+// Given a missing backend image, when Testcontainers rejects backend creation, then the
+// startup resource guard removes every owned container and volume before reporting the error.
 #[tokio::test]
 async fn given_missing_backend_image_when_startup_panics_then_owned_resources_are_removed() {
-    assert_startup_fault_cleanup(StartupFault::MissingBackendImage, "E2E startup panicked").await;
+    assert_startup_fault_cleanup(StartupFault::MissingBackendImage, "start backend fixture:").await;
 }

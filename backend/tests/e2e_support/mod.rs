@@ -11,10 +11,11 @@ use std::{
 };
 
 use bollard::{
-    Docker,
+    ClientVersion, Docker,
     container::{ListContainersOptions, LogsOptions, RemoveContainerOptions, StopContainerOptions},
     models::ContainerStateStatusEnum,
     network::ListNetworksOptions,
+    query_parameters::{InspectContainerOptions, StartContainerOptions},
     volume::{CreateVolumeOptions, ListVolumesOptions, RemoveVolumeOptions},
 };
 use futures_util::{FutureExt, TryStreamExt};
@@ -22,8 +23,8 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use tempfile::TempDir;
 use testcontainers::{
-    ContainerAsync, GenericImage,
-    core::{Mount, RunnableImage},
+    ContainerAsync, GenericImage, ImageExt,
+    core::{ContainerPort, Mount},
     runners::AsyncRunner,
 };
 use tokio::{process::Command as TokioCommand, time::Instant};
@@ -44,6 +45,11 @@ const INNER_READINESS_TIMEOUT_SECONDS: u64 = 2;
 // Streaming image pulls can pause between progress chunks; a short per-connection
 // timeout makes the fixture pull flaky even though the daemon is healthy.
 const INNER_DOCKER_TIMEOUT_SECONDS: u64 = 120;
+// Bollard's default API is newer than the Docker 26 DinD fixture supports.
+const INNER_DOCKER_API_VERSION: ClientVersion = ClientVersion {
+    major_version: 1,
+    minor_version: 44,
+};
 pub const BACKEND_STARTUP_FAILURE_CATEGORY: &str = "backend failed before HTTP readiness";
 
 /// Test-only fault injection point for proving partial-startup cleanup.
@@ -168,16 +174,15 @@ impl E2eHarness {
                 Err(payload) => Err(payload),
             }
         };
-        if result.is_err() {
-            if let Err(payload) = AssertUnwindSafe(harness.print_diagnostics())
+        if result.is_err()
+            && let Err(payload) = AssertUnwindSafe(harness.print_diagnostics())
                 .catch_unwind()
                 .await
-            {
-                eprintln!(
-                    "E2E diagnostics panicked while reporting a test failure: {}",
-                    panic_message(payload.as_ref())
-                );
-            }
+        {
+            eprintln!(
+                "E2E diagnostics panicked while reporting a test failure: {}",
+                panic_message(payload.as_ref())
+            );
         }
         let cleanup = harness.cleanup_inner().await;
         drop(harness);
@@ -257,16 +262,17 @@ impl E2eHarness {
                 dind_volume_name.clone(),
                 "/var/lib/docker",
             ));
-        let dind = RunnableImage::from(dind_image)
+        let dind = dind_image
             .with_container_name(format!("docker-web-e2e-dind-{run_id}"))
             .with_privileged(true)
             .with_mount(Mount::bind_mount(
                 socket_dir.path().to_string_lossy().into_owned(),
                 "/e2e",
             ))
-            .with_args(vec!["/e2e-entrypoint.sh".to_owned()])
+            .with_cmd(["/e2e-entrypoint.sh"])
             .start()
-            .await;
+            .await
+            .map_err(|error| format!("start DinD fixture: {error}"))?;
 
         let socket_path = socket_dir.path().join("docker.sock");
         let docker =
@@ -340,11 +346,11 @@ impl E2eHarness {
             (repo, tag.to_owned())
         };
         let backend_image = GenericImage::new(backend_repo, &backend_tag)
-            .with_exposed_port(3000)
+            .with_exposed_port(ContainerPort::Tcp(3000))
             .with_env_var("DOCKER_SOCKET_PATH", SOCKET_PATH)
             .with_env_var("BIND_ADDRESS", "0.0.0.0:3000")
             .with_env_var("RUST_LOG", "info");
-        let backend = RunnableImage::from(backend_image)
+        let mut backend = backend_image
             .with_mount(Mount::bind_mount(
                 harness.socket_dir.path().to_string_lossy().into_owned(),
                 "/e2e",
@@ -353,15 +359,41 @@ impl E2eHarness {
                 harness._config_dir.path().to_string_lossy().into_owned(),
                 "/app/config",
             ))
-            .with_container_name(format!("docker-web-e2e-backend-{}", harness.run_id))
-            .start()
-            .await;
+            .with_container_name(format!("docker-web-e2e-backend-{}", harness.run_id));
+        if let Some(coverage_dir) = std::env::var_os("DOCKER_WEB_E2E_COVERAGE_DIR") {
+            let coverage_dir = std::path::PathBuf::from(coverage_dir);
+            backend = backend.with_env_var(
+                "LLVM_PROFILE_FILE",
+                format!("/coverage/{}-%p-%m.profraw", harness.run_id),
+            );
+            backend = backend.with_mount(Mount::bind_mount(
+                coverage_dir.to_string_lossy().into_owned(),
+                "/coverage",
+            ));
+        }
+        let backend = match backend.start().await {
+            Ok(backend) => backend,
+            Err(error) => {
+                return Self::fail_startup(harness, format!("start backend fixture: {error}"))
+                    .await;
+            }
+        };
 
         let port = match AssertUnwindSafe(backend.get_host_port_ipv4(3000))
             .catch_unwind()
             .await
         {
-            Ok(port) => port,
+            Ok(Ok(port)) => port,
+            Ok(Err(error)) => {
+                harness.backend = Some(backend);
+                return Self::fail_startup(
+                    harness,
+                    format!(
+                        "{BACKEND_STARTUP_FAILURE_CATEGORY}: backend port lookup failed: {error}"
+                    ),
+                )
+                .await;
+            }
             Err(payload) => {
                 harness.backend = Some(backend);
                 return Self::fail_startup(
@@ -374,7 +406,19 @@ impl E2eHarness {
                 .await;
             }
         };
-        let host = backend.get_host().await;
+        let host = match backend.get_host().await {
+            Ok(host) => host,
+            Err(error) => {
+                harness.backend = Some(backend);
+                return Self::fail_startup(
+                    harness,
+                    format!(
+                        "{BACKEND_STARTUP_FAILURE_CATEGORY}: backend host lookup failed: {error}"
+                    ),
+                )
+                .await;
+            }
+        };
         harness.base_url = format!("http://{host}:{port}");
         harness.backend = Some(backend);
 
@@ -474,7 +518,7 @@ impl E2eHarness {
             .expect("pause the isolated DinD container");
         let state = self
             .outer_docker
-            .inspect_container(dind.id(), None)
+            .inspect_container(dind.id(), None::<InspectContainerOptions>)
             .await
             .expect("inspect paused DinD container")
             .state
@@ -490,7 +534,7 @@ impl E2eHarness {
             .expect("unpause the isolated DinD container");
         let state = self
             .outer_docker
-            .inspect_container(dind.id(), None)
+            .inspect_container(dind.id(), None::<InspectContainerOptions>)
             .await
             .expect("inspect unpaused DinD container")
             .state
@@ -508,7 +552,11 @@ impl E2eHarness {
             self.print_dind_failure("stop failed", dind.id()).await;
             panic!("stop the same DinD container for the outage: {error}");
         }
-        match self.outer_docker.inspect_container(dind.id(), None).await {
+        match self
+            .outer_docker
+            .inspect_container(dind.id(), None::<InspectContainerOptions>)
+            .await
+        {
             Ok(info) => {
                 let state = info.state.unwrap_or_default();
                 assert!(
@@ -531,7 +579,7 @@ impl E2eHarness {
         let dind = self.dind.as_ref().expect("DinD fixture exists");
         if let Err(error) = self
             .outer_docker
-            .start_container::<String>(dind.id(), None)
+            .start_container(dind.id(), None::<StartContainerOptions>)
             .await
         {
             self.print_dind_failure("start request failed", dind.id())
@@ -542,7 +590,8 @@ impl E2eHarness {
         loop {
             let inspection = tokio::time::timeout_at(
                 deadline,
-                self.outer_docker.inspect_container(dind.id(), None),
+                self.outer_docker
+                    .inspect_container(dind.id(), None::<InspectContainerOptions>),
             )
             .await;
             match inspection {
@@ -597,7 +646,11 @@ impl E2eHarness {
 
     async fn print_dind_failure(&self, context: &str, id: &str) {
         eprintln!("E2E DinD {context} (container {id}):");
-        match self.outer_docker.inspect_container(id, None).await {
+        match self
+            .outer_docker
+            .inspect_container(id, None::<InspectContainerOptions>)
+            .await
+        {
             Ok(info) => {
                 let state = info.state.unwrap_or_default();
                 eprintln!(
@@ -622,7 +675,7 @@ impl E2eHarness {
         let backend = self.backend.as_ref().expect("backend fixture exists");
         let inspect = self
             .outer_docker
-            .inspect_container(backend.id(), None)
+            .inspect_container(backend.id(), None::<InspectContainerOptions>)
             .await
             .expect("inspect backend fixture identity");
         let started = inspect
@@ -648,22 +701,21 @@ impl E2eHarness {
     async fn wait_for_http_health(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some(backend) = &self.backend {
-                if let Ok(info) = self
+            if let Some(backend) = &self.backend
+                && let Ok(info) = self
                     .outer_docker
-                    .inspect_container(backend.id(), None)
+                    .inspect_container(backend.id(), None::<InspectContainerOptions>)
                     .await
-                {
-                    let state = info.state.unwrap_or_default();
-                    if matches!(
-                        state.status,
-                        Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD)
-                    ) {
-                        return Err(format!(
-                            "{BACKEND_STARTUP_FAILURE_CATEGORY}: backend exited during startup: status={:?} exit_code={:?} error={:?}",
-                            state.status, state.exit_code, state.error
-                        ));
-                    }
+            {
+                let state = info.state.unwrap_or_default();
+                if matches!(
+                    state.status,
+                    Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD)
+                ) {
+                    return Err(format!(
+                        "{BACKEND_STARTUP_FAILURE_CATEGORY}: backend exited during startup: status={:?} exit_code={:?} error={:?}",
+                        state.status, state.exit_code, state.error
+                    ));
                 }
             }
             if let Ok(response) = self
@@ -671,14 +723,12 @@ impl E2eHarness {
                 .get(format!("{}/api/health", self.base_url))
                 .send()
                 .await
+                && response.status().is_success()
+                && let Ok(body) = response.json::<Value>().await
+                && body["status"] == "healthy"
+                && body["docker"] == true
             {
-                if response.status().is_success() {
-                    if let Ok(body) = response.json::<Value>().await {
-                        if body["status"] == "healthy" && body["docker"] == true {
-                            return Ok(());
-                        }
-                    }
-                }
+                return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(format!(
@@ -691,14 +741,15 @@ impl E2eHarness {
 
     async fn cleanup_inner(&mut self) -> Result<(), String> {
         let mut errors = Vec::new();
-        if let Some(dind) = &self.dind {
-            if let Ok(info) = self.outer_docker.inspect_container(dind.id(), None).await {
-                if info.state.and_then(|state| state.paused) == Some(true) {
-                    if let Err(error) = self.outer_docker.unpause_container(dind.id()).await {
-                        errors.push(format!("unpause DinD before cleanup: {error}"));
-                    }
-                }
-            }
+        if let Some(dind) = &self.dind
+            && let Ok(info) = self
+                .outer_docker
+                .inspect_container(dind.id(), None::<InspectContainerOptions>)
+                .await
+            && info.state.and_then(|state| state.paused) == Some(true)
+            && let Err(error) = self.outer_docker.unpause_container(dind.id()).await
+        {
+            errors.push(format!("unpause DinD before cleanup: {error}"));
         }
         if self.docker.ping().await.is_err() {
             eprintln!(
@@ -720,8 +771,8 @@ impl E2eHarness {
             {
                 Ok(containers) => {
                     for container in containers {
-                        if let Some(id) = container.id {
-                            if let Err(error) = self
+                        if let Some(id) = container.id
+                            && let Err(error) = self
                                 .docker
                                 .remove_container(
                                     &id,
@@ -731,9 +782,8 @@ impl E2eHarness {
                                     }),
                                 )
                                 .await
-                            {
-                                errors.push(format!("remove fixture container {id}: {error}"));
-                            }
+                        {
+                            errors.push(format!("remove fixture container {id}: {error}"));
                         }
                     }
                 }
@@ -746,10 +796,10 @@ impl E2eHarness {
             {
                 Ok(networks) => {
                     for network in networks {
-                        if let Some(id) = network.id {
-                            if let Err(error) = self.docker.remove_network(&id).await {
-                                errors.push(format!("remove fixture network {id}: {error}"));
-                            }
+                        if let Some(id) = network.id
+                            && let Err(error) = self.docker.remove_network(&id).await
+                        {
+                            errors.push(format!("remove fixture network {id}: {error}"));
                         }
                     }
                 }
@@ -802,27 +852,45 @@ impl E2eHarness {
             .dind
             .as_ref()
             .map(|container| container.id().to_owned());
-        if let Some(backend) = self.backend.take() {
-            if let Err(payload) = AssertUnwindSafe(backend.rm()).catch_unwind().await {
-                errors.push(format!(
-                    "remove backend fixture container: panicked: {}",
-                    panic_message(payload.as_ref())
-                ));
-            }
+        if std::env::var_os("DOCKER_WEB_E2E_COVERAGE_DIR").is_some()
+            && let Some(backend) = &self.backend
+            && let Ok(info) = self
+                .outer_docker
+                .inspect_container(backend.id(), None::<InspectContainerOptions>)
+                .await
+            && info.state.and_then(|state| state.running) == Some(true)
+            && let Err(error) = self
+                .outer_docker
+                .stop_container(backend.id(), Some(StopContainerOptions { t: 30 }))
+                .await
+        {
+            errors.push(format!("gracefully stop instrumented backend: {error}"));
         }
-        if let Some(dind) = self.dind.take() {
-            if let Err(payload) = AssertUnwindSafe(dind.rm()).catch_unwind().await {
-                errors.push(format!(
-                    "remove DinD fixture container: panicked: {}",
-                    panic_message(payload.as_ref())
-                ));
-            }
+        if let Some(backend) = self.backend.take()
+            && let Err(payload) = AssertUnwindSafe(backend.rm()).catch_unwind().await
+        {
+            errors.push(format!(
+                "remove backend fixture container: panicked: {}",
+                panic_message(payload.as_ref())
+            ));
+        }
+        if let Some(dind) = self.dind.take()
+            && let Err(payload) = AssertUnwindSafe(dind.rm()).catch_unwind().await
+        {
+            errors.push(format!(
+                "remove DinD fixture container: panicked: {}",
+                panic_message(payload.as_ref())
+            ));
         }
         for (label, id) in [("backend", backend_id), ("DinD", dind_id)] {
-            if let Some(id) = id {
-                if self.outer_docker.inspect_container(&id, None).await.is_ok() {
-                    errors.push(format!("{label} container {id} remains after rm"));
-                }
+            if let Some(id) = id
+                && self
+                    .outer_docker
+                    .inspect_container(&id, None::<InspectContainerOptions>)
+                    .await
+                    .is_ok()
+            {
+                errors.push(format!("{label} container {id} remains after rm"));
             }
         }
         if let Err(error) = self
@@ -832,13 +900,12 @@ impl E2eHarness {
                 Some(RemoveVolumeOptions { force: true }),
             )
             .await
+            && !is_not_found(&error)
         {
-            if !is_not_found(&error) {
-                errors.push(format!(
-                    "remove DinD data volume {}: {error}",
-                    self.dind_volume_name
-                ));
-            }
+            errors.push(format!(
+                "remove DinD data volume {}: {error}",
+                self.dind_volume_name
+            ));
         }
         match self
             .outer_docker
@@ -847,7 +914,6 @@ impl E2eHarness {
                     String::from("label"),
                     vec![format!("{RUN_LABEL}={}", self.run_id)],
                 )]),
-                ..Default::default()
             }))
             .await
         {
@@ -862,10 +928,10 @@ impl E2eHarness {
             }
             Err(error) => errors.push(format!("verify DinD data volume cleanup: {error}")),
         }
-        if let Err(error) = std::fs::remove_file(self.inner_socket_path()) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                errors.push(format!("remove shared socket: {error}"));
-            }
+        if let Err(error) = std::fs::remove_file(self.inner_socket_path())
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            errors.push(format!("remove shared socket: {error}"));
         }
         if errors.is_empty() {
             Ok(())
@@ -915,13 +981,13 @@ impl E2eHarness {
             if let Some(container) = container {
                 match self
                     .outer_docker
-                    .inspect_container(container.id(), None)
+                    .inspect_container(container.id(), None::<InspectContainerOptions>)
                     .await
                 {
                     Ok(info) => eprintln!(
                         "  {label} state: id={} status={:?} started_at={:?} image={:?}",
                         container.id(),
-                        info.state.as_ref().and_then(|s| s.status.clone()),
+                        info.state.as_ref().and_then(|s| s.status),
                         info.state.as_ref().and_then(|s| s.started_at.clone()),
                         info.image
                     ),
@@ -950,7 +1016,11 @@ impl E2eHarness {
         {
             for container in containers {
                 if let Some(id) = container.id {
-                    match self.docker.inspect_container(&id, None).await {
+                    match self
+                        .docker
+                        .inspect_container(&id, None::<InspectContainerOptions>)
+                        .await
+                    {
                         Ok(info) => eprintln!(
                             "  inner fixture inspect: id={id} name={:?} status={:?} image={:?}",
                             info.name,
@@ -1065,21 +1135,23 @@ async fn wait_for_inner_docker(
             if let Ok(probe) = Docker::connect_with_socket(
                 socket.as_ref(),
                 INNER_READINESS_TIMEOUT_SECONDS,
-                bollard::API_DEFAULT_VERSION,
-            ) {
-                if probe.ping().await.is_ok() {
-                    return Docker::connect_with_socket(
-                        socket.as_ref(),
-                        INNER_DOCKER_TIMEOUT_SECONDS,
-                        bollard::API_DEFAULT_VERSION,
-                    )
-                    .map_err(|error| {
-                        format!("connect to ready inner Docker with long timeout: {error}")
-                    });
-                }
+                &INNER_DOCKER_API_VERSION,
+            ) && probe.ping().await.is_ok()
+            {
+                return Docker::connect_with_socket(
+                    socket.as_ref(),
+                    INNER_DOCKER_TIMEOUT_SECONDS,
+                    &INNER_DOCKER_API_VERSION,
+                )
+                .map_err(|error| {
+                    format!("connect to ready inner Docker with long timeout: {error}")
+                });
             }
         }
-        match outer_docker.inspect_container(container_id, None).await {
+        match outer_docker
+            .inspect_container(container_id, None::<InspectContainerOptions>)
+            .await
+        {
             Ok(info) => {
                 let state = info.state.unwrap_or_default();
                 if matches!(

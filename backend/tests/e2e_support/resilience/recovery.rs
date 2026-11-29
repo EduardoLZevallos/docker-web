@@ -129,7 +129,7 @@ async fn given_running_fixture_when_daemon_outage_and_restart_occur_then_backend
 
             // Container survival is daemon/runtime dependent; if it survived, its exact
             // Docker ID remains inspectable.
-            match h.docker.inspect_container(&initial.id, None).await {
+            match h.docker.inspect_container(&initial.id, None::<bollard::query_parameters::InspectContainerOptions>).await {
                 Ok(inspect) => {
                     assert_eq!(inspect.id.as_deref(), Some(initial.id.as_str()));
                     assert_eq!(
