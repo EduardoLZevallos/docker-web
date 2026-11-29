@@ -95,5 +95,6 @@ if summary := os.getenv("GITHUB_STEP_SUMMARY"):
     with open(summary, "a", encoding="utf-8") as step_summary:
         step_summary.write(message + "\n")
 if covered * 100 < total * minimum:
+    print(f"::error title=Backend coverage::{message}")
     raise SystemExit(f"error: line coverage {percent:.2f}% is below minimum {minimum}%")
 PY
