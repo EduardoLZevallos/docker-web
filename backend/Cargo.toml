@@ -17,7 +17,7 @@ serde_yaml = "0.9"
 thiserror = "1.0"  # For error handling
 validator = { version = "0.16", features = ["derive"] }
 log = "0.4"        # Logging interface
-env_logger = "0.10"  # Logging implementation
+env_logger = "0.11"  # Logging implementation
 bollard = { version = "0.19.4", default-features = false, features = ["http", "pipe"] }  # Docker API client over the local socket
 tokio = { version = "1.32", features = ["full"] }  # Async runtime for bollard
 actix-web = "4.4"  # Web framework for REST API
