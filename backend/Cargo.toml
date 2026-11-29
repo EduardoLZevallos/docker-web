@@ -15,7 +15,7 @@ path = "src/main.rs"
 serde = { version = "1.0", features = ["derive"] }
 serde_yaml = "0.9"
 thiserror = "2.0"  # For error handling
-validator = { version = "0.16", features = ["derive"] }
+validator = { version = "0.21", features = ["derive"] }
 log = "0.4"        # Logging interface
 env_logger = "0.11"  # Logging implementation
 bollard = { version = "0.19.4", default-features = false, features = ["http", "pipe"] }  # Docker API client over the local socket

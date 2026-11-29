@@ -35,7 +35,7 @@ pub struct Config {
     ))]
     pub discovery_interval: u32,
 
-    #[validate(custom = "validate_socket_path")]
+    #[validate(custom(function = "validate_socket_path"))]
     pub docker_socket_path: String,
 
     #[validate(range(
@@ -45,26 +45,26 @@ pub struct Config {
     ))]
     pub docker_timeout_seconds: u64,
 
-    #[validate(custom = "validate_bind_address")]
+    #[validate(custom(function = "validate_bind_address"))]
     pub bind_address: String,
 
-    #[validate(custom = "validate_log_level")]
+    #[validate(custom(function = "validate_log_level"))]
     pub logging_level: String,
 
-    #[validate(custom = "validate_file_path")]
+    #[validate(custom(function = "validate_file_path"))]
     pub log_file_path: String,
 
-    #[validate(custom = "validate_file_path")]
+    #[validate(custom(function = "validate_file_path"))]
     pub metrics_log_file_path: String,
 
-    #[validate(custom = "validate_theme")]
+    #[validate(custom(function = "validate_theme"))]
     pub frontend_theme: String,
 
     #[serde(default)]
     pub demo_mode: bool,
 
     #[serde(default)]
-    #[validate]
+    #[validate(nested)]
     pub auth: Option<Auth>,
 }
 
