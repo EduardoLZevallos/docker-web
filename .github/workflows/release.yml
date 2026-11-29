@@ -215,25 +215,25 @@ jobs:
         id: publish
         run: python3 scripts/release.py publish dist "$GITHUB_REF_NAME" "ghcr.io/${GITHUB_REPOSITORY,,}"
       - name: Attest release archive and manifest
-        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/release/docker-web-${{ github.ref_name }}.tar.gz
             dist/release/release-manifest.json
       - name: Attest published OCI indexes
-        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.registry.outputs.registry }}/backend
           subject-digest: ${{ steps.publish.outputs.backend }}
           push-to-registry: true
       - name: Attest web OCI index
-        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.registry.outputs.registry }}/web
           subject-digest: ${{ steps.publish.outputs.web }}
           push-to-registry: true
       - name: Attest docker-socket-proxy OCI index
-        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ steps.registry.outputs.registry }}/docker-socket-proxy
           subject-digest: ${{ steps.publish.outputs.docker-socket-proxy }}
