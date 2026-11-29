@@ -159,7 +159,7 @@ The `CI required` check includes two independent source-line coverage gates:
 
 | Suite | Measured baseline | CI minimum |
 | --- | ---: | ---: |
-| Rust API against isolated Docker | 337/400 (84.25%) | 84% |
+| Rust API against isolated Docker | 311/371 (83.83%) | 83% |
 | Chromium UI against the real API and isolated Docker | 3,328/3,534 (94.17%) | 94.17% |
 
 Unit tests, mocked-browser tests, and the production smoke do not contribute

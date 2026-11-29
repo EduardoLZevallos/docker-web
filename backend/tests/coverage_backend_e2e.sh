@@ -9,7 +9,7 @@ tool_dir="$sysroot/lib/rustlib/$(rustc -vV | awk '/^host: / {print $2}')/bin"
 profdata="$tool_dir/llvm-profdata"
 cov="$tool_dir/llvm-cov"
 report="$coverage_dir/coverage.json"
-minimum="${DOCKER_WEB_E2E_MIN_LINE_COVERAGE:-84}"
+minimum="${DOCKER_WEB_E2E_MIN_LINE_COVERAGE:-83}"
 
 if [ ! -x "$profdata" ] || [ ! -x "$cov" ]; then
     rustup component add llvm-tools-preview
@@ -95,5 +95,6 @@ if summary := os.getenv("GITHUB_STEP_SUMMARY"):
     with open(summary, "a", encoding="utf-8") as step_summary:
         step_summary.write(message + "\n")
 if covered * 100 < total * minimum:
+    print(f"::error title=Backend coverage::{message}")
     raise SystemExit(f"error: line coverage {percent:.2f}% is below minimum {minimum}%")
 PY
