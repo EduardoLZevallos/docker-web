@@ -210,7 +210,12 @@ assert any(x.get('id') == sys.argv[2] for x in containers), containers
 assert any(x.get('id') == sys.argv[3] for x in networks), networks
 assert any(x.get('id') == sys.argv[2] for x in topology['containers']), topology
 assert any(x.get('id') == sys.argv[3] for x in topology['networks']), topology
-assert {'source':sys.argv[2], 'target':sys.argv[3]} in topology['edges'], topology['edges']
+assert any(
+    edge.get('source') == sys.argv[2]
+    and edge.get('target') == sys.argv[3]
+    and edge.get('kind') == 'membership'
+    for edge in topology['edges']
+), topology['edges']
 PY
 
 # UI host publication must be exactly loopback-bound, never wildcard.
