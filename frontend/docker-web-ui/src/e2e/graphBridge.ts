@@ -8,6 +8,10 @@ export interface GraphBridgeNodeSnapshot {
   rawId: string;
   kind: NodeKind;
   label: string;
+  group: string;
+  systemNetwork: boolean;
+  shape: string;
+  borderStyle: string;
   renderedPosition: {
     x: number;
     y: number;
@@ -43,6 +47,7 @@ export interface GraphBridgeSnapshot {
   highlightedNodeRawIds: string[];
   highlightedNodeInternalIds: string[];
   highlightedEdgeInternalIds: string[];
+  focusedEdgeInternalIds: string[];
   zoom: number;
   pan: {
     x: number;
@@ -90,6 +95,10 @@ function snapshotGraph(
       rawId: readString(node.data('rawId')),
       kind: readNodeKind(node.data('kind')),
       label: readString(node.data('label')),
+      group: readString(node.data('group')),
+      systemNetwork: node.data('systemNetwork') === true,
+      shape: readString(node.style('shape')),
+      borderStyle: readString(node.style('border-style')),
       renderedPosition: {
         x: node.renderedPosition().x,
         y: node.renderedPosition().y,
@@ -127,6 +136,7 @@ function snapshotGraph(
   const selectedNodes = cy.nodes('.selected');
   const highlightedNodes = cy.nodes('.highlighted');
   const highlightedEdges = cy.edges('.highlighted');
+  const focusedEdges = cy.edges('.focused');
 
   return {
     ready,
@@ -143,6 +153,7 @@ function snapshotGraph(
       .sort(),
     highlightedNodeInternalIds: highlightedNodes.map((node) => node.id()).sort(),
     highlightedEdgeInternalIds: highlightedEdges.map((edge) => edge.id()).sort(),
+    focusedEdgeInternalIds: focusedEdges.map((edge) => edge.id()).sort(),
     zoom: cy.zoom(),
     pan: {
       x: cy.pan().x,

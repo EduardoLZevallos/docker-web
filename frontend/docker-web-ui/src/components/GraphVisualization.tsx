@@ -50,6 +50,15 @@ interface GraphNodeData {
   rawId: string;
   kind: NodeKind;
   label: string;
+  group: 'namespace' | 'retained' | 'unreported' | 'none';
+  systemNetwork: boolean;
+}
+
+interface UnattachedCounts {
+  namespace: number;
+  retained: number;
+  unreported: number;
+  total: number;
 }
 
 interface GraphEdgeData {
@@ -94,20 +103,138 @@ function membershipIndex(topology: Topology): Map<string, Set<string>> {
   return memberships;
 }
 
+const LABEL_LINE_LENGTH = 10;
+
 export function compactGraphLabel(name: string, id: string): string {
   const value = name || id;
-  if (value.length <= 16) {
-    return value;
+  if (value.length <= LABEL_LINE_LENGTH) return value;
+  if (value.length <= LABEL_LINE_LENGTH * 2) {
+    const breaks = [...value.matchAll(/[-_.]/g)]
+      .map((match) => match.index ?? -1)
+      .filter((index) => index > 0 && index < value.length - 1 &&
+        index <= LABEL_LINE_LENGTH && value.length - index - 1 <= LABEL_LINE_LENGTH)
+      .sort((left, right) =>
+        Math.abs(left - value.length / 2) - Math.abs(right - value.length / 2),
+      );
+    const breakAt = breaks[0];
+    if (breakAt !== undefined) {
+      return `${value.slice(0, breakAt)}\n${value.slice(breakAt + 1)}`;
+    }
+    return `${value.slice(0, LABEL_LINE_LENGTH)}\n${value.slice(LABEL_LINE_LENGTH)}`;
   }
-  return `${value.slice(0, 7)}…\n${value.slice(-8)}`;
+  const first = value.slice(0, LABEL_LINE_LENGTH);
+  const middleStart = Math.max(
+    LABEL_LINE_LENGTH,
+    Math.floor((value.length - LABEL_LINE_LENGTH) / 2),
+  );
+  return `${first}\n${value.slice(middleStart, middleStart + LABEL_LINE_LENGTH)}`;
 }
 
-function graphNodeLabel(name: string, id: string): string {
-  return compactGraphLabel(name, id);
+function graphLabels(topology: Topology): Map<string, string> {
+  const entries = [
+    ...topology.containers.map((item) => ({
+      key: `container:${item.id}`, id: item.id, name: item.name,
+    })),
+    ...topology.networks.map((item) => ({
+      key: `network:${item.id}`, id: item.id, name: item.name,
+    })),
+  ].sort((a, b) => a.id.localeCompare(b.id));
+  const labels = new Map(entries.map(({ key, id, name }) => [key, compactGraphLabel(name, id)]));
+  const buckets = new Map<string, typeof entries>();
+  for (const entry of entries) {
+    const label = labels.get(entry.key) ?? '';
+    const bucket = buckets.get(label) ?? [];
+    bucket.push(entry);
+    buckets.set(label, bucket);
+  }
+  const collisionBuckets = [...buckets.values()].filter((bucket) => bucket.length > 1);
+  const colliding = new Set(
+    collisionBuckets.flatMap((bucket) => bucket.map((entry) => entry.key)),
+  );
+  // For collisions, preserve the first line and slide the second line through
+  // the original name until the visible labels are unique. Exact duplicate
+  // names fall back to a stable suffix from their Docker ID.
+  const usedLabels = new Set(entries
+    .filter((entry) => !colliding.has(entry.key))
+    .map((entry) => labels.get(entry.key) ?? ''));
+  for (const bucket of collisionBuckets) {
+    const values = new Map(bucket.map((entry) => [entry.key, entry.name || entry.id]));
+    for (const entry of bucket) {
+      const value = values.get(entry.key) ?? entry.id;
+      const peers = bucket.filter((candidate) => candidate.key !== entry.key);
+      let differingIndex = value.length;
+      for (let index = LABEL_LINE_LENGTH; index < value.length; index += 1) {
+        if (peers.some((peer) => (values.get(peer.key) ?? peer.id)[index] !== value[index])) {
+          differingIndex = index;
+          break;
+        }
+      }
+      const starts = Array.from(
+        { length: Math.max(1, value.length - LABEL_LINE_LENGTH + 1) },
+        (_, index) => index,
+      ).sort((left, right) =>
+        Math.abs(left + Math.floor(LABEL_LINE_LENGTH / 2) - differingIndex) -
+        Math.abs(right + Math.floor(LABEL_LINE_LENGTH / 2) - differingIndex) || left - right,
+      );
+      const first = value.slice(0, LABEL_LINE_LENGTH);
+      let chosen: string | null = null;
+      for (const start of starts) {
+        const candidate = `${first}\n${value.slice(start, start + LABEL_LINE_LENGTH)}`;
+        if (!usedLabels.has(candidate)) {
+          chosen = candidate;
+          break;
+        }
+      }
+      if (chosen === null) {
+        chosen = `${first}\n#${entry.id.slice(0, 8)}`;
+        let ordinal = 1;
+        while (usedLabels.has(chosen)) {
+          chosen = `${first}\n#${entry.id.slice(0, 6)}${ordinal.toString(36).slice(-3)}`;
+          ordinal += 1;
+        }
+      }
+      labels.set(entry.key, chosen);
+      usedLabels.add(chosen);
+    }
+  }
+  return labels;
 }
 
-function buildGraphElements(topology: Topology): GraphElementDefinition[] {
+type ContainerGroup = 'namespace' | 'retained' | 'unreported' | 'none';
+
+function containerGroups(
+  topology: Topology,
+  memberships: Map<string, Set<string>>,
+): Map<string, ContainerGroup> {
+  const namespaceIds = new Set(topology.edges
+    .filter((edge) => edge.kind === 'namespace_share')
+    .map((edge) => edge.source));
+  return new Map(topology.containers.map((container) => {
+    const sharesNamespace = namespaceIds.has(container.id) ||
+      (container.network_mode ?? '').startsWith('container:') ||
+      (container.network_mode ?? '').startsWith('service:');
+    const group: ContainerGroup = memberships.has(container.id)
+      ? 'none'
+      : sharesNamespace
+        ? 'namespace'
+        : Object.keys(container.networks).length > 0
+          ? 'retained'
+          : 'unreported';
+    return [container.id, group];
+  }));
+}
+
+function isSystemNetwork(name: string, driver: string): boolean {
+  return (name === 'bridge' && driver === 'bridge') ||
+    (name === 'host' && driver === 'host') || (name === 'none' && driver === 'null');
+}
+
+function buildGraphElements(
+  topology: Topology,
+  groups: Map<string, ContainerGroup>,
+): GraphElementDefinition[] {
   const elements: GraphElementDefinition[] = [];
+  const labels = graphLabels(topology);
   const containerIds = new Map<string, string>();
   const networkIds = new Map<string, string>();
 
@@ -120,7 +247,10 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
         id: internalId,
         rawId: container.id,
         kind: 'container',
-        label: graphNodeLabel(container.name, container.id),
+        label: labels.get(`container:${container.id}`) ??
+          compactGraphLabel(container.name, container.id),
+        group: groups.get(container.id) ?? 'unreported',
+        systemNetwork: false,
       },
     });
   }
@@ -134,7 +264,10 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
         id: internalId,
         rawId: network.id,
         kind: 'network',
-        label: graphNodeLabel(network.name, network.id),
+        label: labels.get(`network:${network.id}`) ??
+          compactGraphLabel(network.name, network.id),
+        group: 'none',
+        systemNetwork: isSystemNetwork(network.name, network.driver),
       },
     });
   }
@@ -182,8 +315,9 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
 function applyGraphElements(
   cy: cytoscape.Core,
   topology: Topology,
+  groups: Map<string, ContainerGroup>,
 ): boolean {
-  const definitions = buildGraphElements(topology);
+  const definitions = buildGraphElements(topology, groups);
   const nextIds = new Set(definitions.map((definition) => definition.data.id));
   const stale = cy.elements().filter((element) => !nextIds.has(element.id()));
   let structuralChange = stale.length > 0;
@@ -195,6 +329,11 @@ function applyGraphElements(
   for (const definition of definitions) {
     const existing = cy.getElementById(definition.data.id);
     if (existing.length > 0) {
+      if (definition.group === 'nodes' && (
+        existing.data('group') !== definition.data.group ||
+        existing.data('label') !== definition.data.label ||
+        existing.data('systemNetwork') !== definition.data.systemNetwork
+      )) structuralChange = true;
       existing.data(definition.data);
     } else {
       cy.add(definition as cytoscape.ElementDefinition);
@@ -253,6 +392,26 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
       },
     },
     {
+      selector: 'node[kind = "network"][?systemNetwork]',
+      style: {
+        shape: 'hexagon',
+        'border-width': 2,
+        'border-style': 'dashed',
+      },
+    },
+    {
+      selector: 'node[kind = "container"][group = "namespace"]',
+      style: { 'border-style': 'dashed' },
+    },
+    {
+      selector: 'node[kind = "container"][group = "retained"]',
+      style: { 'border-style': 'double' },
+    },
+    {
+      selector: 'node[kind = "container"][group = "unreported"]',
+      style: { 'border-style': 'dotted' },
+    },
+    {
       selector: 'edge',
       style: {
         width: 1.5,
@@ -302,6 +461,19 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
         opacity: 1,
       },
     },
+    {
+      selector: 'edge.dimmed',
+      style: { opacity: 0.18 },
+    },
+    {
+      selector: 'edge.focused',
+      style: {
+        width: 4,
+        'line-color': highlightColor,
+        'target-arrow-color': highlightColor,
+        opacity: 1,
+      },
+    },
   ];
 }
 
@@ -309,7 +481,7 @@ function applySelection(
   cy: cytoscape.Core,
   selection: NodeSelection | null,
 ): void {
-  cy.elements().removeClass('selected highlighted');
+  cy.elements().removeClass('selected highlighted focused dimmed');
 
   if (!selection) {
     return;
@@ -327,12 +499,19 @@ function applySelection(
 
   node.addClass('selected');
   node.component().addClass('highlighted');
+  cy.edges().addClass('dimmed');
+  node.connectedEdges().removeClass('dimmed');
+  node.connectedEdges().addClass('focused');
 }
 
-function layoutMembership(cy: cytoscape.Core, topology: Topology): void {
+function layoutMembership(
+  cy: cytoscape.Core,
+  topology: Topology,
+  memberships: Map<string, Set<string>>,
+  groups: Map<string, ContainerGroup>,
+): void {
   const networks = [...topology.networks].sort((a, b) => a.id.localeCompare(b.id));
   const containers = [...topology.containers].sort((a, b) => a.id.localeCompare(b.id));
-  const memberships = membershipIndex(topology);
 
   const memberGroups = new Map(networks.map((network) => [network.id, [] as typeof containers]));
   const unattached = containers.filter((container) => !memberships.has(container.id));
@@ -351,12 +530,23 @@ function layoutMembership(cy: cytoscape.Core, topology: Topology): void {
     (_, row) => Math.max(64, ...networks.slice(row * columns, (row + 1) * columns)
       .map((network) => 64 + Math.ceil((memberGroups.get(network.id)?.length ?? 0) / 2) * slotStepY)),
   );
+  const isolatedGroups = new Map<ContainerGroup, typeof containers>([
+    ['namespace', []], ['retained', []], ['unreported', []], ['none', []],
+  ]);
+  for (const container of unattached) {
+    isolatedGroups.get(groups.get(container.id) ?? 'unreported')?.push(container);
+  }
+  const isolatedByGroup = (group: ContainerGroup) => isolatedGroups.get(group) ?? [];
+  const isolatedRows = (columns: number) => (['namespace', 'retained', 'unreported'] as const)
+    .reduce((sum, group) => sum + (isolatedByGroup(group).length > 0
+      ? Math.ceil(isolatedByGroup(group).length / columns) + 1
+      : 0), 0);
   const scoreColumns = (columns: number) => {
     const heights = heightsFor(columns);
     const networkHeight = heights.reduce((sum, height) => sum + height, 0);
-    const isolatedRows = Math.ceil(unattached.length / Math.max(1, Math.floor(cy.width() / slotStepX)));
+    const isolatedRowCount = isolatedRows(Math.max(1, Math.floor(cy.width() / slotStepX)));
     const width = columns * tileWidth;
-    const height = networkHeight + (isolatedRows ? isolatedRows * slotStepY + 54 : 0);
+    const height = networkHeight + (isolatedRowCount ? isolatedRowCount * slotStepY + 54 : 0);
     return Math.min(cy.width() / Math.max(width, 1), cy.height() / Math.max(height, 1));
   };
   let columns = 1;
@@ -384,15 +574,21 @@ function layoutMembership(cy: cytoscape.Core, topology: Topology): void {
     });
   });
 
-  const isolatedTop = rowTop(rowHeights.length) + 24;
+  let isolatedTop = rowTop(rowHeights.length) + 24;
   const isolatedColumns = Math.max(1, Math.floor(cy.width() / slotStepX));
   const isolatedOrigin = -((isolatedColumns - 1) * slotStepX) / 2;
-  unattached.forEach((container, index) => {
-    cy.getElementById(containerGraphId(container.id)).position({
-      x: isolatedOrigin + (index % isolatedColumns) * slotStepX,
-      y: isolatedTop + Math.floor(index / isolatedColumns) * slotStepY,
+  for (const group of ['namespace', 'retained', 'unreported'] as const) {
+    const groupContainers = isolatedByGroup(group);
+    groupContainers.forEach((container, index) => {
+      cy.getElementById(containerGraphId(container.id)).position({
+        x: isolatedOrigin + (index % isolatedColumns) * slotStepX,
+        y: isolatedTop + Math.floor(index / isolatedColumns) * slotStepY,
+      });
     });
-  });
+    if (groupContainers.length > 0) {
+      isolatedTop += (Math.ceil(groupContainers.length / isolatedColumns) + 1) * slotStepY;
+    }
+  }
 }
 
 function GraphVisualization({
@@ -408,9 +604,19 @@ function GraphVisualization({
   const onSelectRef = useRef(onSelect);
   const bridgeReadyRef = useRef(false);
   const layoutTopologyRef = useRef<Topology | null>(null);
+  const layoutMembershipsRef = useRef<Map<string, Set<string>>>(new Map());
+  const layoutGroupsRef = useRef<Map<string, ContainerGroup>>(new Map());
   const needsLayoutRef = useRef(false);
   const autoFitRef = useRef(true);
   const previousLayoutKeyRef = useRef(layoutKey);
+  const memberships = useMemo(
+    () => topology ? membershipIndex(topology) : new Map<string, Set<string>>(),
+    [topology],
+  );
+  const groups = useMemo(
+    () => topology ? containerGroups(topology, memberships) : new Map<string, ContainerGroup>(),
+    [topology, memberships],
+  );
 
   useEffect(() => {
     onSelectRef.current = onSelect;
@@ -429,7 +635,12 @@ function GraphVisualization({
     }
 
     if (needsLayoutRef.current || (resized && autoFitRef.current)) {
-      cy.batch(() => layoutMembership(cy, current));
+      cy.batch(() => layoutMembership(
+        cy,
+        current,
+        layoutMembershipsRef.current,
+        layoutGroupsRef.current,
+      ));
       needsLayoutRef.current = false;
     }
     if (autoFitRef.current) cy.fit(cy.elements(), GRAPH_FIT_PADDING);
@@ -513,11 +724,15 @@ function GraphVisualization({
       bridgeReadyRef.current = false;
       needsLayoutRef.current = false;
       autoFitRef.current = true;
+      layoutMembershipsRef.current = new Map();
+      layoutGroupsRef.current = new Map();
       return;
     }
+    layoutMembershipsRef.current = memberships;
+    layoutGroupsRef.current = groups;
     let structuralChange = false;
     cy.batch(() => {
-      structuralChange = applyGraphElements(cy, topology);
+      structuralChange = applyGraphElements(cy, topology, groups);
     });
     bridgeReadyRef.current = true;
     if (cy.nodes().length === 0) {
@@ -534,7 +749,7 @@ function GraphVisualization({
       updateViewport(cy);
     }
     previousLayoutKeyRef.current = layoutKey;
-  }, [topology, layoutKey, selection, updateViewport]);
+  }, [topology, layoutKey, selection, updateViewport, memberships, groups]);
 
   useEffect(() => {
     const cy = cyRef.current;
@@ -566,9 +781,18 @@ function GraphVisualization({
   const showEmptyState = nodeCount === 0;
   const noMembershipCount = useMemo(() => {
     if (!topology) return 0;
-    const memberships = membershipIndex(topology);
     return topology.containers.filter((container) => !memberships.has(container.id)).length;
-  }, [topology]);
+  }, [topology, memberships]);
+  const unattachedCounts = useMemo<UnattachedCounts>(() => {
+    if (!topology) return { namespace: 0, retained: 0, unreported: 0, total: 0 };
+    const counts = { namespace: 0, retained: 0, unreported: 0, total: 0 };
+    for (const group of groups.values()) {
+      if (group === 'none') continue;
+      counts[group] += 1;
+      counts.total += 1;
+    }
+    return counts;
+  }, [topology, groups]);
 
   return (
     <section
@@ -605,6 +829,22 @@ function GraphVisualization({
               <span className="legend-icon namespace-edge-icon" aria-hidden="true" />
               Configured to share namespace
             </span>
+            <span className="legend-item">
+              <span className="legend-icon system-network-icon" aria-hidden="true" />
+              System network
+            </span>
+            {unattachedCounts.namespace > 0 && <span className="legend-item">
+              <span className="legend-icon namespace-group-icon" aria-hidden="true" />
+              Shares network namespace ({unattachedCounts.namespace})
+            </span>}
+            {unattachedCounts.retained > 0 && <span className="legend-item">
+              <span className="legend-icon retained-group-icon" aria-hidden="true" />
+              Reported attachment ({unattachedCounts.retained})
+            </span>}
+            {unattachedCounts.unreported > 0 && <span className="legend-item">
+              <span className="legend-icon unreported-group-icon" aria-hidden="true" />
+              No reported attachment ({unattachedCounts.unreported})
+            </span>}
           </div>
           {noMembershipCount > 0 && (
             <div className="graph-no-membership" data-testid="graph-no-membership">

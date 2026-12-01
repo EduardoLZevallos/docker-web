@@ -166,14 +166,6 @@ function sortedEdges(edges: ExpectedEdge[]): string[] {
     .sort();
 }
 
-export function expectedGraphLabel(name: string, id: string): string {
-  const value = name || id;
-  if (value.length <= 16) {
-    return value;
-  }
-  return `${value.slice(0, 7)}…\n${value.slice(-8)}`;
-}
-
 export function nodeKindForRawId(
   topology: ExpectedTopology,
   rawId: string,
