@@ -25,6 +25,8 @@ export interface GraphEdgeSnapshot {
   rawTargetId: string;
   sourceInternalId: string;
   targetInternalId: string;
+  kind: string;
+  label: string;
 }
 
 export interface GraphSnapshot {

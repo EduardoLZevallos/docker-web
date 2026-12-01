@@ -12,6 +12,7 @@ use crate::docker::{ContainerInfo, DockerClient, DockerError, NetworkInfo};
 struct Edge {
     source: String,
     target: String,
+    kind: &'static str,
 }
 
 fn timestamp_now() -> String {
@@ -42,6 +43,13 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
         .iter()
         .filter(|container| container.is_edge_eligible())
     {
+        if container
+            .network_mode
+            .as_deref()
+            .is_some_and(|mode| mode.starts_with("container:"))
+        {
+            continue;
+        }
         for (name, attachment) in &container.networks {
             let attachment_id = attachment
                 .network_id
@@ -62,9 +70,28 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
                 edges.push(Edge {
                     source: edge.0,
                     target: edge.1,
+                    kind: "membership",
                 });
             }
         }
+    }
+    let containers_by_id: HashSet<&str> = containers.iter().map(|c| c.id.as_str()).collect();
+    for child in containers.iter().filter(|c| c.is_edge_eligible()) {
+        let Some(parent_id) = child
+            .network_mode
+            .as_deref()
+            .and_then(|mode| mode.strip_prefix("container:"))
+        else {
+            continue;
+        };
+        if parent_id.is_empty() || parent_id == child.id || !containers_by_id.contains(parent_id) {
+            continue;
+        }
+        edges.push(Edge {
+            source: child.id.clone(),
+            target: parent_id.to_owned(),
+            kind: "namespace_share",
+        });
     }
     edges
 }
@@ -244,6 +271,7 @@ mod tests {
             image: "alpine:3.20".to_string(),
             status: "Up 1 minute".to_string(),
             state: state.map(str::to_string),
+            network_mode: None,
             created: 1_700_000_000,
             ports: Vec::<PortInfo>::new(),
             networks: attachments
@@ -366,5 +394,52 @@ mod tests {
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].source, "container-id");
         assert_eq!(edges[0].target, "network-a-id");
+    }
+
+    #[test]
+    fn shared_namespace_child_links_only_to_exact_snapshot_parent() {
+        // GIVEN a running child whose mode names a present parent by exact ID.
+        let mut child = container(
+            "child-id",
+            Some("running"),
+            &[("bridge", Some("network-id"))],
+        );
+        child.network_mode = Some("container:parent-id".to_string());
+        let containers = vec![container("parent-id", Some("running"), &[]), child];
+        let networks = vec![network("network-id", "bridge")];
+
+        // WHEN Docker topology edges are derived.
+        let edges = topology_edges(&containers, &networks);
+
+        // THEN the child shares the namespace, emits no membership edge, and unresolved/name/self references vanish.
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].source, "child-id");
+        assert_eq!(edges[0].target, "parent-id");
+        assert_eq!(edges[0].kind, "namespace_share");
+
+        let mut dangling = container(
+            "dangling",
+            Some("running"),
+            &[("bridge", Some("network-id"))],
+        );
+        dangling.network_mode = Some("container:missing-parent".to_string());
+        let mut name = container(
+            "name-mode",
+            Some("running"),
+            &[("bridge", Some("network-id"))],
+        );
+        name.network_mode = Some("container:parent-name".to_string());
+        let mut named_parent = container("parent-other-id", Some("running"), &[]);
+        named_parent.name = "parent-name".to_string();
+        let mut self_mode = container("self", Some("running"), &[]);
+        self_mode.network_mode = Some("container:self".to_string());
+        let snapshot = vec![
+            containers[0].clone(),
+            named_parent,
+            dangling,
+            name,
+            self_mode,
+        ];
+        assert!(topology_edges(&snapshot, &networks).is_empty());
     }
 }

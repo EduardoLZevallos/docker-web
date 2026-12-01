@@ -79,6 +79,7 @@ export interface ExpectedNetwork extends FixtureNetwork {
 export interface ExpectedEdge {
   containerId: string;
   networkId: string;
+  kind?: 'membership' | 'namespace_share';
 }
 
 export interface ExpectedTopology {
@@ -192,7 +193,9 @@ export function graphEdgeInternalId(
       `edge ${edge.containerId}->${edge.networkId} references an unknown Docker node`,
     );
   }
-  return `edge:${sourceKind}:${edge.containerId}->${targetKind}:${edge.networkId}`;
+  return edge.kind === 'namespace_share'
+    ? `edge:namespace_share:${sourceKind}:${edge.containerId}->${targetKind}:${edge.networkId}`
+    : `edge:${sourceKind}:${edge.containerId}->${targetKind}:${edge.networkId}`;
 }
 
 export function expectedContainer(
@@ -396,6 +399,7 @@ export function filterExpectedTopology(
       networkId &&
       !topology.edgePairs.some(
         (edge) =>
+          edge.kind !== 'namespace_share' &&
           edge.containerId === container.id && edge.networkId === networkId,
       )
     ) {
@@ -410,6 +414,7 @@ export function filterExpectedTopology(
     matchingContainers.map((container) => container.id),
   );
   const matchingEdges = topology.edgePairs.filter((edge) =>
+    edge.kind !== 'namespace_share' &&
     matchingIds.has(edge.containerId),
   );
   const includedNetworks = new Set(
@@ -425,6 +430,14 @@ export function filterExpectedTopology(
     includedNetworks.add(pinnedNetworkId);
   }
 
+  const includedIds = new Set([
+    ...matchingContainers.map((container) => container.id),
+    ...includedNetworks,
+  ]);
+  const filteredEdges = topology.edgePairs.filter((edge) =>
+    includedIds.has(edge.containerId) && includedIds.has(edge.networkId),
+  );
+
   return {
     nodes: [
       ...matchingContainers.map((container) => `container:${container.id}`),
@@ -432,9 +445,7 @@ export function filterExpectedTopology(
         .filter((network) => includedNetworks.has(network.id))
         .map((network) => `network:${network.id}`),
     ].sort(),
-    edges: sortedEdges(
-      matchingEdges.filter((edge) => includedNetworks.has(edge.networkId)),
-    ),
+    edges: sortedEdges(filteredEdges),
   };
 }
 
@@ -498,6 +509,14 @@ export function inspectDockerTopology(
     if (!ELIGIBLE_STATES.has(state)) {
       continue;
     }
+    const networkMode = container.inspect.HostConfig?.NetworkMode;
+    if (networkMode?.startsWith('container:')) {
+      const parentId = networkMode.slice('container:'.length);
+      if (parentId && parentId !== container.id && containers.some((candidate) => candidate.id === parentId)) {
+        edgePairs.push({ containerId: container.id, networkId: parentId, kind: 'namespace_share' });
+      }
+      continue;
+    }
     for (const networkName of Object.keys(
       container.inspect.NetworkSettings?.Networks ?? {},
     )) {
@@ -510,7 +529,7 @@ export function inspectDockerTopology(
         continue;
       }
       seenEdges.add(key);
-      edgePairs.push({ containerId: container.id, networkId: network.id });
+      edgePairs.push({ containerId: container.id, networkId: network.id, kind: 'membership' });
     }
   }
 

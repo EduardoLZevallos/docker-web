@@ -58,6 +58,8 @@ interface GraphEdgeData {
   target: string;
   rawSource: string;
   rawTarget: string;
+  kind: 'membership' | 'namespace_share';
+  label: string;
 }
 
 type GraphElementDefinition =
@@ -77,6 +79,7 @@ function membershipIndex(topology: Topology): Map<string, Set<string>> {
   const networks = new Set(topology.networks.map((network) => network.id));
   const memberships = new Map<string, Set<string>>();
   for (const edge of topology.edges) {
+    if (edge.kind === 'namespace_share') continue;
     const pair = networks.has(edge.source) && containers.has(edge.target)
       ? [edge.target, edge.source]
       : networks.has(edge.target) && containers.has(edge.source)
@@ -141,13 +144,20 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
 
   const seenEdges = new Set<string>();
   for (const edge of topology.edges) {
-    const source = resolveNode(edge.source);
-    const target = resolveNode(edge.target);
+    const source = edge.kind === 'namespace_share'
+      ? containerIds.get(edge.source)
+      : resolveNode(edge.source);
+    const target = edge.kind === 'namespace_share'
+      ? containerIds.get(edge.target)
+      : resolveNode(edge.target);
     if (!source || !target) {
       continue;
     }
 
-    const id = `edge:${source}->${target}`;
+    const kind = edge.kind ?? 'membership';
+    const id = kind === 'namespace_share'
+      ? `edge:namespace_share:${source}->${target}`
+      : `edge:${source}->${target}`;
     if (seenEdges.has(id)) {
       continue;
     }
@@ -160,6 +170,8 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
         target,
         rawSource: edge.source,
         rawTarget: edge.target,
+        kind,
+        label: kind === 'namespace_share' ? 'Shares network namespace' : '',
       },
     });
   }
@@ -249,6 +261,23 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
         opacity: 0.8,
         'transition-property': 'line-color, width, opacity',
         'transition-duration': 150,
+      },
+    },
+    {
+      selector: 'edge[kind = "namespace_share"]',
+      style: {
+        'line-style': 'dashed',
+        'line-color': color('--namespace-edge'),
+        'target-arrow-shape': 'triangle',
+        'target-arrow-color': color('--namespace-edge'),
+        'arrow-scale': 1.15,
+        label: 'data(label)',
+        'font-size': 9,
+        'text-rotation': 'autorotate',
+        'text-background-color': color('--panel-bg'),
+        'text-background-opacity': 0.9,
+        'text-background-padding': '2px',
+        color: color('--text'),
       },
     },
     {
@@ -550,8 +579,8 @@ function GraphVisualization({
         <div>
           <h2 id="graph-heading">Docker network membership</h2>
           <p className="graph-subtitle" data-testid="graph-membership-note">
-            Select a node to trace its connected group. Edges show Docker network
-            membership, not traffic or reachability.
+            Select a node to trace connections. Membership and namespace edges
+            show Docker relationships, not traffic or reachability.
           </p>
           <p className="graph-controls-help" id="graph-controls-help">
             Scroll to zoom · Drag to pan
@@ -570,6 +599,10 @@ function GraphVisualization({
             <span className="legend-item">
               <span className="legend-icon edge-icon" aria-hidden="true" />
               Membership edge
+            </span>
+            <span className="legend-item">
+              <span className="legend-icon namespace-edge-icon" aria-hidden="true" />
+              Shares network namespace
             </span>
           </div>
           {noMembershipCount > 0 && (

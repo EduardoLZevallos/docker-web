@@ -82,6 +82,13 @@ impl DockerClient {
     }
 
     fn container_info_from_summary(c: ContainerSummary) -> ContainerInfo {
+        let network_mode = c
+            .host_config
+            .as_ref()
+            .and_then(|config| normalize_optional_string(config.network_mode.clone()));
+        let shares_namespace = network_mode
+            .as_deref()
+            .is_some_and(|mode| mode.starts_with("container:"));
         ContainerInfo {
             id: c.id.unwrap_or_default(),
             name: c
@@ -95,37 +102,46 @@ impl DockerClient {
             image: c.image.unwrap_or_default(),
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
+            network_mode,
             created: c.created.unwrap_or_default(),
-            ports: c
-                .ports
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| PortInfo {
-                    private: p.private_port,
-                    public: p.public_port,
-                    protocol: Self::port_protocol_to_string(p.typ).into(),
-                    host_ip: normalize_optional_string(p.ip),
-                })
-                .collect(),
-            networks: c
-                .network_settings
-                .and_then(|ns| ns.networks)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, settings)| {
-                    let ip_address = settings.ip_address;
-                    (
-                        name,
-                        ContainerNetworkInfo {
-                            network_id: normalize_optional_string(settings.network_id),
-                            ipv4_address: normalize_optional_string(ip_address.clone()),
-                            ipv6_address: normalize_optional_string(settings.global_ipv6_address),
-                            ip_address,
-                            mac_address: settings.mac_address,
-                        },
-                    )
-                })
-                .collect(),
+            ports: if shares_namespace {
+                Vec::new()
+            } else {
+                c.ports
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| PortInfo {
+                        private: p.private_port,
+                        public: p.public_port,
+                        protocol: Self::port_protocol_to_string(p.typ).into(),
+                        host_ip: normalize_optional_string(p.ip),
+                    })
+                    .collect()
+            },
+            networks: if shares_namespace {
+                HashMap::new()
+            } else {
+                c.network_settings
+                    .and_then(|ns| ns.networks)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, settings)| {
+                        let ip_address = settings.ip_address;
+                        (
+                            name,
+                            ContainerNetworkInfo {
+                                network_id: normalize_optional_string(settings.network_id),
+                                ipv4_address: normalize_optional_string(ip_address.clone()),
+                                ipv6_address: normalize_optional_string(
+                                    settings.global_ipv6_address,
+                                ),
+                                ip_address,
+                                mac_address: settings.mac_address,
+                            },
+                        )
+                    })
+                    .collect()
+            },
         }
     }
 
@@ -216,6 +232,9 @@ pub struct ContainerInfo {
     ///
     /// `null` when Docker omits the state or reports an empty string.
     pub state: Option<String>,
+    /// Docker HostConfig.NetworkMode from the container list response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_mode: Option<String>,
     pub created: i64,
     pub ports: Vec<PortInfo>,
     /// Map of network name to attachment details.

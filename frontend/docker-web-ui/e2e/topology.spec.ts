@@ -182,13 +182,15 @@ test.describe('real Docker topology rendered through the real backend', () => {
     ).toBeVisible();
   });
 
-  test('container_network_mode_running_without_own_attachment_excludes_peer_bridge_edge', async ({
+  test('container_network_mode_running_shows_directional_namespace_edge_without_inherited_metadata', async ({
     page,
     docker,
   }) => {
     // GIVEN a running peer on Docker's default built-in bridge and a running
     // companion that shares the peer network namespace without its own attachment
-    const peer = await docker.createContainer('network-mode-peer');
+    const peer = await docker.createContainer('network-mode-peer', {
+      publishPort: 80,
+    });
     const companion = await docker.createContainer('network-mode-companion', {
       networks: [`container:${peer.id}`],
     });
@@ -215,20 +217,41 @@ test.describe('real Docker topology rendered through the real backend', () => {
         networkId: attachment.networkId,
       })),
     ).toEqual([{ name: 'bridge', networkId: bridge.Id }]);
-    expect(expected.edges).toEqual([`${peer.id}->${bridge.Id}`]);
+    expect(expected.edges).toEqual([`${companion.id}->${peer.id}`, `${peer.id}->${bridge.Id}`].sort());
 
     // WHEN the app renders the topology derived from real Docker inspect data
     await openApp(page);
     const snapshot = await expectGraph(page, expected);
 
-    // THEN the companion stays an isolated running container while only the
-    // peer is a member of the built-in bridge.
+    // THEN the companion has a labeled directional namespace edge and only
+    // the peer is a member of the built-in bridge.
     expect(graphNode(snapshot, companion.id).kind).toBe('container');
+    const namespaceEdge = snapshot.edges.find((edge) => edge.rawSourceId === companion.id);
+    expect(namespaceEdge?.rawTargetId).toBe(peer.id);
+    expect(namespaceEdge?.kind).toBe('namespace_share');
+    expect(namespaceEdge?.label).toBe('Shares network namespace');
+    await page.getByTestId('search-input').fill(companionExpected.name);
+    await expect.poll(async () => {
+      const filtered = await readGraphSnapshot(page);
+      return filtered?.edges.some((edge) => edge.kind === 'namespace_share') ?? false;
+    }).toBe(false);
+    await page.getByTestId('search-input').fill('');
 
     await listButton(page, 'container', companion.id).click();
     await expect(page.getByTestId('details-container-networks')).toHaveText(
       'None',
     );
+    await expect(page.getByTestId('details-container-ports')).toContainText('None');
+    await expect(page.getByTestId('details-container-binding-count')).toHaveText(
+      'Current host port bindings: 0 (Docker-reported, not a listening or reachability check)',
+    );
+    await expect(page.getByTestId('details-container-port-0')).toHaveCount(0);
+
+    await listButton(page, 'container', peer.id).click();
+    await expect(page.getByTestId('details-container-binding-count')).toContainText(
+      'Current host port bindings: 1',
+    );
+    await expect(page.getByTestId('details-container-port-0')).toBeVisible();
 
     await listButton(page, 'network', bridge.Id).click();
     await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
@@ -238,6 +261,19 @@ test.describe('real Docker topology rendered through the real backend', () => {
     await expect(
       page.getByTestId(`details-network-member-${companion.id}`),
     ).toHaveCount(0);
+
+    // WHEN the parent is removed from the isolated Docker daemon
+    docker.removeContainer(peer);
+    // THEN refresh shows the child but omits the now-absent parent and edge.
+    await page.getByTestId('refresh-button').click();
+    await expect.poll(async () => {
+      const afterRemoval = await readGraphSnapshot(page);
+      return Boolean(
+        afterRemoval?.nodes.some((node) => node.rawId === companion.id) &&
+        !afterRemoval.nodes.some((node) => node.rawId === peer.id) &&
+        !afterRemoval.edges.some((edge) => edge.rawSourceId === companion.id),
+      );
+    }).toBe(true);
   });
 
   test('keeps created and exited containers visible without attachment edges', async ({

@@ -40,6 +40,7 @@ Container data comes from the list response:
 - `Status` -> `container.status`
 - `Ports[]` -> `container.ports[]`
 - `NetworkSettings.Networks` -> `container.networks`
+- `HostConfig.NetworkMode` -> optional `container.network_mode`
 - `Id`, `Names`, `Image`, `Created` -> existing identity fields
 
 Network data comes from the network list response:
@@ -61,6 +62,7 @@ container-side attachments instead.
   "image": "nginx:1.27-alpine",
   "status": "Up 3 minutes",
   "state": "running",
+  "network_mode": "bridge",
   "created": 1764200000,
   "ports": [
     {
@@ -214,7 +216,8 @@ as previously exposed. `ipam_configs` is the complete structured view.
   "edges": [
     {
       "source": "f0d5c0e37a8f4c8d9b7a6e5d4c3b2a10987654321fedcba09876543210abcdef",
-      "target": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+      "target": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+      "kind": "membership"
     }
   ],
   "timestamp": "2026-11-27T12:34:56Z"
@@ -222,7 +225,8 @@ as previously exposed. `ipam_configs` is the complete structured view.
 ```
 
 `timestamp` remains an RFC3339 string. Edges are unique and always reference a
-container ID and network ID present in the same response.
+IDs present in the same response. Membership edges connect a container and
+network; namespace sharing edges connect a child container to its parent.
 
 ### Edge ID resolution
 
@@ -243,6 +247,23 @@ For each edge-eligible container attachment:
 Container IDs, network IDs, and edge targets use the full Docker IDs reported by
 the list endpoints. Short IDs are not synthesized.
 
+### Shared network namespaces
+
+For an eligible container whose `network_mode` is `container:<id>`, emit one
+directional `namespace_share` edge from the child to the exact parent ID when
+that ID is present in the same container snapshot and is not the child itself.
+Do not resolve names, short IDs, self references, or missing parents. A child
+in container network mode has no independent network membership; ignore any
+reported attachment metadata and do not attribute a parent's addresses or
+published ports to the child. A missing parent omits the edge without creating
+a dangling reference.
+
+Every edge has a `kind`: `membership` or `namespace_share`. Older clients may
+receive payloads without `kind`; they should treat those edges as membership.
+Network filters, network member counts, and attachment details use membership
+edges only. Filtered graph results retain an edge only when both endpoint nodes
+remain visible.
+
 ## Backwards compatibility
 
 Existing client fields remain available:
@@ -252,6 +273,7 @@ Existing client fields remain available:
 - attachment: `ip_address`, `mac_address`
 - network: `id`, `name`, `driver`, `scope`, `subnet`, `internal`, `containers`
 
-New fields are additive: `container.state`, `port.host_ip`,
+New fields are additive: `container.state`, optional `container.network_mode`, `port.host_ip`,
 attachment `network_id`, `ipv4_address`, `ipv6_address`, and
-`network.ipam_configs`. Consumers that ignore unknown fields continue to work.
+`network.ipam_configs`, and edge `kind`. Consumers that ignore unknown fields
+continue to work.
