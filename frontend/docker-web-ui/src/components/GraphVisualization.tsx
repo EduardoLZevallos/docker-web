@@ -151,47 +151,34 @@ function graphLabels(topology: Topology): Map<string, string> {
   const colliding = new Set(
     collisionBuckets.flatMap((bucket) => bucket.map((entry) => entry.key)),
   );
-  // For collisions, preserve the first line and slide the second line through
-  // the original name until the visible labels are unique. Exact duplicate
-  // names fall back to a stable suffix from their Docker ID.
+  // Use a name fragment that occurs in only one node in each collision group.
+  // Prefer later fragments, which often retain service or replica suffixes.
   const usedLabels = new Set(entries
     .filter((entry) => !colliding.has(entry.key))
     .map((entry) => labels.get(entry.key) ?? ''));
   for (const bucket of collisionBuckets) {
-    const values = new Map(bucket.map((entry) => [entry.key, entry.name || entry.id]));
-    for (const entry of bucket) {
-      const value = values.get(entry.key) ?? entry.id;
-      const peers = bucket.filter((candidate) => candidate.key !== entry.key);
-      let differingIndex = value.length;
-      for (let index = LABEL_LINE_LENGTH; index < value.length; index += 1) {
-        if (peers.some((peer) => (values.get(peer.key) ?? peer.id)[index] !== value[index])) {
-          differingIndex = index;
-          break;
-        }
+    const fragmentCounts = new Map<string, number>();
+    const candidates = bucket.map((entry) => {
+      const name = entry.name || entry.id;
+      const lastStart = Math.max(0, name.length - LABEL_LINE_LENGTH);
+      const fragments = new Set<string>();
+      for (let start = lastStart; start >= 0; start -= 1) {
+        fragments.add(name.slice(start, start + LABEL_LINE_LENGTH));
       }
-      const starts = Array.from(
-        { length: Math.max(1, value.length - LABEL_LINE_LENGTH + 1) },
-        (_, index) => index,
-      ).sort((left, right) =>
-        Math.abs(left + Math.floor(LABEL_LINE_LENGTH / 2) - differingIndex) -
-        Math.abs(right + Math.floor(LABEL_LINE_LENGTH / 2) - differingIndex) || left - right,
+      for (const fragment of fragments) {
+        fragmentCounts.set(fragment, (fragmentCounts.get(fragment) ?? 0) + 1);
+      }
+      return { entry, first: name.slice(0, LABEL_LINE_LENGTH), fragments };
+    });
+    for (const { entry, first, fragments } of candidates) {
+      const distinguishingFragment = [...fragments].find((fragment) =>
+        fragmentCounts.get(fragment) === 1 && !usedLabels.has(`${first}\n${fragment}`),
       );
-      const first = value.slice(0, LABEL_LINE_LENGTH);
-      let chosen: string | null = null;
-      for (const start of starts) {
-        const candidate = `${first}\n${value.slice(start, start + LABEL_LINE_LENGTH)}`;
-        if (!usedLabels.has(candidate)) {
-          chosen = candidate;
-          break;
-        }
-      }
-      if (chosen === null) {
-        chosen = `${first}\n#${entry.id.slice(0, 8)}`;
-        let ordinal = 1;
-        while (usedLabels.has(chosen)) {
-          chosen = `${first}\n#${entry.id.slice(0, 6)}${ordinal.toString(36).slice(-3)}`;
-          ordinal += 1;
-        }
+      let chosen = `${first}\n${distinguishingFragment ?? `#${entry.id.slice(0, 8)}`}`;
+      let ordinal = 1;
+      while (usedLabels.has(chosen)) {
+        chosen = `${first}\n#${ordinal.toString(36)}`;
+        ordinal += 1;
       }
       labels.set(entry.key, chosen);
       usedLabels.add(chosen);
