@@ -340,10 +340,10 @@ function DetailsPanel({ topology, selection }: DetailsPanelProps) {
         </div>
         <div className="details-grid-wide">
           <p className="details-note" data-testid="details-network-membership-note">
-            Network member lists use Docker network membership only. Namespace
-            Namespace edges show Docker's saved configuration. List data cannot
-            confirm current namespace identity after a stop or restart. They do
-            not prove traffic or reachability.
+            Network member lists show Docker attachments. Namespace edges show
+            the child's configured parent. A parent restart can leave the child
+            in its original namespace. These relationships do not prove traffic
+            or reachability.
           </p>
         </div>
       </dl>
