@@ -14,6 +14,26 @@ import {
 } from '../utils/topology';
 import './DetailsPanel.css';
 
+function configuredNamespaceParent(
+  topology: Topology,
+  containerId: string,
+  networkMode: string | null | undefined,
+) {
+  const configuredReference = networkMode?.startsWith('container:')
+    ? networkMode.slice('container:'.length)
+    : null;
+  const namespaceEdge = topology.edges.find(
+    (edge) => edge.kind === 'namespace_share' && edge.source === containerId,
+  );
+  const reference = namespaceEdge?.target ?? configuredReference;
+  if (reference === null) return null;
+
+  const parent = reference && reference !== containerId
+    ? topology.containers.find((candidate) => candidate.id === reference)
+    : undefined;
+  return { reference, parent };
+}
+
 interface DetailsPanelProps {
   topology: Topology | null;
   selection: NodeSelection | null;
@@ -56,6 +76,11 @@ function DetailsPanel({ topology, selection }: DetailsPanelProps) {
     }
 
     const attachments = getContainerNetworkAttachments(topology, container);
+    const namespaceParent = configuredNamespaceParent(
+      topology,
+      container.id,
+      container.network_mode,
+    );
     const currentBindings = currentPublishedBindings(container);
     const activeRuntime = isCurrentBindingState(container.state);
     const inactive = isInactiveState(container.state);
@@ -112,6 +137,29 @@ function DetailsPanel({ topology, selection }: DetailsPanelProps) {
               </time>
             </dd>
           </div>
+          {namespaceParent && (
+            <div className="details-grid-wide">
+              <dt>Configured namespace parent</dt>
+              <dd data-testid="details-container-namespace-parent">
+                {namespaceParent.parent ? (
+                  <>
+                    <span>{textOrDash(namespaceParent.parent.name || namespaceParent.parent.id)}</span>{' '}
+                    <span className="mono">{namespaceParent.parent.id}</span>
+                  </>
+                ) : (
+                  <span>
+                    Absent from current snapshot
+                    {namespaceParent.reference && (
+                      <>
+                        {' '}(reported reference{' '}
+                        <span className="mono">{namespaceParent.reference}</span>)
+                      </>
+                    )}
+                  </span>
+                )}
+              </dd>
+            </div>
+          )}
           <div className="details-grid-wide">
             <dt>Docker-reported port mappings</dt>
             <dd data-testid="details-container-ports">

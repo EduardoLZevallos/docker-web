@@ -246,6 +246,13 @@ test.describe('real Docker topology rendered through the real backend', () => {
         !filtered.edges.some((edge) => edge.kind === 'namespace_share'),
       );
     }).toBe(true);
+    const filteredChildButton = listButton(page, 'container', companion.id);
+    await expect(filteredChildButton).toBeVisible();
+    await filteredChildButton.focus();
+    await filteredChildButton.press('Enter');
+    const namespaceParent = page.getByTestId('details-container-namespace-parent');
+    await expect(namespaceParent).toContainText(peerExpected.name);
+    await expect(namespaceParent).toContainText(peer.id);
     await page.getByTestId('search-input').fill('');
 
     await listButton(page, 'container', companion.id).click();
@@ -331,6 +338,13 @@ test.describe('real Docker topology rendered through the real backend', () => {
         (edge) => edge.source === companion.id && edge.target === peer.id,
       ),
     ).toBe(false);
+    await listButton(page, 'container', companion.id).click();
+    await expect(page.getByTestId('details-container-namespace-parent')).toContainText(
+      'Absent from current snapshot',
+    );
+    await expect(page.getByTestId('details-container-namespace-parent')).toContainText(
+      peer.id,
+    );
   });
 
   test('keeps created and exited containers visible without attachment edges', async ({
