@@ -224,9 +224,9 @@ as previously exposed. `ipam_configs` is the complete structured view.
 }
 ```
 
-`timestamp` remains an RFC3339 string. Edges are unique and always reference a
+`timestamp` remains an RFC3339 string. Edges are unique and always reference
 IDs present in the same response. Membership edges connect a container and
-network; namespace sharing edges connect a child container to its parent.
+network; namespace configuration edges connect a child container to its parent.
 
 ### Edge ID resolution
 
@@ -247,22 +247,33 @@ For each edge-eligible container attachment:
 Container IDs, network IDs, and edge targets use the full Docker IDs reported by
 the list endpoints. Short IDs are not synthesized.
 
-### Shared network namespaces
+### Configured shared network namespaces
 
-For an eligible container whose `network_mode` is `container:<id>`, emit one
-directional `namespace_share` edge from the child to the exact parent ID when
-that ID is present in the same container snapshot and is not the child itself.
-Do not resolve names, short IDs, self references, or missing parents. A child
-in container network mode has no independent network membership; ignore any
-reported attachment metadata and do not attribute a parent's addresses or
-published ports to the child. A missing parent omits the edge without creating
-a dangling reference.
+`network_mode` comes from the Docker container list's `HostConfig.NetworkMode`.
+It reports saved configuration and does not prove which live kernel namespace
+a container currently uses. In the private Docker 26.1.4 harness, a running
+child kept its original namespace after its parent was stopped and restarted
+with the same ID. The parent's live namespace changed. List-only discovery
+cannot detect that lifecycle change. A `namespace_share` edge therefore means
+the child is configured to share the parent's namespace. It does not mean
+their live namespaces currently match.
+
+For an eligible container configured with `network_mode` `container:<id>`,
+emit one directional `namespace_share` edge from child to the exact parent ID
+when it is present in the same container snapshot and is not the child itself.
+Docker may canonicalize a short ID supplied at creation to the parent's full
+ID in `HostConfig.NetworkMode`. Use that reported full ID. Do not resolve
+names, self references, or missing parents. For this configured mode, report
+no independent child network membership or attachment metadata. Do not
+attribute the parent's addresses or published ports to the child. A missing
+parent omits the edge without creating a dangling reference.
 
 Every edge has a `kind`: `membership` or `namespace_share`. Older clients may
 receive payloads without `kind`; they should treat those edges as membership.
 Network filters, network member counts, and attachment details use membership
 edges only. Filtered graph results retain an edge only when both endpoint nodes
-remain visible.
+remain visible. The UI labels namespace edges as configured sharing to make
+the limits of list-only data clear.
 
 ## Backwards compatibility
 

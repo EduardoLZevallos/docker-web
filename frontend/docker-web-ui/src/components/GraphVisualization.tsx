@@ -171,7 +171,7 @@ function buildGraphElements(topology: Topology): GraphElementDefinition[] {
         rawSource: edge.source,
         rawTarget: edge.target,
         kind,
-        label: kind === 'namespace_share' ? 'Shares network namespace' : '',
+        label: kind === 'namespace_share' ? 'Configured to share namespace' : '',
       },
     });
   }
@@ -579,8 +579,9 @@ function GraphVisualization({
         <div>
           <h2 id="graph-heading">Docker network membership</h2>
           <p className="graph-subtitle" data-testid="graph-membership-note">
-            Select a node to trace connections. Membership and namespace edges
-            show Docker relationships, not traffic or reachability.
+            Select a node to trace connections. Namespace edges show Docker's
+            saved network configuration. They do not prove current namespace
+            identity, traffic, or reachability.
           </p>
           <p className="graph-controls-help" id="graph-controls-help">
             Scroll to zoom · Drag to pan
@@ -602,7 +603,7 @@ function GraphVisualization({
             </span>
             <span className="legend-item">
               <span className="legend-icon namespace-edge-icon" aria-hidden="true" />
-              Shares network namespace
+              Configured to share namespace
             </span>
           </div>
           {noMembershipCount > 0 && (

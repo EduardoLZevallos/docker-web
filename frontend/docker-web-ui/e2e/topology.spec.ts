@@ -8,6 +8,7 @@ import {
   expectedNetworkCidrs,
   expectedPortBindings,
   graphEdgeInternalId,
+  type TopologyApiSnapshot,
 } from './support/fixtures';
 import {
   clickGraphBackground,
@@ -191,8 +192,9 @@ test.describe('real Docker topology rendered through the real backend', () => {
     const peer = await docker.createContainer('network-mode-peer', {
       publishPort: 80,
     });
+    const shortParentId = peer.id.slice(0, 12);
     const companion = await docker.createContainer('network-mode-companion', {
-      networks: [`container:${peer.id}`],
+      networks: [`container:${shortParentId}`],
     });
     const bridge = docker.inspectNetwork('bridge');
     expect(bridge.Name).toBe('bridge');
@@ -205,6 +207,9 @@ test.describe('real Docker topology rendered through the real backend', () => {
     expect(companionExpected.inspect.HostConfig?.NetworkMode).toBe(
       `container:${peer.id}`,
     );
+    const initialPeerNamespace = docker.networkNamespaceId(peer);
+    const initialChildNamespace = docker.networkNamespaceId(companion);
+    expect(initialChildNamespace).toBe(initialPeerNamespace);
     expect(companionExpected.inspect.NetworkSettings?.Networks ?? {}).toEqual(
       {},
     );
@@ -229,12 +234,18 @@ test.describe('real Docker topology rendered through the real backend', () => {
     const namespaceEdge = snapshot.edges.find((edge) => edge.rawSourceId === companion.id);
     expect(namespaceEdge?.rawTargetId).toBe(peer.id);
     expect(namespaceEdge?.kind).toBe('namespace_share');
-    expect(namespaceEdge?.label).toBe('Shares network namespace');
+    expect(namespaceEdge?.label).toBe('Configured to share namespace');
+    expect(namespaceEdge?.lineStyle).toBe('dashed');
+    expect(namespaceEdge?.targetArrowShape).toBe('triangle');
     await page.getByTestId('search-input').fill(companionExpected.name);
     await expect.poll(async () => {
       const filtered = await readGraphSnapshot(page);
-      return filtered?.edges.some((edge) => edge.kind === 'namespace_share') ?? false;
-    }).toBe(false);
+      return Boolean(
+        filtered?.nodes.some((node) => node.rawId === companion.id) &&
+        !filtered.nodes.some((node) => node.rawId === peer.id) &&
+        !filtered.edges.some((edge) => edge.kind === 'namespace_share'),
+      );
+    }).toBe(true);
     await page.getByTestId('search-input').fill('');
 
     await listButton(page, 'container', companion.id).click();
@@ -262,6 +273,41 @@ test.describe('real Docker topology rendered through the real backend', () => {
       page.getByTestId(`details-network-member-${companion.id}`),
     ).toHaveCount(0);
 
+    // WHEN the parent is stopped and restarted with the same Docker ID
+    docker.stop(peer);
+    await docker.waitForState(peer.id, 'exited');
+    docker.start(peer);
+    await docker.waitForState(peer.id, 'running');
+
+    // THEN the live kernel namespaces differ while the configured edge remains.
+    expect(docker.networkNamespaceId(peer)).not.toBe(
+      docker.networkNamespaceId(companion),
+    );
+    const afterRestart = docker.expectedTopology();
+    const refreshResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/api/topology') &&
+        response.request().method() === 'GET',
+    );
+    await page.getByTestId('refresh-button').click();
+    const refreshResponse = await refreshResponsePromise;
+    const restartedApi = (await refreshResponse.json()) as TopologyApiSnapshot;
+    expect(restartedApi.containers.some((container) => container.id === peer.id)).toBe(true);
+    expect(restartedApi.edges).toContainEqual({
+      source: companion.id,
+      target: peer.id,
+      kind: 'namespace_share',
+    });
+    const restartedGraph = await expectGraph(page, afterRestart);
+    const configuredEdge = restartedGraph.edges.find(
+      (edge) => edge.rawSourceId === companion.id,
+    );
+    expect(configuredEdge?.rawTargetId).toBe(peer.id);
+    expect(configuredEdge?.kind).toBe('namespace_share');
+    expect(configuredEdge?.label).toBe('Configured to share namespace');
+    expect(configuredEdge?.lineStyle).toBe('dashed');
+    expect(configuredEdge?.targetArrowShape).toBe('triangle');
+
     // WHEN the parent is removed from the isolated Docker daemon
     docker.removeContainer(peer);
     // THEN refresh shows the child but omits the now-absent parent and edge.
@@ -274,6 +320,17 @@ test.describe('real Docker topology rendered through the real backend', () => {
         !afterRemoval.edges.some((edge) => edge.rawSourceId === companion.id),
       );
     }).toBe(true);
+    const rawTopology = await page.evaluate(async () => {
+      const response = await fetch('/api/topology');
+      return (await response.json()) as TopologyApiSnapshot;
+    });
+    expect(rawTopology.containers.some((container) => container.id === peer.id)).toBe(false);
+    expect(rawTopology.containers.some((container) => container.id === companion.id)).toBe(true);
+    expect(
+      rawTopology.edges.some(
+        (edge) => edge.source === companion.id && edge.target === peer.id,
+      ),
+    ).toBe(false);
   });
 
   test('keeps created and exited containers visible without attachment edges', async ({

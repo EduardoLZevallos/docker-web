@@ -90,6 +90,11 @@ export interface ExpectedTopology {
   edges: string[];
 }
 
+export interface TopologyApiSnapshot {
+  containers: Array<{ id: string }>;
+  edges: Array<{ source: string; target: string; kind?: string }>;
+}
+
 export interface FixtureNetworkOptions {
   driver?: string;
   internal?: boolean;
@@ -712,6 +717,15 @@ export class DockerFixture {
 
   inspectContainer(id: string): ContainerInspect {
     return innerDockerJson<ContainerInspect[]>(this.env, ['inspect', id])[0];
+  }
+
+  networkNamespaceId(container: FixtureContainer): string {
+    return innerDocker(this.env, [
+      'exec',
+      container.id,
+      'readlink',
+      '/proc/self/ns/net',
+    ]);
   }
 
   inspectNetwork(id: string): NetworkInspect {
