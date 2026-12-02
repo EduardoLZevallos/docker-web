@@ -98,8 +98,6 @@ test('graph_groups_unconnected_containers_and_focuses_selected_edges', async ({ 
   const bravo = initial.nodes.find((node) => node.rawId === ids.bravo);
   if (!alpha || !bravo) throw new Error('colliding graph nodes are unavailable');
   expect(alpha.label).not.toBe(bravo.label);
-  expect(alpha.label).toContain('Azzzzzzzz');
-  expect(bravo.label).toContain('Bzzzzzzzz');
   expect(alpha.label.split('\n')).toHaveLength(2);
   expect(bravo.label.split('\n')).toHaveLength(2);
   expect(alpha.label.split('\n')[1]).toContain('A');
@@ -122,7 +120,7 @@ test('graph_groups_unconnected_containers_and_focuses_selected_edges', async ({ 
   expect(initial.nodes.find((node) => node.rawId === ids.modeNamespace)?.borderStyle).toBe('dashed');
   expect(initial.nodes.find((node) => node.rawId === ids.retained)?.borderStyle).toBe('double');
   expect(initial.nodes.find((node) => node.rawId === ids.unreported)?.borderStyle).toBe('dotted');
-  await expect(page.getByText('Shares network namespace (2)', { exact: true })).toBeVisible();
+  await expect(page.getByText('Namespace sharing configured (2)', { exact: true })).toBeVisible();
   await expect(page.getByText('Reported attachment (1)', { exact: true })).toBeVisible();
   await expect(page.getByText('No reported attachment (1)', { exact: true })).toBeVisible();
   await expect(page.getByText('System network', { exact: true })).toBeVisible();

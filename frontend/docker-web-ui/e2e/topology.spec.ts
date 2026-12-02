@@ -1,5 +1,7 @@
 import { expect, test } from './support/test';
+import { innerDocker } from './support/docker';
 import {
+  CASE_LABEL,
   expectedAttachments,
   expectedContainer,
   expectedGraphEdgeInternalIds,
@@ -24,6 +26,46 @@ import {
 } from './support/ui';
 
 test.describe('real Docker topology rendered through the real backend', () => {
+  test('wide_unicode_network_names_keep_two_bounded_grapheme_safe_lines_and_full_details', async ({
+    page,
+    docker,
+  }) => {
+    // GIVEN two raw Docker names with wide graphemes that the slugifying fixture helper cannot represent.
+    const names = ['abcdefghi🙂jk-long-network', '界'.repeat(22), 'alpha\nbeta\ngamma'];
+    const networks = names.map((name) => ({
+      name,
+      id: innerDocker(docker.env, [
+        'network', 'create',
+        '--label', `${docker.env.runLabel}=${docker.env.runId}`,
+        '--label', `${CASE_LABEL}=${docker.caseLabel}`,
+        name,
+      ]),
+    }));
+    const expected = docker.expectedTopology();
+
+    // WHEN the real backend topology is rendered in Chromium.
+    await openApp(page);
+    const snapshot = await expectGraph(page, expected);
+    for (const network of networks) {
+      const node = graphNode(snapshot, network.id);
+      expect(node.label.split('\n').length).toBeLessThanOrEqual(2);
+      expect(node.label).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+      if (network.name.includes('🙂')) expect(node.label).toContain('🙂');
+      const label = node.renderedLabelBounds;
+      const body = node.renderedBodyBounds;
+      expect(label.x1, node.label).toBeGreaterThanOrEqual(body.x1 - 0.5);
+      expect(label.x2, node.label).toBeLessThanOrEqual(body.x2 + 0.5);
+      expect(label.y1, node.label).toBeGreaterThanOrEqual(body.y1 - 0.5);
+      expect(label.y2, node.label).toBeLessThanOrEqual(body.y2 + 0.5);
+
+      // THEN selecting either graph node exposes its complete Docker name in Details.
+      await clickGraphNode(page, node);
+      await expect.poll(() => page.getByTestId('details-panel').locator('h2').textContent())
+        .toBe(network.name);
+      await expect(page.getByTestId('details-network-id')).toHaveText(network.id);
+    }
+  });
+
   test('renders 2, 3, and 4 container networks with nine inspected edges', async ({
     page,
     docker,

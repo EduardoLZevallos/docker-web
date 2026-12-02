@@ -103,34 +103,119 @@ function membershipIndex(topology: Topology): Map<string, Set<string>> {
   return memberships;
 }
 
-const LABEL_LINE_LENGTH = 10;
+const GRAPH_LABEL_MAX_WIDTH = 92;
+const GRAPH_LABEL_FONT_FAMILY = 'ui-monospace, SFMono-Regular, Consolas, monospace';
+const GRAPH_LABEL_FONT_SIZE = 14;
+const GRAPH_LABEL_FONT_WEIGHT = 500;
+const GRAPH_LABEL_FONT = `${GRAPH_LABEL_FONT_WEIGHT} ${GRAPH_LABEL_FONT_SIZE}px ${GRAPH_LABEL_FONT_FAMILY}`;
+const GRAPH_LABEL_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
-export function compactGraphLabel(name: string, id: string): string {
-  const value = name || id;
-  if (value.length <= LABEL_LINE_LENGTH) return value;
-  if (value.length <= LABEL_LINE_LENGTH * 2) {
-    const breaks = [...value.matchAll(/[-_.]/g)]
-      .map((match) => match.index ?? -1)
-      .filter((index) => index > 0 && index < value.length - 1 &&
-        index <= LABEL_LINE_LENGTH && value.length - index - 1 <= LABEL_LINE_LENGTH)
-      .sort((left, right) =>
-        Math.abs(left - value.length / 2) - Math.abs(right - value.length / 2),
-      );
-    const breakAt = breaks[0];
-    if (breakAt !== undefined) {
-      return `${value.slice(0, breakAt)}\n${value.slice(breakAt + 1)}`;
-    }
-    return `${value.slice(0, LABEL_LINE_LENGTH)}\n${value.slice(LABEL_LINE_LENGTH)}`;
-  }
-  const first = value.slice(0, LABEL_LINE_LENGTH);
-  const middleStart = Math.max(
-    LABEL_LINE_LENGTH,
-    Math.floor((value.length - LABEL_LINE_LENGTH) / 2),
-  );
-  return `${first}\n${value.slice(middleStart, middleStart + LABEL_LINE_LENGTH)}`;
+type TextWidth = (text: string) => number;
+
+function createTextWidth(): TextWidth {
+  const context = document.createElement('canvas').getContext('2d');
+  if (context) context.font = GRAPH_LABEL_FONT;
+  const widths = new Map<string, number>();
+  return (text) => {
+    const cached = widths.get(text);
+    if (cached !== undefined) return cached;
+    const width = context?.measureText(text).width ?? [...text].length * 14;
+    widths.set(text, width);
+    return width;
+  };
 }
 
-function graphLabels(topology: Topology): Map<string, string> {
+function splitGraphemes(value: string): string[] {
+  return Array.from(
+    GRAPH_LABEL_SEGMENTER.segment(value),
+    ({ segment }) => segment,
+  );
+}
+
+function fitGraphemes(value: string, measureText: TextWidth): string[] {
+  const replacement = measureText('…') <= GRAPH_LABEL_MAX_WIDTH ? '…' : '#';
+  return splitGraphemes(value).map((grapheme) =>
+    measureText(grapheme) <= GRAPH_LABEL_MAX_WIDTH ? grapheme : replacement,
+  );
+}
+
+function lineEnd(
+  graphemes: string[],
+  start: number,
+  measureText: TextWidth,
+): number {
+  let end = start;
+  while (end < graphemes.length) {
+    const candidate = graphemes.slice(start, end + 1).join('');
+    if (end > start && measureText(candidate) > GRAPH_LABEL_MAX_WIDTH) break;
+    end += 1;
+  }
+  return end;
+}
+
+function normalizedGraphName(name: string, id: string): string {
+  return name.replace(/\s+/gu, ' ').trim() || id;
+}
+
+function compactGraphLabel(name: string, id: string, measureText: TextWidth): string {
+  const value = normalizedGraphName(name, id);
+  const graphemes = fitGraphemes(value, measureText);
+  const safeValue = graphemes.join('');
+  if (measureText(safeValue) <= GRAPH_LABEL_MAX_WIDTH) return safeValue;
+
+  const delimiterBreaks = graphemes
+    .map((grapheme, index) => ({ grapheme, index }))
+    .filter(({ grapheme, index }) =>
+      ['-', '_', '.'].includes(grapheme) && index > 0 && index < graphemes.length - 1,
+    )
+    .map(({ index }) => ({
+      index,
+      first: graphemes.slice(0, index).join(''),
+      second: graphemes.slice(index + 1).join(''),
+    }))
+    .filter(({ first, second }) =>
+      measureText(first) <= GRAPH_LABEL_MAX_WIDTH &&
+      measureText(second) <= GRAPH_LABEL_MAX_WIDTH,
+    )
+    .sort((left, right) =>
+      Math.abs(measureText(left.first) - measureText(left.second)) -
+      Math.abs(measureText(right.first) - measureText(right.second)),
+    );
+  const delimiterBreak = delimiterBreaks[0];
+  if (delimiterBreak) return `${delimiterBreak.first}\n${delimiterBreak.second}`;
+
+  const firstEnd = lineEnd(graphemes, 0, measureText);
+  const first = graphemes.slice(0, firstEnd).join('');
+  const secondEnd = lineEnd(graphemes, firstEnd, measureText);
+  if (secondEnd === graphemes.length) {
+    return `${first}\n${graphemes.slice(firstEnd).join('')}`;
+  }
+
+  const center = (firstEnd + graphemes.length) / 2;
+  const emojiIndex = graphemes.findIndex((grapheme, index) =>
+    index >= firstEnd && /\p{Extended_Pictographic}/u.test(grapheme),
+  );
+  let bestStart = firstEnd;
+  let bestEnd = lineEnd(graphemes, bestStart, measureText);
+  let bestDistance = Math.abs((bestStart + bestEnd) / 2 - center);
+  let bestIncludesEmoji = emojiIndex >= bestStart && emojiIndex < bestEnd;
+  for (let start = firstEnd + 1; start < graphemes.length; start += 1) {
+    const end = lineEnd(graphemes, start, measureText);
+    const distance = Math.abs((start + end) / 2 - center);
+    const includesEmoji = emojiIndex >= start && emojiIndex < end;
+    if ((includesEmoji && !bestIncludesEmoji) ||
+      (includesEmoji === bestIncludesEmoji &&
+        (distance < bestDistance || (distance === bestDistance && end - start > bestEnd - bestStart)))) {
+      bestStart = start;
+      bestEnd = end;
+      bestDistance = distance;
+      bestIncludesEmoji = includesEmoji;
+    }
+  }
+  return `${first}\n${graphemes.slice(bestStart, bestEnd).join('')}`;
+}
+
+function graphLabels(topology: Topology, measureText: TextWidth): Map<string, string> {
   const entries = [
     ...topology.containers.map((item) => ({
       key: `container:${item.id}`, id: item.id, name: item.name,
@@ -139,7 +224,10 @@ function graphLabels(topology: Topology): Map<string, string> {
       key: `network:${item.id}`, id: item.id, name: item.name,
     })),
   ].sort((a, b) => a.id.localeCompare(b.id));
-  const labels = new Map(entries.map(({ key, id, name }) => [key, compactGraphLabel(name, id)]));
+  const labels = new Map(entries.map(({ key, id, name }) => [
+    key,
+    compactGraphLabel(name, id, measureText),
+  ]));
   const buckets = new Map<string, typeof entries>();
   for (const entry of entries) {
     const label = labels.get(entry.key) ?? '';
@@ -159,16 +247,19 @@ function graphLabels(topology: Topology): Map<string, string> {
   for (const bucket of collisionBuckets) {
     const fragmentCounts = new Map<string, number>();
     const candidates = bucket.map((entry) => {
-      const name = entry.name || entry.id;
-      const lastStart = Math.max(0, name.length - LABEL_LINE_LENGTH);
+      const name = fitGraphemes(normalizedGraphName(entry.name, entry.id), measureText);
+      const firstEnd = lineEnd(name, 0, measureText);
+      const first = name.slice(0, firstEnd).join('');
       const fragments = new Set<string>();
-      for (let start = lastStart; start >= 0; start -= 1) {
-        fragments.add(name.slice(start, start + LABEL_LINE_LENGTH));
+      for (let start = name.length - 1; start >= firstEnd; start -= 1) {
+        const end = lineEnd(name, start, measureText);
+        const fragment = name.slice(start, end).join('');
+        if (fragment) fragments.add(fragment);
       }
       for (const fragment of fragments) {
         fragmentCounts.set(fragment, (fragmentCounts.get(fragment) ?? 0) + 1);
       }
-      return { entry, first: name.slice(0, LABEL_LINE_LENGTH), fragments };
+      return { entry, first, fragments };
     });
     for (const { entry, first, fragments } of candidates) {
       const distinguishingFragment = [...fragments].find((fragment) =>
@@ -177,7 +268,7 @@ function graphLabels(topology: Topology): Map<string, string> {
       let chosen = `${first}\n${distinguishingFragment ?? `#${entry.id.slice(0, 8)}`}`;
       let ordinal = 1;
       while (usedLabels.has(chosen)) {
-        chosen = `${first}\n#${ordinal.toString(36)}`;
+        chosen = `${first}\n#${ordinal.toString(36).slice(-8)}`;
         ordinal += 1;
       }
       labels.set(entry.key, chosen);
@@ -219,9 +310,9 @@ function isSystemNetwork(name: string, driver: string): boolean {
 function buildGraphElements(
   topology: Topology,
   groups: Map<string, ContainerGroup>,
+  labels: Map<string, string>,
 ): GraphElementDefinition[] {
   const elements: GraphElementDefinition[] = [];
-  const labels = graphLabels(topology);
   const containerIds = new Map<string, string>();
   const networkIds = new Map<string, string>();
 
@@ -234,8 +325,7 @@ function buildGraphElements(
         id: internalId,
         rawId: container.id,
         kind: 'container',
-        label: labels.get(`container:${container.id}`) ??
-          compactGraphLabel(container.name, container.id),
+        label: labels.get(`container:${container.id}`) ?? (container.name || container.id),
         group: groups.get(container.id) ?? 'unreported',
         systemNetwork: false,
       },
@@ -251,8 +341,7 @@ function buildGraphElements(
         id: internalId,
         rawId: network.id,
         kind: 'network',
-        label: labels.get(`network:${network.id}`) ??
-          compactGraphLabel(network.name, network.id),
+        label: labels.get(`network:${network.id}`) ?? (network.name || network.id),
         group: 'none',
         systemNetwork: isSystemNetwork(network.name, network.driver),
       },
@@ -303,8 +392,9 @@ function applyGraphElements(
   cy: cytoscape.Core,
   topology: Topology,
   groups: Map<string, ContainerGroup>,
+  labels: Map<string, string>,
 ): boolean {
-  const definitions = buildGraphElements(topology, groups);
+  const definitions = buildGraphElements(topology, groups, labels);
   const nextIds = new Set(definitions.map((definition) => definition.data.id));
   const stale = cy.elements().filter((element) => !nextIds.has(element.id()));
   let structuralChange = stale.length > 0;
@@ -342,13 +432,13 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
       selector: 'node',
       style: {
         label: 'data(label)',
-        'font-family': 'ui-monospace, SFMono-Regular, Consolas, monospace',
-        'font-size': 14,
-        'font-weight': 500,
+        'font-family': GRAPH_LABEL_FONT_FAMILY,
+        'font-size': GRAPH_LABEL_FONT_SIZE,
+        'font-weight': GRAPH_LABEL_FONT_WEIGHT,
         'text-halign': 'center',
         'text-valign': 'center',
         'text-wrap': 'wrap',
-        'text-max-width': '92px',
+        'text-max-width': `${GRAPH_LABEL_MAX_WIDTH}px`,
         'text-overflow-wrap': 'anywhere',
         width: 112,
         height: 48,
@@ -604,6 +694,11 @@ function GraphVisualization({
     () => topology ? containerGroups(topology, memberships) : new Map<string, ContainerGroup>(),
     [topology, memberships],
   );
+  const measureText = useMemo(createTextWidth, [topology]);
+  const labels = useMemo(
+    () => topology ? graphLabels(topology, measureText) : new Map<string, string>(),
+    [topology, measureText],
+  );
 
   useEffect(() => {
     onSelectRef.current = onSelect;
@@ -719,7 +814,7 @@ function GraphVisualization({
     layoutGroupsRef.current = groups;
     let structuralChange = false;
     cy.batch(() => {
-      structuralChange = applyGraphElements(cy, topology, groups);
+      structuralChange = applyGraphElements(cy, topology, groups, labels);
     });
     bridgeReadyRef.current = true;
     if (cy.nodes().length === 0) {
@@ -736,7 +831,7 @@ function GraphVisualization({
       updateViewport(cy);
     }
     previousLayoutKeyRef.current = layoutKey;
-  }, [topology, layoutKey, selection, updateViewport, memberships, groups]);
+  }, [topology, layoutKey, selection, updateViewport, memberships, groups, labels]);
 
   useEffect(() => {
     const cy = cyRef.current;
@@ -822,7 +917,7 @@ function GraphVisualization({
             </span>
             {unattachedCounts.namespace > 0 && <span className="legend-item">
               <span className="legend-icon namespace-group-icon" aria-hidden="true" />
-              Shares network namespace ({unattachedCounts.namespace})
+              Namespace sharing configured ({unattachedCounts.namespace})
             </span>}
             {unattachedCounts.retained > 0 && <span className="legend-item">
               <span className="legend-icon retained-group-icon" aria-hidden="true" />
