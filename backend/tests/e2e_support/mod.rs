@@ -460,6 +460,15 @@ impl E2eHarness {
 
     /// Performs a real HTTP GET and decodes the JSON body on every status code.
     pub async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let (status, _, body) = self.get_with_headers(path).await;
+        (status, body)
+    }
+
+    /// Performs a real HTTP GET and returns response headers with the decoded JSON body.
+    pub async fn get_with_headers(
+        &self,
+        path: &str,
+    ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
         let response = self
             .http
             .get(format!("{}{}", self.base_url, path))
@@ -467,6 +476,7 @@ impl E2eHarness {
             .await
             .expect("backend HTTP GET failed");
         let status = response.status();
+        let headers = response.headers().clone();
         let text = response
             .text()
             .await
@@ -476,7 +486,7 @@ impl E2eHarness {
         let body = serde_json::from_str(&text).unwrap_or_else(|error| {
             panic!("backend response was not JSON for {path} ({status}): {error}; body={text}")
         });
-        (status, body)
+        (status, headers, body)
     }
 
     /// Labels to apply to all inner fixture networks and containers.

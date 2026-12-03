@@ -179,8 +179,8 @@ exists. The shared backend image is built once by the suite runner and explicitl
 removed and verified after the test process exits, so scenarios reuse it without
 leaving an image behind.
 
-Legacy integration targets use the host Docker daemon and are outside this
-command.
+The Rust integration targets retain only config endpoint coverage. Docker-backed
+checks run through this isolated DinD suite.
 
 ## Lifecycle contract and interpretation
 
