@@ -1,7 +1,7 @@
 # Backend E2E test runner
 
 Run the isolated backend acceptance target from the repository root through the
-suite runner:
+suite runner with Python 3.9 or newer on `PATH`:
 
 ```sh
 export PATH="/home/hubaxiya/.cargo/bin:$PATH"
