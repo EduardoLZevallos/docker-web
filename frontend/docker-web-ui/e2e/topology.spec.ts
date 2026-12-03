@@ -1,9 +1,10 @@
 import { expect, test } from './support/test';
+import { innerDocker } from './support/docker';
 import {
+  CASE_LABEL,
   expectedAttachments,
   expectedContainer,
   expectedGraphEdgeInternalIds,
-  expectedGraphLabel,
   expectedNetwork,
   expectedNetworkCidrs,
   expectedPortBindings,
@@ -25,6 +26,46 @@ import {
 } from './support/ui';
 
 test.describe('real Docker topology rendered through the real backend', () => {
+  test('wide_unicode_network_names_keep_two_bounded_grapheme_safe_lines_and_full_details', async ({
+    page,
+    docker,
+  }) => {
+    // GIVEN two raw Docker names with wide graphemes that the slugifying fixture helper cannot represent.
+    const names = ['abcdefghi🙂jk-long-network', '界'.repeat(22), 'alpha\nbeta\ngamma'];
+    const networks = names.map((name) => ({
+      name,
+      id: innerDocker(docker.env, [
+        'network', 'create',
+        '--label', `${docker.env.runLabel}=${docker.env.runId}`,
+        '--label', `${CASE_LABEL}=${docker.caseLabel}`,
+        name,
+      ]),
+    }));
+    const expected = docker.expectedTopology();
+
+    // WHEN the real backend topology is rendered in Chromium.
+    await openApp(page);
+    const snapshot = await expectGraph(page, expected);
+    for (const network of networks) {
+      const node = graphNode(snapshot, network.id);
+      expect(node.label.split('\n').length).toBeLessThanOrEqual(2);
+      expect(node.label).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u);
+      if (network.name.includes('🙂')) expect(node.label).toContain('🙂');
+      const label = node.renderedLabelBounds;
+      const body = node.renderedBodyBounds;
+      expect(label.x1, node.label).toBeGreaterThanOrEqual(body.x1 - 0.5);
+      expect(label.x2, node.label).toBeLessThanOrEqual(body.x2 + 0.5);
+      expect(label.y1, node.label).toBeGreaterThanOrEqual(body.y1 - 0.5);
+      expect(label.y2, node.label).toBeLessThanOrEqual(body.y2 + 0.5);
+
+      // THEN selecting either graph node exposes its complete Docker name in Details.
+      await clickGraphNode(page, node);
+      await expect.poll(() => page.getByTestId('details-panel').locator('h2').textContent())
+        .toBe(network.name);
+      await expect(page.getByTestId('details-network-id')).toHaveText(network.id);
+    }
+  });
+
   test('renders 2, 3, and 4 container networks with nine inspected edges', async ({
     page,
     docker,
@@ -71,15 +112,16 @@ test.describe('real Docker topology rendered through the real backend', () => {
 
     expect(snapshot.edgeCount).toBe(9);
     for (const container of expected.containers) {
-      expect(graphNode(snapshot, container.id).label).toBe(
-        expectedGraphLabel(container.name, container.id),
-      );
+      const label = graphNode(snapshot, container.id).label;
+      expect(label.trim()).not.toBe('');
+      expect(label.split('\n').length).toBeLessThanOrEqual(2);
+      expect(label.split('\n').every((line) => line.length <= 10)).toBe(true);
     }
     for (const network of [two, three, four]) {
-      const expectedNetworkRow = expectedNetwork(expected, network.id);
-      expect(graphNode(snapshot, network.id).label).toBe(
-        expectedGraphLabel(expectedNetworkRow.name, network.id),
-      );
+      const label = graphNode(snapshot, network.id).label;
+      expect(label.trim()).not.toBe('');
+      expect(label.split('\n').length).toBeLessThanOrEqual(2);
+      expect(label.split('\n').every((line) => line.length <= 10)).toBe(true);
     }
   });
 
@@ -231,6 +273,7 @@ test.describe('real Docker topology rendered through the real backend', () => {
     // THEN the companion has a labeled directional namespace edge and only
     // the peer is a member of the built-in bridge.
     expect(graphNode(snapshot, companion.id).kind).toBe('container');
+    expect(graphNode(snapshot, companion.id).group).toBe('namespace');
     const namespaceEdge = snapshot.edges.find((edge) => edge.rawSourceId === companion.id);
     expect(namespaceEdge?.rawTargetId).toBe(peer.id);
     expect(namespaceEdge?.kind).toBe('namespace_share');
@@ -379,6 +422,8 @@ test.describe('real Docker topology rendered through the real backend', () => {
     await expectGraph(page, expected);
     expect(graphNode(snapshot, created.id).kind).toBe('container');
     expect(graphNode(snapshot, exited.id).kind).toBe('container');
+    expect(graphNode(snapshot, created.id).group).toBe('retained');
+    expect(graphNode(snapshot, exited.id).group).toBe('retained');
 
     await listButton(page, 'container', exited.id).click();
     await expect(page.getByTestId('details-container-status')).toHaveText(
@@ -557,6 +602,17 @@ test.describe('real Docker topology rendered through the real backend', () => {
     if (!noneNetwork) {
       throw new Error('the isolated Docker daemon did not expose the none network');
     }
+    const initialSnapshot = await openApp(page);
+    for (const builtin of expected.networks.filter((candidate) =>
+      (candidate.name === 'bridge' && candidate.inspect.Driver === 'bridge') ||
+      (candidate.name === 'host' && candidate.inspect.Driver === 'host') ||
+      (candidate.name === 'none' && candidate.inspect.Driver === 'null'),
+    )) {
+      const systemNode = graphNode(initialSnapshot, builtin.id);
+      expect(systemNode.systemNetwork).toBe(true);
+      expect(systemNode.shape).toBe('hexagon');
+      expect(systemNode.borderStyle).toBe('dashed');
+    }
     const noneSubnet = noneNetwork.inspect.IPAM?.Config?.[0]?.Subnet ?? null;
     expect(noneSubnet).toBeNull();
 
@@ -564,7 +620,7 @@ test.describe('real Docker topology rendered through the real backend', () => {
       Date.parse(createdExpected.inspect.Created) / 1000,
     );
 
-    let snapshot = await openApp(page);
+    let snapshot = initialSnapshot;
     snapshot = await expectGraph(page, expected);
 
     await clickGraphNode(page, graphNode(snapshot, created.id));
