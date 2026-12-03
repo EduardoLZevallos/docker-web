@@ -21,7 +21,6 @@ export interface HostBindingClassification {
 export interface NetworkMember {
   container: Container;
   endpoint: ContainerNetworkEndpoint | null;
-  endpointName: string | null;
 }
 
 export interface ContainerNetworkAttachment {
@@ -268,15 +267,6 @@ export function filterTopology(
   };
 }
 
-export function getNetworkMembers(
-  topology: Topology,
-  networkId: string,
-): Container[] {
-  return getNetworkMembersWithAttachments(topology, networkId).map(
-    (member) => member.container,
-  );
-}
-
 export function getNetworkMembersWithAttachments(
   topology: Topology,
   networkId: string,
@@ -321,7 +311,6 @@ export function getNetworkMembersWithAttachments(
       return {
         container,
         endpoint: endpointEntry ? endpointEntry[1] : null,
-        endpointName: endpointEntry ? endpointEntry[0] : null,
       };
     });
 }

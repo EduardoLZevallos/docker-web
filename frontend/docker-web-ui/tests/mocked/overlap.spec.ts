@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { Topology } from '../../src/types';
 
 const NETWORK_A_ID = 'a'.repeat(64);
 const NETWORK_B_ID = 'b'.repeat(64);
@@ -6,7 +7,7 @@ const NETWORK_INVALID_ID = 'c'.repeat(64);
 const CONTAINER_A_ID = '1'.repeat(64);
 const CONTAINER_B_ID = '2'.repeat(64);
 
-const topology = {
+const topology: Topology = {
   containers: [
     {
       id: CONTAINER_A_ID,
@@ -131,7 +132,7 @@ async function mockApi(
 }
 
 test.describe('mocked API only: impossible Docker subnet overlap', () => {
-  test('classifies expanded IPv6 host binding representations', async ({ page }) => {
+  test('classify_host_binding_expanded_ipv6_returns_wildcard_and_loopback', async ({ page }) => {
     // GIVEN a real app receiving Docker-shaped host addresses through its HTTP API
     const payload = structuredClone(topology);
     payload.containers[0].ports = [

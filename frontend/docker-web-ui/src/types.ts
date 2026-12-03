@@ -19,13 +19,6 @@ export interface NodeSelection {
   id: string;
 }
 
-export interface TopologyFilters {
-  query: string;
-  networkId: string | null;
-  publishedOnly: boolean;
-  pinnedNetworkId: string | null;
-}
-
 export interface DisplayTopology {
   topology: Topology;
   active: boolean;

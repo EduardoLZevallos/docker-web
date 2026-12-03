@@ -7,7 +7,6 @@ export type CidrRelation =
   | 'equal'
   | 'contains'
   | 'contained-by'
-  | 'overlap'
   | 'adjacent'
   | 'disjoint'
   | 'different-family';
@@ -40,7 +39,7 @@ export interface OverlapFindingSide {
 
 export type OverlapRelation = Extract<
   CidrRelation,
-  'equal' | 'contains' | 'contained-by' | 'overlap'
+  'equal' | 'contains' | 'contained-by'
 >;
 
 export interface SubnetOverlapFinding {
@@ -123,7 +122,7 @@ export function formatCidr(cidr: ParsedCidr): string {
   return `${cidr.canonical}/${cidr.prefixLength}`;
 }
 
-export function classifyCidrRelation(
+function classifyCidrRelation(
   left: ParsedCidr,
   right: ParsedCidr,
 ): CidrRelation {
@@ -142,10 +141,8 @@ export function classifyCidrRelation(
   if (left.end < right.start) {
     return left.end + 1n === right.start ? 'adjacent' : 'disjoint';
   }
-  if (right.end < left.start) {
-    return right.end + 1n === left.start ? 'adjacent' : 'disjoint';
-  }
-  return 'overlap';
+  // The blocks are aligned CIDRs, so the right block must end before the left starts.
+  return right.end + 1n === left.start ? 'adjacent' : 'disjoint';
 }
 
 export function compareCidrs(
@@ -288,10 +285,9 @@ export function analyzeSubnetOverlaps(
         for (const rightCidr of rightCoverage.cidrs) {
           const relation = classifyCidrRelation(leftCidr, rightCidr);
           if (
-            relation !== 'equal' &&
-            relation !== 'contains' &&
-            relation !== 'contained-by' &&
-            relation !== 'overlap'
+            relation === 'adjacent' ||
+            relation === 'disjoint' ||
+            relation === 'different-family'
           ) {
             continue;
           }
