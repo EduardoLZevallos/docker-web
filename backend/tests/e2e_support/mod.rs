@@ -33,6 +33,7 @@ pub mod browser;
 pub mod fixtures;
 pub mod lifecycle;
 pub mod resilience;
+pub mod shutdown;
 pub mod topology;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -550,6 +551,39 @@ impl E2eHarness {
             .state
             .unwrap_or_default();
         assert_ne!(state.paused, Some(true), "DinD must be unpaused");
+    }
+
+    /// Sends a Unix shutdown signal to this harness's backend container only.
+    pub async fn signal_backend(&self, signal: &str) {
+        let backend = self.backend.as_ref().expect("backend fixture exists");
+        self.outer_docker
+            .kill_container(
+                backend.id(),
+                Some(bollard::container::KillContainerOptions { signal }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("send {signal} to isolated backend: {error}"));
+    }
+
+    /// Waits for this harness's backend container to exit and returns its code.
+    pub async fn wait_backend_exit(&self, timeout: Duration) -> i64 {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let backend = self.backend.as_ref().expect("backend fixture exists");
+                let inspect = self
+                    .outer_docker
+                    .inspect_container(backend.id(), None::<InspectContainerOptions>)
+                    .await
+                    .expect("inspect isolated backend state");
+                let state = inspect.state.unwrap_or_default();
+                if state.running == Some(false) {
+                    return state.exit_code.unwrap_or(-1);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("isolated backend must exit within the shutdown timeout")
     }
 
     pub async fn stop_dind(&self) {
