@@ -227,6 +227,7 @@ function parseContainer(value: unknown, index: number): Container {
     image: expectString(record, 'image', context),
     status: expectString(record, 'status', context),
     state: expectOptionalNullableString(record, 'state', context),
+    network_mode: expectOptionalNullableString(record, 'network_mode', context),
     created: expectNumber(record, 'created', context),
     ports,
     networks,
@@ -285,9 +286,14 @@ function parseNetwork(value: unknown, index: number): Network {
 function parseEdge(value: unknown, index: number): TopologyEdge {
   const context = `topology.edges[${index}]`;
   const record = expectRecord(value, context);
+  const kind = record.kind === undefined ? 'membership' : record.kind;
+  if (kind !== 'membership' && kind !== 'namespace_share') {
+    throw new ApiError(`Invalid ${context}.kind: expected membership or namespace_share.`);
+  }
   return {
     source: expectString(record, 'source', context),
     target: expectString(record, 'target', context),
+    kind,
   };
 }
 

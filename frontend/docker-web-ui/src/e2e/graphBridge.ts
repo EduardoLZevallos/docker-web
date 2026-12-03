@@ -26,6 +26,10 @@ export interface GraphBridgeEdgeSnapshot {
   rawTargetId: string;
   sourceInternalId: string;
   targetInternalId: string;
+  kind: string;
+  label: string;
+  lineStyle: string;
+  targetArrowShape: string;
 }
 
 export interface GraphBridgeSnapshot {
@@ -113,6 +117,10 @@ function snapshotGraph(
       rawTargetId: readString(edge.data('rawTarget')),
       sourceInternalId: edge.source().id(),
       targetInternalId: edge.target().id(),
+      kind: readString(edge.data('kind')),
+      label: edge.style('label'),
+      lineStyle: edge.style('line-style'),
+      targetArrowShape: edge.style('target-arrow-shape'),
     }),
   );
 

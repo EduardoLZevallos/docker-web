@@ -23,6 +23,7 @@ export interface Container {
   image: string;
   status: string;
   state: string | null;
+  network_mode?: string | null;
   created: number;
   ports: ContainerPort[];
   networks: Record<string, ContainerNetworkEndpoint>;
@@ -47,6 +48,7 @@ export interface Network {
 export interface TopologyEdge {
   source: string;
   target: string;
+  kind?: 'membership' | 'namespace_share';
 }
 
 export interface Topology {

@@ -560,6 +560,8 @@ async fn given_network_modes_when_topology_read_then_metadata_and_memberships_ma
                 bollard::models::EndpointSettings,
             > = BTreeMap::new();
             let mut inspected_states: BTreeMap<String, String> = BTreeMap::new();
+            let mut namespace_modes: BTreeMap<String, String> = BTreeMap::new();
+            let mut inspected_modes: BTreeMap<String, Option<String>> = BTreeMap::new();
             for id in &fixture_ids {
                 let inspect = h
                     .docker
@@ -567,12 +569,25 @@ async fn given_network_modes_when_topology_read_then_metadata_and_memberships_ma
                     .await
                     .unwrap();
                 inspected_states.insert(id.clone(), fixtures::state_name(&inspect));
+                inspected_modes.insert(
+                    id.clone(),
+                    inspect.host_config.as_ref().and_then(|host| host.network_mode.clone()),
+                );
+                if let Some(mode) = inspect
+                    .host_config
+                    .as_ref()
+                    .and_then(|host| host.network_mode.clone())
+                    .filter(|mode| mode.starts_with("container:"))
+                {
+                    namespace_modes.insert(id.clone(), mode);
+                }
                 let attachments = inspect
                     .network_settings
                     .unwrap_or_default()
                     .networks
                     .unwrap_or_default();
                 for (name, attachment) in attachments {
+                    if namespace_modes.contains_key(id) { continue; }
                     if let Some(network_id) = network_manifest.get(&name) {
                         expected.insert((id.clone(), network_id.clone()));
                     }
@@ -587,7 +602,8 @@ async fn given_network_modes_when_topology_read_then_metadata_and_memberships_ma
                 .unwrap()
                 .iter()
                 .filter(|edge| {
-                    fixture_ids.contains(edge["source"].as_str().unwrap())
+                    (edge["kind"] == "membership" || edge["kind"].is_null())
+                        && fixture_ids.contains(edge["source"].as_str().unwrap())
                 })
                 .collect();
             let actual_fixture_edges: BTreeSet<_> = edge_set(&body)
@@ -603,6 +619,18 @@ async fn given_network_modes_when_topology_read_then_metadata_and_memberships_ma
                 actual_fixture_edges, expected,
                 "exact fixture edges derived from independent Docker inspect: {body}"
             );
+            for (child, mode) in &namespace_modes {
+                let parent = mode.strip_prefix("container:").unwrap();
+                assert!(fixture_ids.contains(parent), "fixture parent must be present");
+                assert!(body["edges"].as_array().unwrap().iter().any(|edge|
+                    edge["source"] == child.as_str()
+                        && edge["target"] == parent
+                        && edge["kind"] == "namespace_share"), "missing exact namespace edge: {body}");
+                let child_record = body["containers"].as_array().unwrap().iter()
+                    .find(|container| container["id"] == child.as_str()).unwrap();
+                assert!(child_record["networks"].as_object().unwrap().is_empty());
+                assert!(child_record["ports"].as_array().unwrap().is_empty());
+            }
             assert!(expected.contains(&(bridge_c.clone(), bridge_id.clone())));
             assert!(expected.contains(&(internal_c.clone(), internal_id.clone())));
             assert!(
@@ -626,10 +654,15 @@ async fn given_network_modes_when_topology_read_then_metadata_and_memberships_ma
             let all_network_ids: BTreeSet<_> =
                 api_networks.values().map(|network| network["id"].as_str().unwrap().to_owned()).collect();
             assert!(
-                edge_set(&body)
-                    .iter()
-                    .all(|(source, target)| all_container_ids.contains(source)
-                        && all_network_ids.contains(target)),
+                body["edges"].as_array().unwrap().iter().all(|edge| {
+                    if edge["kind"] == "namespace_share" {
+                        all_container_ids.contains(edge["source"].as_str().unwrap())
+                            && all_container_ids.contains(edge["target"].as_str().unwrap())
+                    } else {
+                        all_container_ids.contains(edge["source"].as_str().unwrap())
+                            && all_network_ids.contains(edge["target"].as_str().unwrap())
+                    }
+                }),
                 "topology edge has a dangling endpoint: {body}"
             );
             let api_containers = body["containers"].as_array().unwrap();
@@ -649,6 +682,11 @@ async fn given_network_modes_when_topology_read_then_metadata_and_memberships_ma
                             .as_str()
                     ),
                     "container state must match independent Docker inspect for {id}: {body}"
+                );
+                assert_eq!(
+                    container["network_mode"].as_str(),
+                    inspected_modes.get(id).and_then(Option::as_deref),
+                    "container network_mode must match independent Docker inspect for {id}: {body}"
                 );
             }
             for ((container_id, network_name), truth) in &inspected_attachments {

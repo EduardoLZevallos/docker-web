@@ -87,7 +87,7 @@ test.describe('network membership and published-binding filters', () => {
       page.getByTestId('details-network-member-empty'),
     ).toBeVisible();
     await expect(page.getByTestId('details-network-membership-note')).toContainText(
-      'Docker network membership only',
+      'Network member lists show Docker attachments.',
     );
 
     await page.getByTestId('filter-reset').click();
@@ -179,7 +179,7 @@ test.describe('network membership and published-binding filters', () => {
     );
     await expect(
       page.getByTestId('graph-membership-note'),
-    ).toContainText('not traffic or reachability');
+    ).toContainText('They do not prove current namespace identity, traffic, or reachability.');
 
     await page.getByTestId('published-filter').check();
     await expect(publishedFilter).toBeVisible();

@@ -8,6 +8,7 @@ import {
   expectedNetworkCidrs,
   expectedPortBindings,
   graphEdgeInternalId,
+  type TopologyApiSnapshot,
 } from './support/fixtures';
 import {
   clickGraphBackground,
@@ -182,15 +183,18 @@ test.describe('real Docker topology rendered through the real backend', () => {
     ).toBeVisible();
   });
 
-  test('container_network_mode_running_without_own_attachment_excludes_peer_bridge_edge', async ({
+  test('container_network_mode_running_shows_directional_namespace_edge_without_inherited_metadata', async ({
     page,
     docker,
   }) => {
     // GIVEN a running peer on Docker's default built-in bridge and a running
     // companion that shares the peer network namespace without its own attachment
-    const peer = await docker.createContainer('network-mode-peer');
+    const peer = await docker.createContainer('network-mode-peer', {
+      publishPort: 80,
+    });
+    const shortParentId = peer.id.slice(0, 12);
     const companion = await docker.createContainer('network-mode-companion', {
-      networks: [`container:${peer.id}`],
+      networks: [`container:${shortParentId}`],
     });
     const bridge = docker.inspectNetwork('bridge');
     expect(bridge.Name).toBe('bridge');
@@ -203,6 +207,9 @@ test.describe('real Docker topology rendered through the real backend', () => {
     expect(companionExpected.inspect.HostConfig?.NetworkMode).toBe(
       `container:${peer.id}`,
     );
+    const initialPeerNamespace = docker.networkNamespaceId(peer);
+    const initialChildNamespace = docker.networkNamespaceId(companion);
+    expect(initialChildNamespace).toBe(initialPeerNamespace);
     expect(companionExpected.inspect.NetworkSettings?.Networks ?? {}).toEqual(
       {},
     );
@@ -215,20 +222,54 @@ test.describe('real Docker topology rendered through the real backend', () => {
         networkId: attachment.networkId,
       })),
     ).toEqual([{ name: 'bridge', networkId: bridge.Id }]);
-    expect(expected.edges).toEqual([`${peer.id}->${bridge.Id}`]);
+    expect(expected.edges).toEqual([`${companion.id}->${peer.id}`, `${peer.id}->${bridge.Id}`].sort());
 
     // WHEN the app renders the topology derived from real Docker inspect data
     await openApp(page);
     const snapshot = await expectGraph(page, expected);
 
-    // THEN the companion stays an isolated running container while only the
-    // peer is a member of the built-in bridge.
+    // THEN the companion has a labeled directional namespace edge and only
+    // the peer is a member of the built-in bridge.
     expect(graphNode(snapshot, companion.id).kind).toBe('container');
+    const namespaceEdge = snapshot.edges.find((edge) => edge.rawSourceId === companion.id);
+    expect(namespaceEdge?.rawTargetId).toBe(peer.id);
+    expect(namespaceEdge?.kind).toBe('namespace_share');
+    expect(namespaceEdge?.label).toBe('Configured to share namespace');
+    expect(namespaceEdge?.lineStyle).toBe('dashed');
+    expect(namespaceEdge?.targetArrowShape).toBe('triangle');
+    await page.getByTestId('search-input').fill(companionExpected.name);
+    await expect.poll(async () => {
+      const filtered = await readGraphSnapshot(page);
+      return Boolean(
+        filtered?.nodes.some((node) => node.rawId === companion.id) &&
+        !filtered.nodes.some((node) => node.rawId === peer.id) &&
+        !filtered.edges.some((edge) => edge.kind === 'namespace_share'),
+      );
+    }).toBe(true);
+    const filteredChildButton = listButton(page, 'container', companion.id);
+    await expect(filteredChildButton).toBeVisible();
+    await filteredChildButton.focus();
+    await filteredChildButton.press('Enter');
+    const namespaceParent = page.getByTestId('details-container-namespace-parent');
+    await expect(namespaceParent).toContainText(peerExpected.name);
+    await expect(namespaceParent).toContainText(peer.id);
+    await page.getByTestId('search-input').fill('');
 
     await listButton(page, 'container', companion.id).click();
     await expect(page.getByTestId('details-container-networks')).toHaveText(
       'None',
     );
+    await expect(page.getByTestId('details-container-ports')).toContainText('None');
+    await expect(page.getByTestId('details-container-binding-count')).toHaveText(
+      'Current host port bindings: 0 (Docker-reported, not a listening or reachability check)',
+    );
+    await expect(page.getByTestId('details-container-port-0')).toHaveCount(0);
+
+    await listButton(page, 'container', peer.id).click();
+    await expect(page.getByTestId('details-container-binding-count')).toContainText(
+      'Current host port bindings: 1',
+    );
+    await expect(page.getByTestId('details-container-port-0')).toBeVisible();
 
     await listButton(page, 'network', bridge.Id).click();
     await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
@@ -238,6 +279,72 @@ test.describe('real Docker topology rendered through the real backend', () => {
     await expect(
       page.getByTestId(`details-network-member-${companion.id}`),
     ).toHaveCount(0);
+
+    // WHEN the parent is stopped and restarted with the same Docker ID
+    docker.stop(peer);
+    await docker.waitForState(peer.id, 'exited');
+    docker.start(peer);
+    await docker.waitForState(peer.id, 'running');
+
+    // THEN the live kernel namespaces differ while the configured edge remains.
+    expect(docker.networkNamespaceId(peer)).not.toBe(
+      docker.networkNamespaceId(companion),
+    );
+    const afterRestart = docker.expectedTopology();
+    const refreshResponsePromise = page.waitForResponse(
+      (response) =>
+        response.url().endsWith('/api/topology') &&
+        response.request().method() === 'GET',
+    );
+    await page.getByTestId('refresh-button').click();
+    const refreshResponse = await refreshResponsePromise;
+    const restartedApi = (await refreshResponse.json()) as TopologyApiSnapshot;
+    expect(restartedApi.containers.some((container) => container.id === peer.id)).toBe(true);
+    expect(restartedApi.edges).toContainEqual({
+      source: companion.id,
+      target: peer.id,
+      kind: 'namespace_share',
+    });
+    const restartedGraph = await expectGraph(page, afterRestart);
+    const configuredEdge = restartedGraph.edges.find(
+      (edge) => edge.rawSourceId === companion.id,
+    );
+    expect(configuredEdge?.rawTargetId).toBe(peer.id);
+    expect(configuredEdge?.kind).toBe('namespace_share');
+    expect(configuredEdge?.label).toBe('Configured to share namespace');
+    expect(configuredEdge?.lineStyle).toBe('dashed');
+    expect(configuredEdge?.targetArrowShape).toBe('triangle');
+
+    // WHEN the parent is removed from the isolated Docker daemon
+    docker.removeContainer(peer);
+    // THEN refresh shows the child but omits the now-absent parent and edge.
+    await page.getByTestId('refresh-button').click();
+    await expect.poll(async () => {
+      const afterRemoval = await readGraphSnapshot(page);
+      return Boolean(
+        afterRemoval?.nodes.some((node) => node.rawId === companion.id) &&
+        !afterRemoval.nodes.some((node) => node.rawId === peer.id) &&
+        !afterRemoval.edges.some((edge) => edge.rawSourceId === companion.id),
+      );
+    }).toBe(true);
+    const rawTopology = await page.evaluate(async () => {
+      const response = await fetch('/api/topology');
+      return (await response.json()) as TopologyApiSnapshot;
+    });
+    expect(rawTopology.containers.some((container) => container.id === peer.id)).toBe(false);
+    expect(rawTopology.containers.some((container) => container.id === companion.id)).toBe(true);
+    expect(
+      rawTopology.edges.some(
+        (edge) => edge.source === companion.id && edge.target === peer.id,
+      ),
+    ).toBe(false);
+    await listButton(page, 'container', companion.id).click();
+    await expect(page.getByTestId('details-container-namespace-parent')).toContainText(
+      'Absent from current snapshot',
+    );
+    await expect(page.getByTestId('details-container-namespace-parent')).toContainText(
+      peer.id,
+    );
   });
 
   test('keeps created and exited containers visible without attachment edges', async ({
