@@ -89,7 +89,7 @@ const topology = {
 
 async function mockApi(
   page: Page,
-  options: { failTopologyAfter?: number } = {},
+  options: { failTopologyAfter?: number; topologyPayload?: typeof topology } = {},
 ): Promise<void> {
   let topologyRequests = 0;
   await page.route('**/api/**', async (route) => {
@@ -122,7 +122,7 @@ async function mockApi(
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(topology),
+        body: JSON.stringify(options.topologyPayload ?? topology),
       });
       return;
     }
@@ -131,6 +131,31 @@ async function mockApi(
 }
 
 test.describe('mocked API only: impossible Docker subnet overlap', () => {
+  test('classifies expanded IPv6 host binding representations', async ({ page }) => {
+    // GIVEN a real app receiving Docker-shaped host addresses through its HTTP API
+    const payload = structuredClone(topology);
+    payload.containers[0].ports = [
+      { private: 8080, public: 18080, protocol: 'tcp', host_ip: '0::' },
+      { private: 8081, public: 18081, protocol: 'tcp', host_ip: '0::1' },
+      {
+        private: 8082,
+        public: 18082,
+        protocol: 'tcp',
+        host_ip: '::ffff:7f00:1',
+      },
+    ];
+    await mockApi(page, { topologyPayload: payload });
+
+    // WHEN the container's published bindings are viewed
+    await page.goto('/');
+    await page.getByTestId(`node-select-container-${CONTAINER_A_ID}`).click();
+
+    // THEN exact unspecified IPv6 is wildcard and both loopback forms are local
+    const ports = page.getByTestId('details-container-ports');
+    await expect(ports.locator('[data-testid="details-container-port-0"]')).toContainText('wildcard');
+    await expect(ports.locator('[data-testid="details-container-port-1"]')).toContainText('loopback');
+    await expect(ports.locator('[data-testid="details-container-port-2"]')).toContainText('loopback');
+  });
 
   test('labels the mock, shows overlap coverage, and clears filters when a finding selects either network', async ({
     page,

@@ -10,7 +10,7 @@ test.describe('Docker-reported subnet overlap panel', () => {
       subnets: ['10.42.0.0/24'],
     });
     await docker.createNetwork('overlap-beta', {
-      subnets: ['10.43.0.0/24'],
+      subnets: ['10.42.1.0/24'],
     });
 
     await openApp(page);
