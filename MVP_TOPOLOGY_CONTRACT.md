@@ -40,6 +40,7 @@ Container data comes from the list response:
 - `Status` -> `container.status`
 - `Ports[]` -> `container.ports[]`
 - `NetworkSettings.Networks` -> `container.networks`
+- `HostConfig.NetworkMode` -> optional `container.network_mode`
 - `Id`, `Names`, `Image`, `Created` -> existing identity fields
 
 Network data comes from the network list response:
@@ -61,6 +62,7 @@ container-side attachments instead.
   "image": "nginx:1.27-alpine",
   "status": "Up 3 minutes",
   "state": "running",
+  "network_mode": "bridge",
   "created": 1764200000,
   "ports": [
     {
@@ -214,15 +216,17 @@ as previously exposed. `ipam_configs` is the complete structured view.
   "edges": [
     {
       "source": "f0d5c0e37a8f4c8d9b7a6e5d4c3b2a10987654321fedcba09876543210abcdef",
-      "target": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+      "target": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
+      "kind": "membership"
     }
   ],
   "timestamp": "2026-11-27T12:34:56Z"
 }
 ```
 
-`timestamp` remains an RFC3339 string. Edges are unique and always reference a
-container ID and network ID present in the same response.
+`timestamp` remains an RFC3339 string. Edges are unique and always reference
+IDs present in the same response. Membership edges connect a container and
+network; namespace configuration edges connect a child container to its parent.
 
 ### Edge ID resolution
 
@@ -243,6 +247,34 @@ For each edge-eligible container attachment:
 Container IDs, network IDs, and edge targets use the full Docker IDs reported by
 the list endpoints. Short IDs are not synthesized.
 
+### Configured shared network namespaces
+
+`network_mode` comes from the Docker container list's `HostConfig.NetworkMode`.
+It reports saved configuration and does not prove which live kernel namespace
+a container currently uses. In the private Docker 26.1.4 harness, a running
+child kept its original namespace after its parent was stopped and restarted
+with the same ID. The parent's live namespace changed. List-only discovery
+cannot detect that lifecycle change. A `namespace_share` edge therefore means
+the child is configured to share the parent's namespace. It does not mean
+their live namespaces currently match.
+
+For an eligible container configured with `network_mode` `container:<id>`,
+emit one directional `namespace_share` edge from child to the exact parent ID
+when it is present in the same container snapshot and is not the child itself.
+Docker may canonicalize a short ID supplied at creation to the parent's full
+ID in `HostConfig.NetworkMode`. Use that reported full ID. Do not resolve
+names, self references, or missing parents. For this configured mode, report
+no independent child network membership or attachment metadata. Do not
+attribute the parent's addresses or published ports to the child. A missing
+parent omits the edge without creating a dangling reference.
+
+Every edge has a `kind`: `membership` or `namespace_share`. Older clients may
+receive payloads without `kind`; they should treat those edges as membership.
+Network filters, network member counts, and attachment details use membership
+edges only. Filtered graph results retain an edge only when both endpoint nodes
+remain visible. The UI labels namespace edges as configured sharing to make
+the limits of list-only data clear.
+
 ## Backwards compatibility
 
 Existing client fields remain available:
@@ -252,6 +284,7 @@ Existing client fields remain available:
 - attachment: `ip_address`, `mac_address`
 - network: `id`, `name`, `driver`, `scope`, `subnet`, `internal`, `containers`
 
-New fields are additive: `container.state`, `port.host_ip`,
+New fields are additive: `container.state`, optional `container.network_mode`, `port.host_ip`,
 attachment `network_id`, `ipv4_address`, `ipv6_address`, and
-`network.ipam_configs`. Consumers that ignore unknown fields continue to work.
+`network.ipam_configs`, and edge `kind`. Consumers that ignore unknown fields
+continue to work.
