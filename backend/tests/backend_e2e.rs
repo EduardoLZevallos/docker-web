@@ -6,7 +6,7 @@ mod e2e_support;
 use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
 
 use bollard::models::{HostConfig, PortBinding};
-use e2e_support::{E2eHarness, fixtures};
+use e2e_support::{E2eHarness, HarnessOverrides, fixtures};
 use serde_json::Value;
 
 const DEMO_NETWORKS: [(&str, usize); 3] = [("frontend", 2), ("backend", 3), ("data", 4)];
@@ -15,8 +15,21 @@ const DEMO_HOLD_SECONDS_DEFAULT: u64 = 900;
 
 #[tokio::test]
 async fn backend_serves_http_against_an_isolated_docker_engine() {
-    E2eHarness::run(|h| {
+    let overrides = HarnessOverrides::new()
+        .config("frontend_theme", "dark")
+        .config("demo_mode", "true")
+        .config("discovery_interval", "17");
+    E2eHarness::run_with_overrides(overrides, |h| {
         Box::pin(async move {
+            // GIVEN non-default application settings supplied to the isolated backend
+            // WHEN its public runtime configuration endpoint is requested
+            let (status, config) = h.get("/api/config").await;
+            // THEN the HTTP contract exposes the configured values
+            assert_eq!(status, reqwest::StatusCode::OK, "config response: {config}");
+            assert_eq!(config["demo_mode"], true);
+            assert_eq!(config["theme"], "dark");
+            assert_eq!(config["discovery_interval"], 17);
+
             let (status, body) = h.get("/api/health").await;
             assert_eq!(status, reqwest::StatusCode::OK, "health response: {body}");
             assert_eq!(body["service"], "docker-web-api");

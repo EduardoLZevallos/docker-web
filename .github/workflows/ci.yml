@@ -32,7 +32,6 @@ jobs:
         run: |
           cargo test --locked --manifest-path backend/Cargo.toml --lib
           cargo test --locked --manifest-path backend/Cargo.toml --test test_config
-          cargo test --locked --manifest-path backend/Cargo.toml --test test_api
       - name: Test release manifest and Compose handling
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
 

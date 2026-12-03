@@ -179,8 +179,9 @@ exists. The shared backend image is built once by the suite runner and explicitl
 removed and verified after the test process exits, so scenarios reuse it without
 leaving an image behind.
 
-The Rust integration targets retain only config endpoint coverage. Docker-backed
-checks run through this isolated DinD suite.
+The config integration target covers YAML validation and legacy-key
+compatibility. HTTP contracts and Docker-backed checks run through this isolated
+DinD suite.
 
 ## Lifecycle contract and interpretation
 
@@ -189,10 +190,10 @@ Production now uses one shared Docker summary mapping and all-state queries for
 but adds edges only for Docker states `running`, `paused`, and `restarting`.
 Inactive containers keep their status, network attachments, and the existing
 JSON shape; only the private edge-eligibility flag is omitted from JSON. The
-existing running-only Rust method is retained.
+unused running-only Rust helper has been removed; the HTTP endpoints remain.
 
 Interpret any failure as a regression or harness/setup problem. The expected
-full-target outcome is **39 passed**, exit 0.
+full-target outcome is **41 passed**, exit 0.
 
 ### Historical pre-fix evidence
 
