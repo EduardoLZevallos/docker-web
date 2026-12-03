@@ -131,7 +131,7 @@ async function mockApi(
   });
 }
 
-test.describe('mocked API only: impossible Docker subnet overlap', () => {
+test.describe('mocked API only: overlapping local subnets and invalid IPAM data', () => {
   test('classify_host_binding_expanded_ipv6_returns_wildcard_and_loopback', async ({ page }) => {
     // GIVEN a real app receiving Docker-shaped host addresses through its HTTP API
     const payload = structuredClone(topology);
