@@ -885,13 +885,12 @@ function GraphVisualization({
         <div>
           <h2 id="graph-heading">Docker network membership</h2>
           <p className="graph-subtitle" data-testid="graph-membership-note">
-            Select a node to trace connections. Namespace edges show Docker's
+            Select a container or network to see its details. Namespace edges show Docker's
             saved network configuration. They do not prove current namespace
             identity, traffic, or reachability.
           </p>
           <p className="graph-controls-help" id="graph-controls-help">
-            Click a container or network to select it · Scroll to zoom · Drag
-            to pan
+            Scroll to zoom · Drag to pan
           </p>
         </div>
         <div className="graph-header-actions">

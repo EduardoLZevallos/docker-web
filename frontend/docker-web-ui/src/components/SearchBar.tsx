@@ -26,7 +26,7 @@ function SearchBar({ value, onChange }: SearchBarProps) {
           type="search"
           value={value}
           onChange={handleInputChange}
-          placeholder="Search containers, networks, IPs, or host ports"
+          placeholder="Search by name, IP, or host port"
           className="search-input"
           autoComplete="off"
           spellCheck={false}
