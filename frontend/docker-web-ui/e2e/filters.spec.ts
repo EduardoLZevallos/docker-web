@@ -154,7 +154,10 @@ test.describe('network membership and published-binding filters', () => {
     await helpSummary.focus();
     await page.keyboard.press('Enter');
     await expect(
-      page.getByText(/Counts running or paused containers with at least one Docker-reported/),
+      page.getByText(/Published host ports counts running or paused containers with at least one Docker-reported/),
+    ).toBeVisible();
+    await expect(
+      page.getByText(/network names, attachment IPs, and published host-port values/),
     ).toBeVisible();
     await expect(
       page.getByText(/does not prove a service is listening or reachable/),

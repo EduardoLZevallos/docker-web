@@ -78,12 +78,13 @@ function TopologyFilters({
         <summary aria-label="Help: topology filters">Help</summary>
         <p>
           Network membership filters containers by Docker-reported membership.
-          Search matches container names or status. Published host ports counts
-          running or paused containers with at least one Docker-reported host
-          port mapping in the current search and network scope, whether or not
-          checked. This does not prove a service is listening or reachable.
-          Networks follow matching containers; explicitly filtered or pinned
-          networks may remain visible.
+          Search matches container names and status, network names, attachment
+          IPs, and published host-port values. Published host ports counts
+          running or paused containers with at least one Docker-reported
+          host-port mapping in the current search and network scope, whether
+          checked or not; it does not indicate that a service is listening or
+          reachable. Networks connected to matches stay visible, along with
+          explicitly filtered or pinned networks.
         </p>
       </details>
 
