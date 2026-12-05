@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 FRONTEND = ROOT / "frontend" / "docker-web-ui"
 BACKEND_RUNNER = BACKEND / "tests" / "run_backend_e2e.sh"
+SUITE_LABEL = "com.docker-web.e2e.suite"
 
 
 class Interrupted(Exception):
@@ -115,11 +116,34 @@ def remove_image(tag):
     )
 
 
+def remove_suite_fixtures(suite_id):
+    label = f"{SUITE_LABEL}={suite_id}"
+    containers = subprocess.run(
+        ["docker", "ps", "-aq", "--filter", f"label={label}"],
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    if containers:
+        subprocess.run(["docker", "rm", "-f", *containers], capture_output=True)
+    volumes = subprocess.run(
+        ["docker", "volume", "ls", "-q", "--filter", f"label={label}"],
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    if volumes:
+        subprocess.run(["docker", "volume", "rm", "-f", *volumes], capture_output=True)
+
+
 def run_backend(args):
     timeout = seconds("DOCKER_WEB_E2E_SHUTDOWN_TIMEOUT_SECONDS", 120)
-    default_tag = f"docker-web-e2e:suite-{time.time_ns()}-{os.getpid()}"
+    suite_id = f"{time.time_ns()}-{os.getpid()}"
+    default_tag = f"docker-web-e2e:suite-{suite_id}"
     tag = setting("DOCKER_WEB_E2E_SUITE_IMAGE", default_tag)
-    env = dict(os.environ, DOCKER_WEB_E2E_SUITE_IMAGE=tag)
+    env = dict(
+        os.environ,
+        DOCKER_WEB_E2E_SUITE_IMAGE=tag,
+        DOCKER_WEB_E2E_SUITE_ID=suite_id,
+    )
     coverage = os.environ.get("DOCKER_WEB_E2E_COVERAGE_DIR")
     coverage_dir = Path(coverage).resolve() if coverage else None
     if coverage_dir is not None:
@@ -174,6 +198,7 @@ def run_backend(args):
                     shutil.copy2(report, coverage_dir / report.name)
                 status = status or coverage_status
         finally:
+            remove_suite_fixtures(suite_id)
             image_removed = remove_image(tag)
             if not image_removed:
                 print(f"error: owned test image {tag} remains after cleanup", file=sys.stderr)

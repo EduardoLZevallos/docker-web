@@ -8,14 +8,17 @@ set -eu
 # Pass dockerd explicitly to avoid its default TCP listener.
 rm -f /e2e/docker.sock
 
-# The daemon creates the socket with restrictive root ownership inside the
-# container. The host test process and sibling backend share the bind-mounted
-# directory, so make the socket reachable once the daemon has created it.
+# The daemon creates the socket as root. Give it to the user that runs the host
+# test process and the sibling backend container, and keep it owner-only so
+# other local users cannot control the privileged fixture daemon.
+: "${E2E_SOCKET_OWNER:?E2E_SOCKET_OWNER must name the host test user as uid:gid}"
+
 (
   until [ -S /e2e/docker.sock ]; do
     sleep 0.2
   done
-  chmod 666 /e2e/docker.sock
+  chown "${E2E_SOCKET_OWNER}" /e2e/docker.sock
+  chmod 0600 /e2e/docker.sock
   echo E2E_DOCKER_READY
 ) &
 

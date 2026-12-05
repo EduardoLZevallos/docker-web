@@ -41,6 +41,9 @@ const CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 const RUN_LABEL: &str = "com.docker-web.e2e.run";
+const SUITE_LABEL: &str = "com.docker-web.e2e.suite";
+const SUITE_ID_ENV: &str = "DOCKER_WEB_E2E_SUITE_ID";
+const SOCKET_OWNER_ENV: &str = "E2E_SOCKET_OWNER";
 const SOCKET_PATH: &str = "/e2e/docker.sock";
 const INNER_READINESS_TIMEOUT_SECONDS: u64 = 2;
 // Streaming image pulls can pause between progress chunks; a short per-connection
@@ -224,8 +227,8 @@ impl E2eHarness {
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|error| format!("create HTTP client: {error}"))?;
-        let socket_dir =
-            tempfile::tempdir().map_err(|e| format!("create socket directory: {e}"))?;
+        let socket_dir = create_private_socket_dir()?;
+        let socket_owner = socket_dir_owner(socket_dir.path())?;
         let config_dir =
             tempfile::tempdir().map_err(|e| format!("create config directory: {e}"))?;
         let config_path = config_dir.path().join("config.yaml");
@@ -242,10 +245,13 @@ impl E2eHarness {
             .ping()
             .await
             .map_err(|e| format!("outer Docker unavailable: {e}"))?;
+        let fixture_labels = suite_labels();
+        let mut volume_labels = HashMap::from([(RUN_LABEL.to_owned(), run_id.clone())]);
+        volume_labels.extend(fixture_labels.clone());
         outer_docker
             .create_volume(CreateVolumeOptions {
                 name: dind_volume_name.clone(),
-                labels: HashMap::from([(RUN_LABEL.to_owned(), run_id.clone())]),
+                labels: volume_labels,
                 ..Default::default()
             })
             .await
@@ -266,6 +272,8 @@ impl E2eHarness {
         let dind = dind_image
             .with_container_name(format!("docker-web-e2e-dind-{run_id}"))
             .with_privileged(true)
+            .with_labels(fixture_labels.clone())
+            .with_env_var(SOCKET_OWNER_ENV, socket_owner.clone())
             .with_mount(Mount::bind_mount(
                 socket_dir.path().to_string_lossy().into_owned(),
                 "/e2e",
@@ -309,6 +317,10 @@ impl E2eHarness {
             last_http: std::sync::Mutex::new(None),
         };
 
+        if let Err(error) = assert_private_socket(&harness.inner_socket_path()) {
+            return Self::fail_startup(harness, error).await;
+        }
+
         if fault == StartupFault::AfterDindReady {
             return Self::fail_startup(
                 harness,
@@ -348,6 +360,8 @@ impl E2eHarness {
         };
         let backend_image = GenericImage::new(backend_repo, &backend_tag)
             .with_exposed_port(ContainerPort::Tcp(3000))
+            .with_user(socket_owner.clone())
+            .with_labels(fixture_labels.clone())
             .with_env_var("DOCKER_SOCKET_PATH", SOCKET_PATH)
             .with_env_var("BIND_ADDRESS", "0.0.0.0:3000")
             .with_env_var("RUST_LOG", "info");
@@ -1164,6 +1178,71 @@ async fn ensure_suite_image() -> Result<String, String> {
     }
     let _ = SUITE_IMAGE_TAG.set(tag.clone());
     Ok(tag)
+}
+
+fn create_private_socket_dir() -> Result<TempDir, String> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("docker-web-e2e-socket.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder
+        .tempdir()
+        .map_err(|error| format!("create socket directory: {error}"))
+}
+
+#[cfg(unix)]
+fn socket_dir_owner(socket_dir: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(socket_dir)
+        .map_err(|error| format!("inspect socket directory owner: {error}"))?;
+    Ok(format!("{}:{}", metadata.uid(), metadata.gid()))
+}
+
+#[cfg(not(unix))]
+fn socket_dir_owner(_socket_dir: &Path) -> Result<String, String> {
+    Ok(String::from("0:0"))
+}
+
+fn suite_labels() -> HashMap<String, String> {
+    std::env::var(SUITE_ID_ENV)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(|suite_id| HashMap::from([(SUITE_LABEL.to_owned(), suite_id)]))
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn assert_private_socket(socket_path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = socket_path.parent().ok_or_else(|| {
+        format!(
+            "E2E Docker socket path has no parent directory: {}",
+            socket_path.display()
+        )
+    })?;
+    for (path, kind) in [(directory, "directory"), (socket_path, "socket")] {
+        let mode = std::fs::metadata(path)
+            .map_err(|error| format!("inspect E2E Docker {kind} {}: {error}", path.display()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "E2E Docker {kind} {} must not be accessible by other users; found mode {mode:04o}",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn assert_private_socket(_socket_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 async fn wait_for_inner_docker(
