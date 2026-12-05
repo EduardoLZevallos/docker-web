@@ -7,6 +7,7 @@ interface TopologyFiltersProps {
   networkId: string;
   publishedOnly: boolean;
   publishedCount: number;
+  query: string;
   onChangeNetwork: (networkId: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
   onReset: () => void;
@@ -17,12 +18,18 @@ function TopologyFilters({
   networkId,
   publishedOnly,
   publishedCount,
+  query,
   onChangeNetwork,
   onChangePublishedOnly,
   onReset,
 }: TopologyFiltersProps) {
   const sortedNetworks = sortNetworks(networks);
-  const hasActiveFilters = Boolean(networkId || publishedOnly);
+  const networkNameCounts = new Map<string, number>();
+  for (const network of sortedNetworks) {
+    const name = network.name.trim();
+    if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
+  }
+  const hasActiveFilters = Boolean(query.trim() || networkId || publishedOnly);
 
   return (
     <div
@@ -40,24 +47,20 @@ function TopologyFilters({
             value={networkId}
             onChange={(event) => onChangeNetwork(event.target.value)}
             data-testid="network-filter"
-            aria-describedby="network-filter-hint"
           >
             <option value="">All networks</option>
-            {sortedNetworks.map((network) => (
-              <option key={network.id} value={network.id}>
-                {textOrDash(network.name || network.id)} — {network.id}
-              </option>
-            ))}
+            {sortedNetworks.map((network) => {
+              const name = network.name.trim();
+              const isNameCollision = name && (networkNameCounts.get(name) ?? 0) > 1;
+              const label = textOrDash(name || network.id);
+              const shortId = network.id.slice(0, 12);
+              return (
+                <option key={network.id} value={network.id}>
+                  {isNameCollision ? `${label} · ${shortId}` : label}
+                </option>
+              );
+            })}
           </select>
-          {networkId && (
-            <span
-              className="filter-selected-id mono"
-              data-testid="network-filter-id"
-              title={networkId}
-            >
-              Stable network ID: {networkId}
-            </span>
-          )}
         </span>
       </label>
 
@@ -67,17 +70,18 @@ function TopologyFilters({
           checked={publishedOnly}
           onChange={(event) => onChangePublishedOnly(event.target.checked)}
           data-testid="published-filter"
-          aria-describedby="published-filter-hint"
         />
         <span>Published host ports ({publishedCount})</span>
       </label>
 
-      <details className="published-filter-help">
-        <summary aria-label="Help: published host ports">Help</summary>
+      <details className="filter-help">
+        <summary aria-label="Help: topology filters">Help</summary>
         <p>
-          Counts running or paused containers with at least one Docker-reported
-          host port mapping in the current search and network scope. This does
-          not prove a service is listening or reachable.
+          Network membership filters containers by Docker-reported membership.
+          Search matches container names or status. Published host ports counts
+          running or paused containers with at least one Docker-reported host
+          port mapping in the current search and network scope, whether or not
+          checked. This does not prove a service is listening or reachable.
           Networks follow matching containers; explicitly filtered or pinned
           networks may remain visible.
         </p>
@@ -93,15 +97,6 @@ function TopologyFilters({
           Clear filters
         </button>
       )}
-
-      <p className="filter-hint" id="network-filter-hint">
-        Filters containers by supplied membership edges. Network IDs are stable
-        Docker IDs.
-      </p>
-      <p className="filter-hint" id="published-filter-hint">
-        Preview counts containers with at least one Docker-reported host mapping
-        in the current text and network scope, whether or not checked.
-      </p>
     </div>
   );
 }

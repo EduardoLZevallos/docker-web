@@ -1,8 +1,7 @@
 .topology-filters {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 10px 14px;
+  gap: 8px 12px;
   flex-wrap: wrap;
   min-width: 0;
 }
@@ -10,25 +9,21 @@
 .filter-field {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
 }
 
 .filter-label {
   color: var(--text-subtle);
-  font-size: 0.74rem;
-  font-weight: 750;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
+  font-size: 0.72rem;
+  font-weight: 700;
   white-space: nowrap;
 }
 
 .filter-control {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  width: min(430px, 42vw);
-  min-width: 230px;
+  display: block;
+  width: clamp(190px, 22vw, 290px);
+  min-width: 0;
 }
 
 .filter-select {
@@ -36,21 +31,16 @@
   min-width: 0;
   padding: 9px 10px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--panel-muted);
   color: var(--text);
   font-size: 0.84rem;
 }
 
-.filter-selected-id {
-  color: var(--text-subtle);
-  font-size: 0.68rem;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
-}
-
-.filter-select:focus {
-  border-color: var(--accent);
+.filter-select:focus-visible,
+.published-filter input:focus-visible,
+.filter-help summary:focus-visible,
+.filter-reset:focus-visible {
   outline: 3px solid #f59e0b;
   outline-offset: 2px;
 }
@@ -59,12 +49,12 @@
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 8px 11px;
+  padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--panel-muted);
   color: var(--text);
-  font-size: 0.84rem;
+  font-size: 0.82rem;
   font-weight: 650;
   white-space: nowrap;
 }
@@ -75,48 +65,43 @@
   accent-color: var(--accent);
 }
 
-.published-filter-help {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr);
-  align-items: start;
-  gap: 8px;
-  flex-basis: 100%;
+.filter-help {
+  position: relative;
   color: var(--text-subtle);
-  font-size: 0.78rem;
-  min-width: 0;
+  font-size: 0.8rem;
 }
 
-.published-filter-help summary {
+.filter-help summary {
   cursor: pointer;
-  padding: 6px;
+  padding: 7px 8px;
   border-radius: 6px;
 }
 
-.published-filter-help summary:focus-visible {
-  outline: 3px solid #f59e0b;
-  outline-offset: 2px;
-}
-
-.published-filter-help p {
-  min-width: 0;
+.filter-help p {
+  position: absolute;
+  z-index: 5;
+  top: calc(100% + 5px);
+  right: 0;
+  width: min(360px, calc(100vw - 40px));
   margin: 0;
-  padding: 10px;
-  border: 1px solid var(--border);
+  padding: 12px;
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
   background: var(--panel-bg);
   color: var(--text);
-  line-height: 1.45;
-  overflow-wrap: anywhere;
+  box-shadow: var(--shadow);
+  line-height: 1.5;
 }
 
 .filter-reset {
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 8px;
   padding: 8px 11px;
   background: var(--panel-bg);
   color: var(--text);
   font-size: 0.8rem;
   font-weight: 650;
+  white-space: nowrap;
 }
 
 .filter-reset:hover {
@@ -124,42 +109,28 @@
   color: var(--accent);
 }
 
-.filter-hint {
-  flex-basis: 100%;
-  color: var(--text-subtle);
-  font-size: 0.72rem;
-  line-height: 1.4;
-  text-align: right;
-}
-
 @media (max-width: 1120px) {
   .topology-filters {
     justify-content: flex-start;
   }
-
-  .filter-hint {
-    text-align: left;
-  }
 }
 
 @media (max-width: 760px) {
-  .topology-filters,
-  .filter-field,
-  .filter-control {
-    width: 100%;
+  .topology-filters {
+    align-items: stretch;
   }
 
   .filter-field {
-    align-items: stretch;
-    flex-direction: column;
+    flex: 1 1 100%;
+    align-items: center;
   }
 
   .filter-control {
-    min-width: 0;
+    flex: 1;
+    width: auto;
   }
 
-  .published-filter,
-  .filter-reset {
+  .published-filter {
     white-space: normal;
   }
 }

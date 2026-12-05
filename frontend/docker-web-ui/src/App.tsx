@@ -347,7 +347,6 @@ function App() {
           </p>
         </div>
         <div className="header-controls">
-          <SearchBar value={query} onChange={setQuery} />
           <ThemeToggle
             isDarkMode={theme === 'dark'}
             onToggle={handleThemeToggle}
@@ -421,11 +420,13 @@ function App() {
         </div>
 
         <div className="filter-toolbar" data-testid="filter-toolbar">
+          <SearchBar value={query} onChange={setQuery} />
           <TopologyFilters
             networks={topology?.networks ?? []}
             networkId={networkId}
             publishedOnly={publishedOnly}
             publishedCount={publishedCount}
+            query={query}
             onChangeNetwork={setNetworkId}
             onChangePublishedOnly={setPublishedOnly}
             onReset={handleClearFilters}

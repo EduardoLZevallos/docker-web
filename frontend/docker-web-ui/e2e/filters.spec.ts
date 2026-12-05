@@ -38,17 +38,14 @@ test.describe('network membership and published-binding filters', () => {
     await expectGraph(page, expected);
 
     const networkFilter = page.getByTestId('network-filter');
-    await expect(
-      networkFilter.locator(`option[value="${alpha.id}"]`),
-    ).toContainText(alpha.id);
-    await expect(
-      networkFilter.locator(`option[value="${empty.id}"]`),
-    ).toContainText(empty.id);
+    await expect(networkFilter.locator(`option[value="${alpha.id}"]`)).toHaveText(
+      alpha.name,
+    );
+    await expect(networkFilter.locator(`option[value="${empty.id}"]`)).toHaveText(
+      empty.name,
+    );
 
     await networkFilter.selectOption(alpha.id);
-    await expect(page.getByTestId('network-filter-id')).toHaveText(
-      `Stable network ID: ${alpha.id}`,
-    );
     await expectGraph(
       page,
       filterExpectedTopology(expected, '', { networkId: alpha.id }),
@@ -65,9 +62,7 @@ test.describe('network membership and published-binding filters', () => {
     await expect(listButton(page, 'container', betaOne.id)).toHaveCount(0);
 
     await networkFilter.selectOption(empty.id);
-    await expect(page.getByTestId('network-filter-id')).toHaveText(
-      `Stable network ID: ${empty.id}`,
-    );
+    await expect(networkFilter).toHaveValue(empty.id);
     await expectGraph(page, {
       nodes: [`network:${empty.id}`],
       edges: [],
@@ -155,9 +150,7 @@ test.describe('network membership and published-binding filters', () => {
       name: 'Published host ports (3)',
     });
     await expect(publishedFilter).toBeVisible();
-    const helpSummary = page.locator(
-      'summary[aria-label="Help: published host ports"]',
-    );
+    const helpSummary = page.locator('summary[aria-label="Help: topology filters"]');
     await helpSummary.focus();
     await page.keyboard.press('Enter');
     await expect(
@@ -168,6 +161,9 @@ test.describe('network membership and published-binding filters', () => {
     ).toBeVisible();
     await expect(
       page.getByText(/explicitly filtered or pinned networks may remain visible/),
+    ).toBeVisible();
+    await expect(
+      page.getByText(/Network membership filters containers by Docker-reported membership/),
     ).toBeVisible();
     await listButton(page, 'container', webPrivate.id).click();
     await expect(page.getByTestId('details-container-ports')).toContainText(
@@ -196,6 +192,7 @@ test.describe('network membership and published-binding filters', () => {
     await expectGraph(page, expected);
 
     await page.getByTestId('search-input').fill('web');
+    await expect(page.getByTestId('filter-reset')).toBeVisible();
     await expectGraph(
       page,
       filterExpectedTopology(expected, 'web', { networkId: frontend.id }),
@@ -276,6 +273,8 @@ test.describe('network membership and published-binding filters', () => {
     await page.getByTestId('filter-reset').click();
     await expect(page.getByTestId('search-input')).toHaveValue('');
     await expect(page.getByTestId('published-filter')).not.toBeChecked();
+    await expect(page.getByTestId('network-filter')).toHaveValue('');
+    await expect(page.getByTestId('filter-reset')).toHaveCount(0);
     await expectGraph(page, expected);
     expect(snapshot.nodeCount).toBe(expected.nodes.length);
   });
