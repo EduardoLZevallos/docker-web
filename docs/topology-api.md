@@ -1,4 +1,4 @@
-# MVP topology JSON contract (block 2)
+# Topology API
 
 This contract is additive. Existing fields keep their names and meanings; new
 nullable fields are always present and use JSON `null` when Docker does not
@@ -6,7 +6,7 @@ report a value. New nullable strings that Docker reports as empty or
 whitespace-only are normalized to `null`. Legacy string fields are preserved
 as-is, including legacy empty strings.
 
-The application endpoints are unchanged:
+The application exposes these read-only endpoints.
 
 - `GET /api/containers`
 - `GET /api/networks`
