@@ -51,11 +51,8 @@ test.describe('network membership and published-binding filters', () => {
       filterExpectedTopology(expected, '', { networkId: alpha.id }),
     );
     await expect(networkFilter).toHaveValue(alpha.id);
-    await expect(page.getByTestId('count-total-containers')).toHaveText(
-      `Containers total: ${expected.containers.length}`,
-    );
-    await expect(page.getByTestId('count-visible-containers')).toHaveText(
-      'Containers visible: 2',
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `2 of ${expected.containers.length} containers · 1 of ${expected.networks.length} networks`,
     );
     await expect(listButton(page, 'container', alphaOne.id)).toBeVisible();
     await expect(listButton(page, 'container', alphaTwo.id)).toBeVisible();
@@ -68,11 +65,8 @@ test.describe('network membership and published-binding filters', () => {
       edges: [],
     });
     await expect(page.getByTestId('search-no-results')).toHaveCount(0);
-    await expect(page.getByTestId('count-visible-containers')).toHaveText(
-      'Containers visible: 0',
-    );
-    await expect(page.getByTestId('count-visible-networks')).toHaveText(
-      'Networks visible: 1',
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `0 of ${expected.containers.length} containers · 1 of ${expected.networks.length} networks`,
     );
     await expect(listButton(page, 'network', empty.id)).toBeVisible();
 
@@ -227,14 +221,8 @@ test.describe('network membership and published-binding filters', () => {
     await expect(listButton(page, 'container', apiPublished.id)).toHaveCount(0);
     await expect(listButton(page, 'container', apiPaused.id)).toHaveCount(0);
     await expect(listButton(page, 'container', apiExited.id)).toHaveCount(0);
-    await expect(page.getByTestId('search-summary')).toContainText(
-      `network ${frontend.name} (${frontend.id})`,
-    );
-    await expect(page.getByTestId('search-summary')).toContainText(
-      'published host ports',
-    );
-    await expect(page.getByTestId('search-summary')).toContainText(
-      'search "web"',
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `1 of ${expected.containers.length} containers · 1 of ${expected.networks.length} networks`,
     );
 
     await page.getByTestId('network-filter').selectOption(backend.id);
@@ -255,8 +243,8 @@ test.describe('network membership and published-binding filters', () => {
     await expect(page.getByTestId('container-list-empty')).toHaveText(
       'No containers match the current filters.',
     );
-    await expect(page.getByTestId('count-visible-containers')).toHaveText(
-      'Containers visible: 0',
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `0 of ${expected.containers.length} containers · 1 of ${expected.networks.length} networks`,
     );
 
     await page.getByTestId('filter-reset').click();
@@ -269,8 +257,8 @@ test.describe('network membership and published-binding filters', () => {
     await expect(page.getByTestId('container-list-empty')).toHaveText(
       'No containers match the current filters.',
     );
-    await expect(page.getByTestId('count-visible-containers')).toHaveText(
-      'Containers visible: 0',
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `0 of ${expected.containers.length} containers · 0 of ${expected.networks.length} networks`,
     );
 
     await page.getByTestId('filter-reset').click();

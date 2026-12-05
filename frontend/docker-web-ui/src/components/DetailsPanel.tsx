@@ -42,20 +42,7 @@ interface DetailsPanelProps {
 }
 
 function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProps) {
-  if (!topology || !selection) {
-    return (
-      <section
-        className="details-panel"
-        aria-labelledby="details-heading"
-        data-testid="details-panel"
-      >
-        <h2 id="details-heading">Details</h2>
-        <p className="details-empty" data-testid="details-empty">
-          Select a container or network in the graph or list to view metadata.
-        </p>
-      </section>
-    );
-  }
+  if (!topology || !selection) return null;
 
   if (selection.kind === 'container') {
     const container = topology.containers.find(

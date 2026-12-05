@@ -43,7 +43,7 @@ function TopologyList({
         data-testid="topology-list-containers"
       >
         <h3>
-          Containers <span className="count-badge">{containers.length}</span>
+          Containers
         </h3>
         {sortedContainers.length === 0 ? (
           <p className="list-empty" data-testid="container-list-empty">
@@ -97,7 +97,7 @@ function TopologyList({
 
       <div className="topology-list-group" data-testid="topology-list-networks">
         <h3>
-          Networks <span className="count-badge">{networks.length}</span>
+          Networks
         </h3>
         {sortedNetworks.length === 0 ? (
           <p className="list-empty" data-testid="network-list-empty">

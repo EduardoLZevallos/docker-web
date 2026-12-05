@@ -260,7 +260,6 @@ function App() {
     setPublishedOnly(false);
   }, []);
 
-  const intervalSeconds = normalizeDiscoveryInterval(config);
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
   const totalNetworks = display?.totalNetworks ?? topology?.networks.length ?? 0;
@@ -269,8 +268,6 @@ function App() {
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
   const hasAdvancedFilters = Boolean(networkId || publishedOnly);
-  const selectedNetwork =
-    topology?.networks.find((network) => network.id === networkId) ?? null;
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -314,24 +311,9 @@ function App() {
             description: 'Connecting to /api/config and /api/topology.',
           };
 
-  const filterDescriptions: string[] = [];
-  if (selectedNetwork) {
-    filterDescriptions.push(
-      `network ${selectedNetwork.name || selectedNetwork.id} (${selectedNetwork.id})`,
-    );
-  }
-  if (publishedOnly) {
-    filterDescriptions.push('published host ports');
-  }
-  if (display?.query) {
-    filterDescriptions.push(`search "${display.query}"`);
-  }
-
-  const searchSummary = filtersActive
-    ? hasAdvancedFilters
-      ? `Showing ${visibleContainers} of ${totalContainers} containers and ${visibleNetworks} of ${totalNetworks} networks. Active filters: ${filterDescriptions.join(', ')}.`
-      : `Showing ${visibleContainers} of ${totalContainers} containers and ${visibleNetworks} of ${totalNetworks} networks. Search: "${display?.query ?? ''}".`
-    : `Showing all ${totalContainers} containers and ${totalNetworks} networks.`;
+  const topologySummary = filtersActive
+    ? `${visibleContainers} of ${totalContainers} containers · ${visibleNetworks} of ${totalNetworks} networks`
+    : `${totalContainers} containers · ${totalNetworks} networks`;
 
   return (
     <div
@@ -342,9 +324,6 @@ function App() {
       <header className="app-header">
         <div className="app-title-block">
           <h1>docker-web</h1>
-          <p className="app-subtitle">
-            Live container and network topology from the backend API.
-          </p>
         </div>
         <div className="header-controls">
           <ThemeToggle
@@ -457,33 +436,20 @@ function App() {
               networkMatchReasons={display?.networkMatchReasons}
               containerMatchBindings={display?.containerMatchBindings}
             />
-            <DetailsPanel
-              topology={topology}
-              selection={selection}
-              onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
-            />
+            {selection && (
+              <DetailsPanel
+                topology={topology}
+                selection={selection}
+                onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
+              />
+            )}
           </aside>
         </div>
 
         <footer className="status-bar">
-          <div className="status-counts">
-            <span data-testid="count-total-containers">
-              Containers total: {totalContainers}
-            </span>
-            <span data-testid="count-visible-containers">
-              Containers visible: {visibleContainers}
-            </span>
-            <span data-testid="count-total-networks">
-              Networks total: {totalNetworks}
-            </span>
-            <span data-testid="count-visible-networks">
-              Networks visible: {visibleNetworks}
-            </span>
-          </div>
-
           <div className="status-meta">
-            <span data-testid="search-summary" aria-live="polite">
-              {searchSummary}
+            <span data-testid="topology-summary" aria-live="polite">
+              {topologySummary}
             </span>
             <span data-testid="last-success-timestamp">
               Last successful update:{' '}
@@ -497,9 +463,6 @@ function App() {
               ) : (
                 'Never'
               )}
-            </span>
-            <span data-testid="refresh-interval">
-              Automatic refresh every {intervalSeconds} seconds
             </span>
             {isRefreshing && !isInitialLoad && (
               <span role="status" data-testid="refreshing-indicator">

@@ -269,13 +269,13 @@ The arrays and objects returned by `getSnapshot()` are fresh copies of the actua
 The main test IDs are:
 
 - Application: `app-root`
-- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`, `refresh-interval`
-- Search: `search-input`, `search-clear`, `search-summary`
+- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`, `topology-summary`
+- Search: `search-input`, `search-clear`
 - Filters: `filter-toolbar`, `network-filter`, `network-filter-id`, `published-filter`, `filter-reset`
 - Theme: `theme-toggle`
 - Graph: `topology-graph`, `fit-graph-button`, `zoom-in-button`, `zoom-out-button`, `graph-membership-note`, `search-no-results`, `topology-graph-empty`, `topology-graph-loading`
 - Lists: `topology-list`, `topology-list-containers`, `topology-list-networks`, `node-select-container-<raw-id>`, `node-select-network-<raw-id>`, `container-list-empty`, `network-list-empty`
 - Details: `details-panel`, `details-empty`, `details-container`, `details-container-id`, `details-container-image`, `details-container-state`, `details-container-status`, `details-container-created`, `details-container-ports`, `details-container-port-<index>`, `details-container-binding-count`, `details-container-binding-state`, `details-container-networks`, `details-container-network-<name>`, `details-container-network-id-<name>`, `details-container-network-ipv4-<name>`, `details-container-network-ipv6-<name>`, `details-container-network-legacy-<name>`, `details-container-network-mac-<name>`, `details-container-network-membership-<name>`, `details-container-membership-note`, `details-network`, `details-network-id`, `details-network-driver`, `details-network-scope`, `details-network-subnet`, `details-network-cidrs`, `details-network-cidr-<index>`, `details-network-internal`, `details-network-members`, `details-network-member-<raw-container-id>`, `details-network-member-empty`, `details-network-membership-note`
-- Counts: `count-total-containers`, `count-visible-containers`, `count-total-networks`, `count-visible-networks`
+- Status summary: `topology-summary` (visible and total counts while filtered; total counts otherwise)
 
 The search input is a labeled searchbox, list entries are toggle buttons with `aria-pressed`, notices use alert/status semantics, the graph is a labelled region, and the companion list plus details panel provide keyboard-accessible alternatives to canvas interaction.

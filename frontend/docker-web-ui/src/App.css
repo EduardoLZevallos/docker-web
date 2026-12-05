@@ -70,12 +70,6 @@
   color: var(--text);
 }
 
-.app-subtitle {
-  margin-top: 6px;
-  font-size: 0.9rem;
-  color: var(--text-muted);
-}
-
 .header-controls {
   display: flex;
   align-items: center;
@@ -228,16 +222,8 @@
   font-size: 0.78rem;
 }
 
-.status-counts {
-  display: flex;
-  align-items: center;
-  gap: 8px 16px;
-  flex-wrap: wrap;
-  color: var(--text-muted);
-  font-weight: 600;
-}
-
 .status-meta {
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px 18px;
@@ -245,6 +231,10 @@
   flex: 1;
   justify-content: flex-start;
   color: var(--text-subtle);
+}
+
+.status-meta > span {
+  overflow-wrap: anywhere;
 }
 
 .status-actions {
@@ -329,8 +319,4 @@
     flex-direction: column;
   }
 
-  .status-counts {
-    flex-direction: column;
-    align-items: flex-start;
-  }
 }

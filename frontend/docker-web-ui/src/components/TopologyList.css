@@ -14,25 +14,12 @@
 }
 
 .topology-list-group h3 {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   margin-bottom: 8px;
   color: var(--text-muted);
   font-size: 0.76rem;
   font-weight: 750;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-}
-
-.count-badge {
-  min-width: 24px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--panel-muted);
-  color: var(--text-muted);
-  font-size: 0.72rem;
-  text-align: center;
 }
 
 .node-list {
