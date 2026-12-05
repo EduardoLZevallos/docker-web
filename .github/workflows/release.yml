@@ -204,9 +204,19 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          mkdir -p "$RUNNER_TEMP/docker-config"
-          export DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
-          printf '%s' "$GH_TOKEN" | docker login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+          DOCKER_CONFIG="$RUNNER_TEMP/docker-config"
+          mkdir -p "$DOCKER_CONFIG" "$HOME/.docker"
+          jq -n '{auths: {"ghcr.io": {auth: ((env.GITHUB_ACTOR + ":" + env.GH_TOKEN) | @base64)}}}' \
+            > "$DOCKER_CONFIG/config.json"
+
+          # The attestation action reads inline auth from $HOME/.docker/config.json.
+          attestation_config="$HOME/.docker/config.json"
+          touch "$attestation_config"
+          merged_config="$(mktemp "$HOME/.docker/config.XXXXXX")"
+          jq -s --slurpfile registry "$DOCKER_CONFIG/config.json" '(.[0] // {}) * $registry[0]' \
+            "$attestation_config" > "$merged_config"
+          mv "$merged_config" "$attestation_config"
+
           echo "DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
           echo "REGISTRY_AUTH_FILE=$DOCKER_CONFIG/config.json" >> "$GITHUB_ENV"
           echo "registry=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"

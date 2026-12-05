@@ -252,7 +252,7 @@ impl E2eHarness {
             .map_err(|e| format!("create DinD data volume {dind_volume_name}: {e}"))?;
         let mut startup_guard = StartupGuard::new(run_id.clone(), dind_volume_name.clone());
 
-        let dind_script = root.join("backend/tests/e2e_assets/dind-entrypoint.sh");
+        let dind_script = root.join("backend/tests/e2e_assets/dind_entrypoint.sh");
         let dind_image = GenericImage::new("docker", "26.1.4-dind")
             .with_entrypoint("/bin/sh")
             .with_mount(Mount::bind_mount(

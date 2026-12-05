@@ -1,0 +1,343 @@
+"""Smoke-test the production Compose stack in a private Docker daemon."""
+
+import argparse
+from functools import partial
+from html.parser import HTMLParser
+import json
+import os
+from pathlib import Path
+import secrets
+import signal
+import subprocess
+import sys
+import time
+
+
+ROOT = Path(__file__).resolve().parents[2]
+DIND_IMAGE = "docker:28.5.2-dind"
+SERVICES = ("docker-socket-proxy", "backend", "web")
+WEB_URL = "http://127.0.0.1:8080"
+PROXY_SOCKET = "/run/docker-api/docker.sock"
+
+
+def docker(*args, capture=False, quiet=False, check=True, stdin=None):
+    stdout = subprocess.PIPE if capture else subprocess.DEVNULL if quiet else None
+    return subprocess.run(
+        ("docker", *args), stdout=stdout, stdin=stdin, check=check,
+        stderr=subprocess.DEVNULL if quiet and not check else None,
+    )
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def load_images(inner, compose, bundle):
+    services = json.loads(compose("config", "--format", "json", capture=True).stdout)["services"]
+    require(set(services) == set(SERVICES), f"unexpected Compose services: {list(services)}")
+    image_ids = json.loads((bundle / "image-ids.json").read_bytes())
+    for service in SERVICES:
+        image = f"docker-web/{service}:local"
+        config = services[service]
+        require(
+            "build" not in config and config.get("image") == image,
+            f"unexpected Compose image or build configuration for {service}",
+        )
+    for service in SERVICES:
+        image = f"docker-web/{service}:local"
+        with (bundle / f"{service}.docker.tar").open("rb") as archive:
+            inner("load", stdin=archive, interactive=True)
+        actual = inner("image", "inspect", "--format", "{{.Id}}", image, capture=True)
+        actual_id = actual.stdout.decode().strip()
+        expected_id = image_ids[service]
+        require(
+            expected_id == actual_id,
+            f"loaded image ID mismatch for {image}: expected={expected_id} actual={actual_id}",
+        )
+
+
+def verify_service(service, container, inner):
+    info = json.loads(inner("inspect", container, capture=True).stdout)[0]
+    host = info["HostConfig"]
+    mounts = {mount["Destination"]: mount for mount in info["Mounts"]}
+    require(host["ReadonlyRootfs"], f"{service}: rootfs is writable")
+    require(
+        host["CapDrop"] == ["ALL"] and not host["CapAdd"],
+        f"{service}: unexpected capabilities",
+    )
+    require(
+        "no-new-privileges:true" in host["SecurityOpt"],
+        f"{service}: no-new-privileges is missing",
+    )
+    if service == "docker-socket-proxy":
+        require(info["Config"]["User"] == "0:10001", f"{service}: unexpected user")
+        require(host["NetworkMode"] == "none", f"{service}: unexpected network mode")
+        daemon = mounts["/var/run/docker.sock"]
+        require(daemon["Type"] == "bind" and not daemon["RW"], f"{service}: {daemon}")
+        require(mounts["/run/docker-api"]["RW"], f"{service}: proxy mount is read-only")
+    else:
+        require("/var/run/docker.sock" not in mounts, f"{service}: daemon socket mounted")
+        if service == "backend":
+            require(not mounts["/run/docker-api"]["RW"], f"{service}: proxy mount is writable")
+        else:
+            require("/run/docker-api" not in mounts, f"{service}: proxy socket mounted")
+
+    # Read the actual PID 1 credentials rather than relying on the configuration.
+    result = inner("exec", container, "cat", "/proc/1/status", capture=True)
+    status = dict(line.split(":", 1) for line in result.stdout.decode().splitlines() if ":" in line)
+    require(
+        all(int(status[key], 16) == 0 for key in ("CapEff", "CapBnd")),
+        f"{service}: PID 1 has capabilities",
+    )
+    require(status["NoNewPrivs"].strip() == "1", f"{service}: PID 1 allows new privileges")
+    uid, gid = (int(status[key].split()[0]) for key in ("Uid", "Gid"))
+    expected_user = (uid, gid) == (0, 10001) if service == "docker-socket-proxy" else uid != 0
+    require(expected_user, f"{service}: unexpected PID 1 uid:gid {uid}:{gid}")
+    return info
+
+
+def verify_socket(inner, proxy):
+    for path, expected in (("/run/docker-api", b"0:10001:710"), (PROXY_SOCKET, b"0:10001:660")):
+        stat = inner("exec", proxy, "stat", "-c", "%u:%g:%a", path, capture=True)
+        require(stat.stdout.strip() == expected, f"unexpected ownership or mode for {path}")
+
+
+def verify_proxy(inner, proxy):
+    verify_socket(inner, proxy)
+    curl = partial(
+        inner, "exec", proxy, "curl", "--silent", "--show-error",
+        "--unix-socket", PROXY_SOCKET, capture=True,
+    )
+    ping = curl("--fail", "http://localhost/_ping").stdout.strip()
+    require(ping == b"OK", f"unexpected proxy ping response: {ping!r}")
+    containers = json.loads(curl("--fail", "http://localhost/containers/json").stdout)
+    require(isinstance(containers, list), "proxy container inventory is not a list")
+    for method, path, expected in (("GET", "/version", b"403"), ("POST", "/_ping", b"405")):
+        code = curl(
+            "-o", "/dev/null", "-w", "%{http_code}", "-X", method,
+            f"http://localhost{path}",
+        )
+        require(code.stdout == expected, f"unexpected status for {method} {path}: {code.stdout!r}")
+
+
+def wait_for(check, attempts, error):
+    for _ in range(attempts):
+        if check():
+            return
+        time.sleep(2)
+    raise ValueError(error)
+
+
+def container_id(compose, service):
+    container = compose("ps", "-q", service, capture=True).stdout.decode().strip()
+    require(container, f"{service} has no container")
+    return container
+
+
+def verify_health(curl):
+    health = json.loads(curl(f"{WEB_URL}/api/health").stdout)
+    require(health["status"] == "healthy" and health["docker"] is True, f"unhealthy API: {health}")
+
+
+class ScriptAsset(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.path = ""
+
+    def handle_starttag(self, tag, attrs):
+        source = dict(attrs).get("src", "")
+        if tag == "script" and source and source.endswith(".js"):
+            self.path = source
+
+
+def response_parts(response):
+    header, body = response.stdout.split(b"\r\n\r\n", 1)
+    return header.lower().splitlines(), body
+
+
+def verify_web(curl):
+    page = curl(f"{WEB_URL}/").stdout.decode()
+    require("<html" in page or "<!doctype html" in page, "production UI HTML missing")
+    asset = ScriptAsset()
+    asset.feed(page)
+    require(asset.path.startswith("/"), f"production JS asset not found: {asset.path}")
+    headers, body = response_parts(curl("-D", "-", f"{WEB_URL}{asset.path}"))
+    js_types = (b"content-type: application/javascript", b"content-type: text/javascript")
+    require(any(line.startswith(js_types) for line in headers), f"unexpected asset type: {headers}")
+    require(b"x-content-type-options: nosniff" in headers, "asset is missing nosniff header")
+    require(b"createRoot" in body, "production JS asset is missing the React entry point")
+
+
+def verify_inventory(inner, curl, run_id):
+    network = f"docker-web-smoke-net-{run_id}"
+    container = f"docker-web-smoke-container-{run_id}"
+    inner("network", "create", network, quiet=True)
+    inner("pull", "busybox:1.37", quiet=True)
+    inner("run", "-d", "--name", container, "--network", network,
+          "busybox:1.37", "sleep", "600", quiet=True)
+    container_id = inner(
+        "inspect", "-f", "{{.Id}}", container, capture=True
+    ).stdout.decode().strip()
+    network_id = inner(
+        "network", "inspect", "-f", "{{.Id}}", network, capture=True
+    ).stdout.decode().strip()
+    verify_health(curl)
+    inventory = {}
+    for endpoint in ("containers", "networks", "topology"):
+        headers, body = response_parts(curl("-D", "-", f"{WEB_URL}/api/{endpoint}"))
+        require(b"cache-control: no-store" in headers, f"{endpoint} is missing no-store header")
+        inventory[endpoint] = json.loads(body)
+
+    topology = inventory["topology"]
+    require(isinstance(topology, dict), "topology response is not an object")
+    for key, expected in (("containers", container_id), ("networks", network_id)):
+        for response in (inventory[key], topology.get(key)):
+            require(
+                isinstance(response, list) and any(item.get("id") == expected for item in response),
+                f"{key}: fixture {expected} is missing",
+            )
+    require(
+        any(
+            edge.get("source") == container_id
+            and edge.get("target") == network_id
+            and edge.get("kind") == "membership"
+            for edge in topology["edges"]
+        ),
+        "topology edge between the fixture container and network is missing",
+    )
+
+
+def smoke(mode, bundle, compose_file):
+    docker("compose", "version", quiet=True)
+    docker("info", quiet=True)
+    version = docker("version", "--format", "{{.Server.Version}}", capture=True)
+    server = version.stdout.decode().strip()
+    require(server.partition(".")[0].isdigit() and int(server.partition(".")[0]) >= 28,
+            f"Docker >=28 required; found {server}")
+
+    run_id = f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(2)}"
+    name = f"docker-web-smoke-{run_id}"
+    execute = partial(docker, "exec", name)
+
+    def inner(*args, interactive=False, **kwargs):
+        if interactive:
+            return docker("exec", "-i", name, "docker", *args, **kwargs)
+        return execute("docker", *args, **kwargs)
+
+    compose = partial(
+        docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
+        name, "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
+    )
+    curl = partial(execute, "curl", "--fail", "--silent", "--show-error", capture=True)
+    print(f"Starting private {DIND_IMAGE} for {mode} smoke ({run_id})", flush=True)
+    fixture = docker(
+        "run", "-d", "--privileged", "--name", name,
+        "--label", f"com.docker-web.production-smoke={run_id}",
+        "--mount", f"type=bind,source={bundle},target=/bundle,readonly",
+        DIND_IMAGE, "dockerd", "--host=unix:///var/run/docker.sock", "--storage-driver=overlay2",
+        capture=True,
+    ).stdout.decode().strip()
+    try:
+        wait_for(
+            lambda: inner("info", quiet=True, check=False).returncode == 0,
+            90, "private DinD did not start",
+        )
+        if any(
+            inner(tool, "version", quiet=True, check=False).returncode
+            for tool in ("buildx", "compose")
+        ):
+            execute("apk", "add", "--no-cache", "docker-cli-compose", "docker-buildx", quiet=True)
+        execute("sh", "-ec", "command -v curl || apk add --no-cache curl >/dev/null")
+        inner("buildx", "version")
+        inner("compose", "version")
+        stat = execute("stat", "-c", "%u:%a", "/var/run/docker.sock", capture=True)
+        require(stat.stdout.strip() == b"0:660", "unexpected private daemon socket permissions")
+
+        if mode == "build":
+            compose("build")
+        else:
+            load_images(inner, compose, bundle)
+        compose("up", "-d", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "180")
+
+        services = {}
+        for service in SERVICES:
+            container = container_id(compose, service)
+            services[service] = verify_service(service, container, inner)
+        verify_proxy(inner, container_id(compose, "docker-socket-proxy"))
+        compose("up", "-d", "--no-build", "--pull", "never", "--no-deps",
+                "--force-recreate", "docker-socket-proxy")
+        proxy = container_id(compose, "docker-socket-proxy")
+
+        def proxy_healthy():
+            result = inner(
+                "inspect", "-f", "{{.State.Health.Status}}", proxy, capture=True, check=False
+            )
+            return result.returncode == 0 and result.stdout.strip() == b"healthy"
+
+        wait_for(proxy_healthy, 60, "proxy did not recover after recreation")
+        verify_socket(inner, proxy)
+        verify_health(curl)
+        verify_web(curl)
+        verify_inventory(inner, curl, run_id)
+
+        ports = services["web"]["NetworkSettings"]["Ports"].get("8080/tcp")
+        require(
+            ports and all(port["HostIp"] in ("127.0.0.1", "::1") for port in ports),
+            f"web publication is not loopback-bound: {ports}",
+        )
+        for service in ("docker-socket-proxy", "backend"):
+            info = services[service]
+            require(
+                not any((info["NetworkSettings"]["Ports"] or {}).values()),
+                f"{service} has published ports",
+            )
+    except BaseException:
+        compose("ps", "-a", check=False)
+        compose("logs", "--tail", "80", check=False)
+        docker("logs", "--tail", "50", fixture, check=False)
+        raise
+    finally:
+        if docker("rm", "-fv", fixture, quiet=True, check=False).returncode:
+            raise ValueError(f"could not remove owned DinD fixture: {fixture}")
+    print(f"PASS: {mode} production smoke completed in isolated DinD ({run_id})")
+
+
+class Interrupted(Exception):
+    def __init__(self, signum):
+        self.signum = signum
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="run_production_smoke.sh")
+    modes = parser.add_subparsers(dest="mode", required=True)
+    modes.add_parser("build")
+    prebuilt = modes.add_parser("prebuilt")
+    prebuilt.add_argument("compose_file", type=Path)
+    args = parser.parse_args()
+    if args.mode == "build":
+        path = ROOT / "compose.yaml"
+    else:
+        path = args.compose_file.resolve()
+        if not path.is_file():
+            parser.error(f"Compose file not found: {args.compose_file}")
+
+    def interrupt(signum, _frame):
+        for handled_signal in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(handled_signal, signal.SIG_IGN)
+        raise Interrupted(signum)
+
+    for signum in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, interrupt)
+    try:
+        smoke(args.mode, path.parent, path.name)
+    except Interrupted as error:
+        return 128 + error.signum
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
