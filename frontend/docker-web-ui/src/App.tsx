@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DetailsPanel from './components/DetailsPanel';
 import GraphVisualization from './components/GraphVisualization';
 import SearchBar from './components/SearchBar';
-import SubnetOverlapPanel from './components/SubnetOverlapPanel';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
@@ -261,13 +260,6 @@ function App() {
     setPublishedOnly(false);
   }, []);
 
-  const handleSelectOverlapNetwork = useCallback((overlapNetworkId: string) => {
-    setQuery('');
-    setNetworkId('');
-    setPublishedOnly(false);
-    setSelection({ kind: 'network', id: overlapNetworkId });
-  }, []);
-
   const intervalSeconds = normalizeDiscoveryInterval(config);
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
@@ -440,13 +432,6 @@ function App() {
           />
         </div>
 
-        <SubnetOverlapPanel
-          topology={topology}
-          selection={selection}
-          stale={Boolean(topologyError && topology)}
-          onSelectNetwork={handleSelectOverlapNetwork}
-        />
-
         <div className="workspace">
           <div className="graph-panel">
             <GraphVisualization
@@ -468,7 +453,11 @@ function App() {
               emptyContainerMessage={emptyContainerMessage}
               emptyNetworkMessage={emptyNetworkMessage}
             />
-            <DetailsPanel topology={topology} selection={selection} />
+            <DetailsPanel
+              topology={topology}
+              selection={selection}
+              onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
+            />
           </aside>
         </div>
 

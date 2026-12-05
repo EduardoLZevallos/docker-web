@@ -144,3 +144,17 @@
   font-size: 0.75rem;
   overflow-wrap: anywhere;
 }
+.details-link-button {
+  border: 0;
+  padding: 0;
+  color: var(--accent-color, #2563eb);
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.details-link-button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
+}

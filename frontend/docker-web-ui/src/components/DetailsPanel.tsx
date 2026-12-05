@@ -1,4 +1,5 @@
 import type { NodeSelection, Topology } from '../types';
+import { analyzeSubnetOverlaps, formatCidr } from '../utils/subnetOverlap';
 import {
   classifyHostBinding,
   currentPublishedBindings,
@@ -37,9 +38,10 @@ function configuredNamespaceParent(
 interface DetailsPanelProps {
   topology: Topology | null;
   selection: NodeSelection | null;
+  onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, selection }: DetailsPanelProps) {
+function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) {
     return (
       <section
@@ -287,6 +289,17 @@ function DetailsPanel({ topology, selection }: DetailsPanelProps) {
 
   const members = getNetworkMembersWithAttachments(topology, network.id);
   const ipamConfigs = getNetworkIpamConfigs(network);
+  const overlapFindings = analyzeSubnetOverlaps(topology).findings.filter(
+    (finding) =>
+      finding.left.networkId === network.id || finding.right.networkId === network.id,
+  );
+  const counterpartFindings = new Map<string, typeof overlapFindings>();
+  for (const finding of overlapFindings) {
+    const counterpart = finding.left.networkId === network.id ? finding.right : finding.left;
+    const matches = counterpartFindings.get(counterpart.networkId) ?? [];
+    matches.push(finding);
+    counterpartFindings.set(counterpart.networkId, matches);
+  }
 
   return (
     <section
@@ -355,6 +368,36 @@ function DetailsPanel({ topology, selection }: DetailsPanelProps) {
             )}
           </dd>
         </div>
+        {counterpartFindings.size > 0 && (
+          <div className="details-grid-wide">
+            <dt>Overlapping Docker-reported CIDRs</dt>
+            <dd data-testid="details-network-overlaps">
+              <p className="details-note">
+                These ranges overlap in the current topology snapshot. This alone does not indicate a routing or reachability problem.
+              </p>
+              <ul className="compact-list">
+                {[...counterpartFindings.entries()].map(([id, findings]) => {
+                  const counterpart = topology.networks.find((candidate) => candidate.id === id);
+                  const duplicateName = counterpart?.name && topology.networks.some((candidate) => candidate.id !== id && candidate.name === counterpart.name);
+                  const cidrs = [...new Set(findings.map((finding) => {
+                    const isLeft = finding.left.networkId === network.id;
+                    const left = isLeft ? finding.left.cidr : finding.right.cidr;
+                    const right = isLeft ? finding.right.cidr : finding.left.cidr;
+                    return formatCidr(left.prefixLength >= right.prefixLength ? left : right);
+                  }))];
+                  return (
+                    <li key={id} data-testid={`details-network-overlap-${id}`}>
+                      <button type="button" className="details-link-button" onClick={() => onSelectNetwork(id)}>
+                        {textOrDash(counterpart?.name || 'Unnamed network')}
+                        {duplicateName ? ` (${id.slice(0, 8)})` : ''}
+                      </button>: <span className="mono">{cidrs.join(', ')}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </dd>
+          </div>
+        )}
         <div className="details-grid-wide">
           <dt>Members from supplied topology edges</dt>
           <dd data-testid="details-network-members">
