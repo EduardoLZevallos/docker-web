@@ -388,16 +388,21 @@ export function filterExpectedTopology(
     query && network.name.toLowerCase().includes(query) && (!networkId || network.id === networkId),
   );
   const matchingContainers = topology.containers.filter((container) => {
-    const attachments = Object.entries(container.inspect.NetworkSettings?.Networks ?? {});
-    const queryMatch = !query || container.name.toLowerCase().includes(query) ||
-      container.status.toLowerCase().includes(query) ||
-      ((query.includes('.') || query.includes(':')) && attachments.some(([, attachment]) =>
-        [attachment.IPAddress, attachment.GlobalIPv6Address].some((ip) => ip?.toLowerCase() === query))) ||
-      (/^\d+$/.test(query) && hasCurrentPublishedBinding(container) && expectedPortBindings(container).some((port) => port.public === Number(query)));
+    const queryMatch =
+      !query ||
+      container.name.toLowerCase().includes(query) ||
+      container.status.toLowerCase().includes(query);
     const attachedToMatchedNetwork = matchingNetworks.some((network) =>
-      topology.edgePairs.some((edge) => edge.containerId === container.id && edge.networkId === network.id && edge.kind !== 'namespace_share'),
+      topology.edgePairs.some(
+        (edge) =>
+          edge.containerId === container.id &&
+          edge.networkId === network.id &&
+          edge.kind !== 'namespace_share',
+      ),
     );
-    if (!queryMatch && !attachedToMatchedNetwork) return false;
+    if (!queryMatch && !attachedToMatchedNetwork) {
+      return false;
+    }
     if (
       networkId &&
       !topology.edgePairs.some(
@@ -420,9 +425,7 @@ export function filterExpectedTopology(
     edge.kind !== 'namespace_share' &&
     matchingIds.has(edge.containerId),
   );
-  const includedNetworks = new Set([
-    matchingEdges.map((edge) => edge.networkId),
-  ].flat());
+  const includedNetworks = new Set(matchingEdges.map((edge) => edge.networkId));
   matchingNetworks.forEach((network) => includedNetworks.add(network.id));
   if (networkId && topology.networks.some((network) => network.id === networkId)) {
     includedNetworks.add(networkId);
