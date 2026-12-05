@@ -35,7 +35,8 @@ Both `dev` and `preview` use the same dynamic `/api` proxy and listen on port `5
 ## One-command local demo
 
 Start the ignored backend demo fixture, wait for its structured readiness file,
-and serve the real UI against that exact backend origin:
+and serve the real UI against that exact backend origin. The demo launcher
+requires Python 3.9 or newer on `PATH`.
 
 ```sh
 frontend/docker-web-ui/tests/run_demo.sh
@@ -64,7 +65,8 @@ API mocks or request interception.
 
 Prerequisites:
 
-- Linux Docker with privileged containers and bind mounts; Rust 1.90 and Cargo.
+- Linux Docker with privileged containers and bind mounts, Rust 1.90 and Cargo,
+  and Python 3.9 or newer.
 - Node 26.13.1 on `PATH`, for example by adding `~/.local/bin` or
   `~/.local/share/node/node-v26.13.1-linux-x64/bin`.
 - Install dependencies and the Chromium browser once; the tests never install
