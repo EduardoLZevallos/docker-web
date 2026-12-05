@@ -287,10 +287,8 @@ function App() {
   const graphEmptyState = noMatches
     ? {
         testId: 'search-no-results',
-        title: 'No containers match',
-        description: hasAdvancedFilters
-          ? 'No containers match the current filters.'
-      : `No container, network, address, or current host port matches "${display?.query ?? ''}".`,
+        title: 'No matches',
+        description: 'Try a different search or clear the filters.',
       }
     : topology
       ? {

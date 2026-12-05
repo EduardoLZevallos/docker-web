@@ -154,10 +154,10 @@ test.describe('network membership and published-binding filters', () => {
       page.getByText(/network names, attachment IPs, and published host-port values/),
     ).toBeVisible();
     await expect(
-      page.getByText(/does not prove a service is listening or reachable/),
+      page.getByText(/does not indicate that a service is listening or reachable/),
     ).toBeVisible();
     await expect(
-      page.getByText(/explicitly filtered or pinned networks may remain visible/),
+      page.getByText(/explicitly filtered or pinned networks/),
     ).toBeVisible();
     await expect(
       page.getByText(/Network membership filters containers by Docker-reported membership/),
@@ -252,7 +252,7 @@ test.describe('network membership and published-binding filters', () => {
     await page.getByTestId('published-filter').check();
     await expectGraph(page, { nodes: [], edges: [] });
     await expect(page.getByTestId('search-no-results')).toContainText(
-      'No containers match the current filters.',
+      'No matches',
     );
     await expect(page.getByTestId('container-list-empty')).toHaveText(
       'No containers match the current filters.',

@@ -269,9 +269,9 @@ The arrays and objects returned by `getSnapshot()` are fresh copies of the actua
 The main test IDs are:
 
 - Application: `app-root`
-- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`, `topology-summary`
+- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`,
 - Search: `search-input`, `search-clear`
-- Filters: `filter-toolbar`, `network-filter`, `network-filter-id`, `published-filter`, `filter-reset`
+- Filters: `filter-toolbar`, `network-filter`, `published-filter`, `filter-reset`
 - Theme: `theme-toggle`
 - Graph: `topology-graph`, `fit-graph-button`, `zoom-in-button`, `zoom-out-button`, `graph-membership-note`, `search-no-results`, `topology-graph-empty`, `topology-graph-loading`
 - Lists: `topology-list`, `topology-list-containers`, `topology-list-networks`, `node-select-container-<raw-id>`, `node-select-network-<raw-id>`, `container-list-empty`, `network-list-empty`
