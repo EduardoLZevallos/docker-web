@@ -269,7 +269,7 @@ The arrays and objects returned by `getSnapshot()` are fresh copies of the actua
 The main test IDs are:
 
 - Application: `app-root`
-- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`,
+- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`
 - Search: `search-input`, `search-clear`
 - Filters: `filter-toolbar`, `network-filter`, `published-filter`, `filter-reset`
 - Theme: `theme-toggle`
