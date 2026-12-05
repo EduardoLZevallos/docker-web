@@ -3,7 +3,6 @@ use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
 use tempfile::tempdir;
-use validator::Validate;
 
 // Helper function to create temporary config files for testing
 fn create_test_config(content: &str) -> (tempfile::TempDir, PathBuf) {
@@ -16,23 +15,22 @@ fn create_test_config(content: &str) -> (tempfile::TempDir, PathBuf) {
 
 #[test_log::test]
 fn load_with_valid_config_file_returns_config_object() {
+    // GIVEN a valid YAML config with active application settings
     let config_content = r#"
         discovery_interval: 30
         docker_socket_path: "/var/run/docker.sock"
         docker_timeout_seconds: 120
         bind_address: "127.0.0.1:8080"
-        logging_level: "info"
-        log_file_path: "/var/log/app.log"
-        metrics_log_file_path: "/var/log/metrics.log"
         frontend_theme: "light"
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
+    // WHEN the config file is loaded
     let config = Config::load(config_path).unwrap();
 
+    // THEN active settings are returned and optional settings have safe defaults
     assert_eq!(config.discovery_interval, 30);
     assert_eq!(config.docker_socket_path, "/var/run/docker.sock");
-    assert_eq!(config.logging_level, "info");
     assert_eq!(config.frontend_theme, "light");
     assert!(config.auth.is_none());
     assert!(!config.demo_mode);
@@ -40,14 +38,12 @@ fn load_with_valid_config_file_returns_config_object() {
 
 #[test_log::test]
 fn load_with_unsupported_auth_returns_clear_secret_free_error() {
+    // GIVEN a config that requests unsupported authentication
     let config_content = r#"
         discovery_interval: 30
         docker_socket_path: "/var/run/docker.sock"
         docker_timeout_seconds: 120
         bind_address: "127.0.0.1:8080"
-        logging_level: "info"
-        log_file_path: "/var/log/app.log"
-        metrics_log_file_path: "/var/log/metrics.log"
         frontend_theme: "light"
         auth:
           username: "admin"
@@ -55,8 +51,10 @@ fn load_with_unsupported_auth_returns_clear_secret_free_error() {
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
+    // WHEN the config file is loaded
     let result = Config::load(config_path);
 
+    // THEN authentication is rejected without exposing its secret
     let Err(ConfigError::ValidationError(message)) = result else {
         panic!("expected unsupported authentication to be rejected");
     };
@@ -66,128 +64,124 @@ fn load_with_unsupported_auth_returns_clear_secret_free_error() {
 
 #[test_log::test]
 fn load_with_invalid_discovery_interval_returns_validation_error() {
+    // GIVEN a config with an out-of-range discovery interval
     let config_content = r#"
         discovery_interval: 1
         docker_socket_path: "/var/run/docker.sock"
         docker_timeout_seconds: 120
         bind_address: "127.0.0.1:8080"
-        logging_level: "info"
-        log_file_path: "/var/log/app.log"
-        metrics_log_file_path: "/var/log/metrics.log"
         frontend_theme: "light"
-        auth:
-          username: "admin"
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
+    // WHEN the config is loaded
     let result = Config::load(config_path);
-    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
-}
 
-#[test_log::test]
-fn load_with_invalid_log_level_returns_validation_error() {
-    let config_content = r#"
-        discovery_interval: 30
-        docker_socket_path: "/var/run/docker.sock"
-        docker_timeout_seconds: 120
-        bind_address: "127.0.0.1:8080"
-        logging_level: "invalid"
-        log_file_path: "/var/log/app.log"
-        metrics_log_file_path: "/var/log/metrics.log"
-        frontend_theme: "light"
-        auth:
-          username: "admin"
-    "#;
-
-    let (_dir, config_path) = create_test_config(config_content);
-    let result = Config::load(config_path);
-    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+    // THEN validation reports the discovery interval field
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected discovery interval validation to fail");
+    };
+    assert!(message.contains("discovery_interval"), "{message}");
+    assert!(
+        message.contains("Discovery interval must be between 5 and 3600 seconds"),
+        "{message}"
+    );
 }
 
 #[test_log::test]
 fn load_with_invalid_theme_returns_validation_error() {
+    // GIVEN a config with an unsupported frontend theme
     let config_content = r#"
         discovery_interval: 30
         docker_socket_path: "/var/run/docker.sock"
         docker_timeout_seconds: 120
         bind_address: "127.0.0.1:8080"
-        logging_level: "info"
-        log_file_path: "/var/log/app.log"
-        metrics_log_file_path: "/var/log/metrics.log"
         frontend_theme: "blue"
-        auth:
-          username: "admin"
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
+    // WHEN the config is loaded
     let result = Config::load(config_path);
-    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
-}
 
-#[test_log::test]
-fn load_with_empty_username_returns_validation_error() {
-    let config_content = r#"
-        discovery_interval: 30
-        docker_socket_path: "/var/run/docker.sock"
-        docker_timeout_seconds: 120
-        bind_address: "127.0.0.1:8080"
-        logging_level: "info"
-        log_file_path: "/var/log/app.log"
-        metrics_log_file_path: "/var/log/metrics.log"
-        frontend_theme: "light"
-        auth:
-          username: ""
-    "#;
-
-    let (_dir, config_path) = create_test_config(config_content);
-    let result = Config::load(config_path);
-    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
-}
-
-#[test_log::test]
-fn with_defaults_when_called_returns_default_config() {
-    let config = Config::with_defaults();
-    assert_eq!(config.discovery_interval, 30);
-    assert_eq!(config.docker_socket_path, "/var/run/docker.sock");
-    assert_eq!(config.logging_level, "info");
-    assert_eq!(config.frontend_theme, "light");
-    assert!(config.auth.is_none());
-    assert!(!config.demo_mode);
-
-    // Validate that default config passes validation
-    assert!(config.validate().is_ok());
+    // THEN validation reports the frontend theme field
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected frontend theme validation to fail");
+    };
+    assert!(message.contains("frontend_theme"), "{message}");
+    assert!(
+        message.contains("Theme must be either 'light' or 'dark'"),
+        "{message}"
+    );
 }
 
 #[test_log::test]
 fn load_with_invalid_bind_address_returns_validation_error() {
+    // GIVEN a config with an invalid bind address
     let config_content = r#"
         discovery_interval: 30
         docker_socket_path: "/var/run/docker.sock"
         docker_timeout_seconds: 120
         bind_address: "invalid_address"
-        logging_level: "info"
-        log_file_path: "/var/log/app.log"
-        metrics_log_file_path: "/var/log/metrics.log"
         frontend_theme: "light"
-        auth:
-          username: "admin"
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
+    // WHEN the config is loaded
     let result = Config::load(config_path);
-    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+
+    // THEN validation reports the bind address field
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected bind address validation to fail");
+    };
+    assert!(message.contains("bind_address"), "{message}");
+    assert!(
+        message.contains("Invalid socket address format"),
+        "{message}"
+    );
+}
+
+#[test_log::test]
+fn load_with_legacy_logging_keys_ignores_unused_values() {
+    // GIVEN a deployed config containing obsolete logging keys with unusable values
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 120
+        bind_address: "127.0.0.1:8080"
+        logging_level: "not-a-supported-level"
+        log_file_path: ""
+        metrics_log_file_path: ""
+        frontend_theme: "light"
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN the config is loaded
+    let result = Config::load(config_path);
+
+    // THEN unused legacy keys are tolerated and active settings are loaded
+    let config = result.expect("legacy logging keys are ignored");
+    assert_eq!(config.discovery_interval, 30);
+    assert_eq!(config.frontend_theme, "light");
 }
 
 #[test_log::test]
 fn load_with_non_existent_file_returns_file_error() {
+    // GIVEN a path that does not exist
+    // WHEN the config loader reads it
     let result = Config::load("/nonexistent/config.yaml");
+
+    // THEN a file error is returned
     assert!(matches!(result, Err(ConfigError::FileError(_))));
 }
 
 #[test_log::test]
 fn load_with_invalid_yaml_returns_yaml_error() {
+    // GIVEN malformed YAML
     let config_content = "invalid: yaml: content: [";
     let (_dir, config_path) = create_test_config(config_content);
+    // WHEN the config loader parses it
     let result = Config::load(config_path);
+
+    // THEN a YAML error is returned
     assert!(matches!(result, Err(ConfigError::YamlError(_))));
 }

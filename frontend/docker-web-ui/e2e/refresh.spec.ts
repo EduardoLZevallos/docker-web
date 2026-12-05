@@ -161,8 +161,8 @@ test.describe('real Docker mutations and refresh behavior', () => {
     const initial = docker.expectedTopology();
     await openApp(page);
     await expectGraph(page, initial);
-    await expect(page.getByTestId('refresh-interval')).toHaveText(
-      'Automatic refresh every 5 seconds',
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `1 container · ${initial.networks.length} networks`,
     );
 
     const before = await page
@@ -260,9 +260,7 @@ test.describe('real Docker mutations and refresh behavior', () => {
 
     // WHEN the selected network is also applied as a filter and then removed
     await page.getByTestId('network-filter').selectOption(secondNetwork.id);
-    await expect(page.getByTestId('network-filter-id')).toHaveText(
-      `Stable network ID: ${secondNetwork.id}`,
-    );
+    await expect(page.getByTestId('network-filter')).toHaveValue(secondNetwork.id);
     await expectGraph(page, {
       nodes: [`network:${secondNetwork.id}`],
       edges: [],
@@ -289,8 +287,7 @@ test.describe('real Docker mutations and refresh behavior', () => {
     await expect(
       page.locator(`#network-filter option[value="${secondNetwork.id}"]`),
     ).toHaveCount(0);
-    await expect(page.getByTestId('network-filter-id')).toHaveCount(0);
-    await expect(page.getByTestId('details-empty')).toBeVisible();
+    await expect(page.getByTestId('details-panel')).toHaveCount(0);
     await expectNoSelection(page);
   });
 });

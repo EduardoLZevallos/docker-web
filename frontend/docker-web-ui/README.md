@@ -35,7 +35,8 @@ Both `dev` and `preview` use the same dynamic `/api` proxy and listen on port `5
 ## One-command local demo
 
 Start the ignored backend demo fixture, wait for its structured readiness file,
-and serve the real UI against that exact backend origin:
+and serve the real UI against that exact backend origin. The demo launcher
+requires Python 3.9 or newer on `PATH`.
 
 ```sh
 frontend/docker-web-ui/tests/run_demo.sh
@@ -64,7 +65,8 @@ API mocks or request interception.
 
 Prerequisites:
 
-- Linux Docker with privileged containers and bind mounts; Rust 1.90 and Cargo.
+- Linux Docker with privileged containers and bind mounts, Rust 1.90 and Cargo,
+  and Python 3.9 or newer.
 - Node 26.13.1 on `PATH`, for example by adding `~/.local/bin` or
   `~/.local/share/node/node-v26.13.1-linux-x64/bin`.
 - Install dependencies and the Chromium browser once; the tests never install
@@ -269,13 +271,13 @@ The arrays and objects returned by `getSnapshot()` are fresh copies of the actua
 The main test IDs are:
 
 - Application: `app-root`
-- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`, `refresh-interval`
-- Search: `search-input`, `search-clear`, `search-summary`
-- Filters: `filter-toolbar`, `network-filter`, `network-filter-id`, `published-filter`, `filter-reset`
+- Requests and status: `loading-indicator`, `config-warning`, `config-retry-button`, `demo-mode-notice`, `topology-error`, `refreshing-indicator`, `refresh-button`, `last-success-timestamp`
+- Search: `search-input`, `search-clear`
+- Filters: `filter-toolbar`, `network-filter`, `published-filter`, `filter-reset`
 - Theme: `theme-toggle`
 - Graph: `topology-graph`, `fit-graph-button`, `zoom-in-button`, `zoom-out-button`, `graph-membership-note`, `search-no-results`, `topology-graph-empty`, `topology-graph-loading`
 - Lists: `topology-list`, `topology-list-containers`, `topology-list-networks`, `node-select-container-<raw-id>`, `node-select-network-<raw-id>`, `container-list-empty`, `network-list-empty`
 - Details: `details-panel`, `details-empty`, `details-container`, `details-container-id`, `details-container-image`, `details-container-state`, `details-container-status`, `details-container-created`, `details-container-ports`, `details-container-port-<index>`, `details-container-binding-count`, `details-container-binding-state`, `details-container-networks`, `details-container-network-<name>`, `details-container-network-id-<name>`, `details-container-network-ipv4-<name>`, `details-container-network-ipv6-<name>`, `details-container-network-legacy-<name>`, `details-container-network-mac-<name>`, `details-container-network-membership-<name>`, `details-container-membership-note`, `details-network`, `details-network-id`, `details-network-driver`, `details-network-scope`, `details-network-subnet`, `details-network-cidrs`, `details-network-cidr-<index>`, `details-network-internal`, `details-network-members`, `details-network-member-<raw-container-id>`, `details-network-member-empty`, `details-network-membership-note`
-- Counts: `count-total-containers`, `count-visible-containers`, `count-total-networks`, `count-visible-networks`
+- Status summary: `topology-summary` (visible and total counts while filtered; total counts otherwise)
 
 The search input is a labeled searchbox, list entries are toggle buttons with `aria-pressed`, notices use alert/status semantics, the graph is a labelled region, and the companion list plus details panel provide keyboard-accessible alternatives to canvas interaction.

@@ -97,17 +97,8 @@ test.describe('real Docker topology rendered through the real backend', () => {
     const snapshot = await openApp(page);
     await expectGraph(page, expected);
 
-    await expect(page.getByTestId('count-total-containers')).toHaveText(
-      `Containers total: ${expected.containers.length}`,
-    );
-    await expect(page.getByTestId('count-visible-containers')).toHaveText(
-      `Containers visible: ${expected.containers.length}`,
-    );
-    await expect(page.getByTestId('count-total-networks')).toHaveText(
-      `Networks total: ${expected.networks.length}`,
-    );
-    await expect(page.getByTestId('count-visible-networks')).toHaveText(
-      `Networks visible: ${expected.networks.length}`,
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `${expected.containers.length} containers · ${expected.networks.length} networks`,
     );
 
     expect(snapshot.edgeCount).toBe(9);
@@ -577,7 +568,7 @@ test.describe('real Docker topology rendered through the real backend', () => {
 
     await clickGraphBackground(page);
     await expectNoSelection(page);
-    await expect(page.getByTestId('details-empty')).toBeVisible();
+    await expect(page.getByTestId('details-panel')).toHaveCount(0);
   });
 
   test('shows nullable metadata for a created container and a real click on the built-in none network', async ({

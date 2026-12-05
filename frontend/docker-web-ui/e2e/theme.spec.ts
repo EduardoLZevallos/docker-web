@@ -265,9 +265,10 @@ test.describe('theme, keyboard, fit, and responsive behavior', () => {
 
     await expect(page.getByTestId('search-input')).toBeVisible();
     await expect(page.getByTestId('theme-toggle')).toBeVisible();
-    await expect(page.getByTestId('details-panel')).toBeVisible();
+    await expect(page.getByTestId('details-panel')).toHaveCount(0);
 
     await listButton(page, 'container', container.id).click();
+    await expect(page.getByTestId('details-panel')).toBeVisible();
     await expect(listButton(page, 'container', container.id)).toHaveAttribute(
       'aria-pressed',
       'true',

@@ -107,8 +107,16 @@ async fn given_running_fixture_when_daemon_outage_and_restart_occur_then_backend
             h.stop_dind().await;
             wait_health(h, "degraded", false, Duration::from_secs(15)).await;
             for path in ["/api/containers", "/api/networks", "/api/topology"] {
-                let (status, body) = h.get(path).await;
+                let (status, headers, body) = h.get_with_headers(path).await;
                 fixtures::assert_connection_error(status, &body, path);
+                if path == "/api/containers" {
+                    assert_eq!(
+                        headers
+                            .get(reqwest::header::CACHE_CONTROL)
+                            .and_then(|value| value.to_str().ok()),
+                        Some("no-store")
+                    );
+                }
             }
             let (config_code, config) = h.get("/api/config").await;
             assert_eq!(

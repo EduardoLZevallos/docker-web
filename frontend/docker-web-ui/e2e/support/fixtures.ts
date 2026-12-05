@@ -384,12 +384,23 @@ export function filterExpectedTopology(
     return { nodes: topology.nodes, edges: topology.edges };
   }
 
+  const matchingNetworks = topology.networks.filter((network) =>
+    query && network.name.toLowerCase().includes(query) && (!networkId || network.id === networkId),
+  );
   const matchingContainers = topology.containers.filter((container) => {
-    if (
-      query &&
-      !container.name.toLowerCase().includes(query) &&
-      !container.status.toLowerCase().includes(query)
-    ) {
+    const queryMatch =
+      !query ||
+      container.name.toLowerCase().includes(query) ||
+      container.status.toLowerCase().includes(query);
+    const attachedToMatchedNetwork = matchingNetworks.some((network) =>
+      topology.edgePairs.some(
+        (edge) =>
+          edge.containerId === container.id &&
+          edge.networkId === network.id &&
+          edge.kind !== 'namespace_share',
+      ),
+    );
+    if (!queryMatch && !attachedToMatchedNetwork) {
       return false;
     }
     if (
@@ -414,9 +425,8 @@ export function filterExpectedTopology(
     edge.kind !== 'namespace_share' &&
     matchingIds.has(edge.containerId),
   );
-  const includedNetworks = new Set(
-    matchingEdges.map((edge) => edge.networkId),
-  );
+  const includedNetworks = new Set(matchingEdges.map((edge) => edge.networkId));
+  matchingNetworks.forEach((network) => includedNetworks.add(network.id));
   if (networkId && topology.networks.some((network) => network.id === networkId)) {
     includedNetworks.add(networkId);
   }
@@ -545,6 +555,7 @@ export class DockerFixture {
   private readonly caseTag: string;
   private readonly containers: FixtureContainer[] = [];
   private readonly networks: FixtureNetwork[] = [];
+  private swarmNetworkBaseline: Set<string> | null = null;
   private sequence = 0;
 
   constructor(env: E2EEnvironment, testTitle: string) {
@@ -565,6 +576,38 @@ export class DockerFixture {
   private resourceName(stem: string): string {
     this.sequence += 1;
     return `e2e-ui-${this.caseTag}-${slugify(stem)}-${this.sequence}`;
+  }
+
+  initializeSwarm(): void {
+    if (this.swarmNetworkBaseline) {
+      throw new Error('Swarm is already initialized for this Docker fixture');
+    }
+    const swarmState = innerDocker(this.env, [
+      'info',
+      '--format',
+      '{{.Swarm.LocalNodeState}}',
+    ]);
+    if (swarmState !== 'inactive') {
+      throw new Error(`expected a private inactive Swarm, found ${swarmState}`);
+    }
+    const baselineNetworkIds = new Set(
+      dockerLines(this.env, [
+        'network',
+        'ls',
+        '--no-trunc',
+        '--format',
+        '{{.ID}} {{.Name}}',
+      ]).map((line) => line.split(/\s+/, 1)[0]),
+    );
+    this.swarmNetworkBaseline = baselineNetworkIds;
+    innerDocker(this.env, [
+      'swarm',
+      'init',
+      '--advertise-addr',
+      '127.0.0.1',
+      '--listen-addr',
+      '127.0.0.1:2377',
+    ]);
   }
 
   async createNetwork(
@@ -772,6 +815,53 @@ export class DockerFixture {
           error instanceof Error ? error.message : String(error),
         );
       }
+    }
+
+    if (this.swarmNetworkBaseline) {
+      try {
+        const swarmState = innerDocker(this.env, [
+          'info',
+          '--format',
+          '{{.Swarm.LocalNodeState}}',
+        ]);
+        if (swarmState === 'active') {
+          innerDocker(this.env, ['swarm', 'leave', '--force']);
+        }
+      } catch (error) {
+        errors.push(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      try {
+        const swarmNetworks = dockerLines(this.env, [
+          'network',
+          'ls',
+          '--no-trunc',
+          '--format',
+          '{{.ID}} {{.Name}}',
+        ]).flatMap((line) => {
+          const [id, name] = line.split(/\s+/, 2);
+          return id && name &&
+            !this.swarmNetworkBaseline?.has(id) &&
+            (name === 'ingress' || name === 'docker_gwbridge')
+            ? [id]
+            : [];
+        });
+        for (const networkId of swarmNetworks) {
+          try {
+            innerDocker(this.env, ['network', 'rm', networkId]);
+          } catch (error) {
+            errors.push(
+              error instanceof Error ? error.message : String(error),
+            );
+          }
+        }
+      } catch (error) {
+        errors.push(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      this.swarmNetworkBaseline = null;
     }
 
     const labelFilter = [

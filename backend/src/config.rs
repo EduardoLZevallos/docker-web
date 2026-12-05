@@ -48,15 +48,6 @@ pub struct Config {
     #[validate(custom(function = "validate_bind_address"))]
     pub bind_address: String,
 
-    #[validate(custom(function = "validate_log_level"))]
-    pub logging_level: String,
-
-    #[validate(custom(function = "validate_file_path"))]
-    pub log_file_path: String,
-
-    #[validate(custom(function = "validate_file_path"))]
-    pub metrics_log_file_path: String,
-
     #[validate(custom(function = "validate_theme"))]
     pub frontend_theme: String,
 
@@ -87,23 +78,6 @@ fn validate_bind_address(address: &str) -> Result<(), ValidationError> {
         ));
     }
 
-    Ok(())
-}
-
-fn validate_log_level(level: &str) -> Result<(), ValidationError> {
-    if level.is_empty() {
-        return Err(ValidationError::new("Log level cannot be empty"));
-    }
-    match level.to_lowercase().as_str() {
-        "debug" | "info" | "warn" | "error" => Ok(()),
-        _ => Err(ValidationError::new("Invalid log level")),
-    }
-}
-
-fn validate_file_path(path: &str) -> Result<(), ValidationError> {
-    if path.is_empty() {
-        return Err(ValidationError::new("File path cannot be empty"));
-    }
     Ok(())
 }
 
@@ -166,25 +140,5 @@ impl Config {
 
         info!("Configuration loaded and validated successfully");
         Ok(config)
-    }
-
-    pub fn with_defaults() -> Self {
-        Self {
-            discovery_interval: 30,
-            docker_socket_path: std::env::var("DOCKER_SOCKET_PATH")
-                .unwrap_or_else(|_| "/var/run/docker.sock".to_string()),
-            docker_timeout_seconds: std::env::var("DOCKER_TIMEOUT")
-                .ok()
-                .and_then(|t| t.parse().ok())
-                .unwrap_or(120),
-            bind_address: std::env::var("BIND_ADDRESS")
-                .unwrap_or_else(|_| "0.0.0.0:3000".to_string()),
-            logging_level: String::from("info"),
-            log_file_path: String::from("/var/log/docker-web.log"),
-            metrics_log_file_path: String::from("/var/log/docker-web-metrics.log"),
-            frontend_theme: String::from("light"),
-            demo_mode: false,
-            auth: None,
-        }
     }
 }
