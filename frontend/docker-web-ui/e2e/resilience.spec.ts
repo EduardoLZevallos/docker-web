@@ -118,11 +118,8 @@ test.describe('real Docker outage and recovery', () => {
       await expect(page.getByTestId('topology-graph-loading')).toHaveCount(0);
       await expect(page.getByTestId('demo-mode-notice')).toHaveCount(0);
       await expect(page.getByTestId('search-no-results')).toHaveCount(0);
-      await expect(page.getByTestId('count-total-containers')).toHaveText(
-        'Containers total: 0',
-      );
-      await expect(page.getByTestId('count-total-networks')).toHaveText(
-        'Networks total: 0',
+      await expect(page.getByTestId('topology-summary')).toHaveText(
+        '0 containers · 0 networks',
       );
       await expect(page.getByTestId('last-success-timestamp')).toContainText(
         'Never',
@@ -133,7 +130,7 @@ test.describe('real Docker outage and recovery', () => {
       await expect(page.getByTestId('network-list-empty')).toHaveText(
         'Waiting for topology data.',
       );
-      await expect(page.getByTestId('details-empty')).toBeVisible();
+      await expect(page.getByTestId('details-panel')).toHaveCount(0);
 
       const snapshot = await readGraphSnapshot(page);
       expect(snapshot).not.toBeNull();

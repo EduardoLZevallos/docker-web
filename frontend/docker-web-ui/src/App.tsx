@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DetailsPanel from './components/DetailsPanel';
 import GraphVisualization from './components/GraphVisualization';
 import SearchBar from './components/SearchBar';
-import SubnetOverlapPanel from './components/SubnetOverlapPanel';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
@@ -261,14 +260,6 @@ function App() {
     setPublishedOnly(false);
   }, []);
 
-  const handleSelectOverlapNetwork = useCallback((overlapNetworkId: string) => {
-    setQuery('');
-    setNetworkId('');
-    setPublishedOnly(false);
-    setSelection({ kind: 'network', id: overlapNetworkId });
-  }, []);
-
-  const intervalSeconds = normalizeDiscoveryInterval(config);
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
   const totalNetworks = display?.totalNetworks ?? topology?.networks.length ?? 0;
@@ -277,8 +268,6 @@ function App() {
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
   const hasAdvancedFilters = Boolean(networkId || publishedOnly);
-  const selectedNetwork =
-    topology?.networks.find((network) => network.id === networkId) ?? null;
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -298,10 +287,8 @@ function App() {
   const graphEmptyState = noMatches
     ? {
         testId: 'search-no-results',
-        title: 'No containers match',
-        description: hasAdvancedFilters
-          ? 'No containers match the current filters.'
-          : `No container name or raw status contains "${display?.query ?? ''}".`,
+        title: 'No matches',
+        description: 'Try a different search or clear the filters.',
       }
     : topology
       ? {
@@ -322,24 +309,11 @@ function App() {
             description: 'Connecting to /api/config and /api/topology.',
           };
 
-  const filterDescriptions: string[] = [];
-  if (selectedNetwork) {
-    filterDescriptions.push(
-      `network ${selectedNetwork.name || selectedNetwork.id} (${selectedNetwork.id})`,
-    );
-  }
-  if (publishedOnly) {
-    filterDescriptions.push('published host ports');
-  }
-  if (display?.query) {
-    filterDescriptions.push(`search "${display.query}"`);
-  }
-
-  const searchSummary = filtersActive
-    ? hasAdvancedFilters
-      ? `Showing ${visibleContainers} of ${totalContainers} containers and ${visibleNetworks} of ${totalNetworks} networks. Active filters: ${filterDescriptions.join(', ')}.`
-      : `Showing ${visibleContainers} of ${totalContainers} containers and ${visibleNetworks} of ${totalNetworks} networks. Search: "${display?.query ?? ''}".`
-    : `Showing all ${totalContainers} containers and ${totalNetworks} networks.`;
+  const containerTotal = `${totalContainers} ${totalContainers === 1 ? 'container' : 'containers'}`;
+  const networkTotal = `${totalNetworks} ${totalNetworks === 1 ? 'network' : 'networks'}`;
+  const topologySummary = filtersActive
+    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}`
+    : `${containerTotal} · ${networkTotal}`;
 
   return (
     <div
@@ -350,12 +324,8 @@ function App() {
       <header className="app-header">
         <div className="app-title-block">
           <h1>docker-web</h1>
-          <p className="app-subtitle">
-            Live container and network topology from the backend API.
-          </p>
         </div>
         <div className="header-controls">
-          <SearchBar value={query} onChange={setQuery} />
           <ThemeToggle
             isDarkMode={theme === 'dark'}
             onToggle={handleThemeToggle}
@@ -429,23 +399,18 @@ function App() {
         </div>
 
         <div className="filter-toolbar" data-testid="filter-toolbar">
+          <SearchBar value={query} onChange={setQuery} />
           <TopologyFilters
             networks={topology?.networks ?? []}
             networkId={networkId}
             publishedOnly={publishedOnly}
             publishedCount={publishedCount}
+            query={query}
             onChangeNetwork={setNetworkId}
             onChangePublishedOnly={setPublishedOnly}
             onReset={handleClearFilters}
           />
         </div>
-
-        <SubnetOverlapPanel
-          topology={topology}
-          selection={selection}
-          stale={Boolean(topologyError && topology)}
-          onSelectNetwork={handleSelectOverlapNetwork}
-        />
 
         <div className="workspace">
           <div className="graph-panel">
@@ -467,30 +432,24 @@ function App() {
               onSelect={handleSelect}
               emptyContainerMessage={emptyContainerMessage}
               emptyNetworkMessage={emptyNetworkMessage}
+              containerMatchReasons={display?.containerMatchReasons}
+              networkMatchReasons={display?.networkMatchReasons}
+              containerMatchBindings={display?.containerMatchBindings}
             />
-            <DetailsPanel topology={topology} selection={selection} />
+            {selection && (
+              <DetailsPanel
+                topology={topology}
+                selection={selection}
+                onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
+              />
+            )}
           </aside>
         </div>
 
         <footer className="status-bar">
-          <div className="status-counts">
-            <span data-testid="count-total-containers">
-              Containers total: {totalContainers}
-            </span>
-            <span data-testid="count-visible-containers">
-              Containers visible: {visibleContainers}
-            </span>
-            <span data-testid="count-total-networks">
-              Networks total: {totalNetworks}
-            </span>
-            <span data-testid="count-visible-networks">
-              Networks visible: {visibleNetworks}
-            </span>
-          </div>
-
           <div className="status-meta">
-            <span data-testid="search-summary" aria-live="polite">
-              {searchSummary}
+            <span data-testid="topology-summary" aria-live="polite">
+              {topologySummary}
             </span>
             <span data-testid="last-success-timestamp">
               Last successful update:{' '}
@@ -504,9 +463,6 @@ function App() {
               ) : (
                 'Never'
               )}
-            </span>
-            <span data-testid="refresh-interval">
-              Automatic refresh every {intervalSeconds} seconds
             </span>
             {isRefreshing && !isInitialLoad && (
               <span role="status" data-testid="refreshing-indicator">

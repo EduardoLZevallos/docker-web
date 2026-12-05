@@ -1,19 +1,13 @@
 import { expect, test } from './support/test';
 import { expectNoHorizontalOverflow, openApp } from './support/ui';
 
-test.describe('Docker-reported subnet overlap panel', () => {
-  test('finds_and_selects_overlapping_local_and_swarm_cidrs_from_docker', async ({
-    page,
-    docker,
-  }) => {
-    // GIVEN a private daemon with the same CIDR in Docker's local and global IPAM spaces
+test.describe('network subnet overlap details', () => {
+  test('shows_and_navigates_real_overlapping_local_and_swarm_cidrs', async ({ page, docker }) => {
+    // GIVEN an isolated daemon where Docker permits the same CIDR across local and swarm IPAM
     const subnet = '10.245.0.0/24';
     const local = await docker.createNetwork('overlap-local', { subnet });
     docker.initializeSwarm();
-    const global = await docker.createNetwork('overlap-global', {
-      driver: 'overlay',
-      subnet,
-    });
+    const global = await docker.createNetwork('overlap-global', { driver: 'overlay', subnet });
     const localInspect = docker.inspectNetwork(local.id);
     const globalInspect = docker.inspectNetwork(global.id);
     expect(localInspect.Scope).toBe('local');
@@ -21,71 +15,45 @@ test.describe('Docker-reported subnet overlap panel', () => {
     expect(localInspect.IPAM?.Config?.map((config) => config.Subnet)).toContain(subnet);
     expect(globalInspect.IPAM?.Config?.map((config) => config.Subnet)).toContain(subnet);
 
-    // WHEN the real backend reports the isolated daemon's topology
+    // WHEN the topology is loaded and a network is selected
     await openApp(page);
-    const panel = page.getByTestId('overlap-panel');
-    await expect(panel).toBeVisible();
-    await expect(panel).toHaveAttribute('data-finding-count', '1');
-    await expect(page.getByTestId('overlap-badge')).toHaveText('Overlap found');
-    await page.getByTestId('overlap-toggle').click();
+    await expect(page.getByTestId('overlap-panel')).toHaveCount(0);
+    await expect(page.getByTestId('details-network-overlaps')).toHaveCount(0);
+    const networkFilter = page.getByTestId('network-filter');
+    await networkFilter.selectOption(local.id);
+    await page.getByTestId(`node-select-network-${local.id}`).click();
 
-    // THEN the real CIDR pair is shown and selecting it clears filters and opens details
-    const finding = page.getByTestId('overlap-finding');
-    await expect(finding).toHaveAttribute('data-relation', 'equal');
-    await expect(finding).toContainText(local.name);
-    await expect(finding).toContainText(global.name);
-    await expect(finding).toContainText(subnet);
+    // THEN the affected network shows the counterpart and shared CIDR, with selection navigation
+    const overlap = page.getByTestId('details-network-overlaps');
+    await expect(overlap).toContainText(global.name);
+    await expect(overlap).toContainText(subnet);
+    await expect(overlap).toContainText('does not indicate a routing or reachability problem');
 
-    await page.getByTestId('search-input').fill('no-network-can-match-this');
-    await page.getByTestId('network-filter').selectOption(local.id);
-    await page.getByTestId('published-filter').check();
-    await finding.locator(`[data-network-id="${global.id}"]`).click();
-
-    await expect(page.getByTestId('search-input')).toHaveValue('');
-    await expect(page.getByTestId('network-filter')).toHaveValue('');
-    await expect(page.getByTestId('published-filter')).not.toBeChecked();
+    await overlap.getByRole('button', { name: global.name, exact: true }).click();
+    await expect(networkFilter).toHaveValue(local.id);
     await expect(page.getByTestId('details-network-id')).toHaveText(global.id);
-    await expect(page.getByTestId(`node-select-network-${global.id}`)).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
-  });
+    await expect(page.getByTestId(`node-select-network-${global.id}`)).toHaveAttribute('aria-pressed', 'true');
 
-  test('shows no false overlap findings for distinct adjacent real Docker CIDRs', async ({
-    page,
-    docker,
-  }) => {
-    await docker.createNetwork('overlap-alpha', {
-      subnets: ['10.42.0.0/24'],
-    });
-    await docker.createNetwork('overlap-beta', {
-      subnets: ['10.42.1.0/24'],
-    });
-
-    await openApp(page);
-
-    const panel = page.getByTestId('overlap-panel');
-    await expect(panel).toBeVisible();
-    await expect(panel).toHaveAttribute('data-finding-count', '0');
-    await expect(page.getByTestId('overlap-badge')).toHaveText('No overlaps');
-    await expect(page.getByTestId('overlap-summary')).toContainText(
-      'No overlapping Docker-reported CIDRs',
-    );
-
-    await page.getByTestId('overlap-toggle').click();
-    await expect(page.getByTestId('overlap-empty')).toBeVisible();
-    await expect(page.getByTestId('overlap-note')).toContainText(
-      'Adjacent CIDRs are not overlaps',
-    );
-    await expect(page.getByTestId('overlap-note')).toContainText(
-      'does not prove routing, reachability, or traffic',
-    );
-
+    // The selected network and graph remain usable on narrow screens.
     await page.setViewportSize({ width: 390, height: 844 });
     await expectNoHorizontalOverflow(page);
-    const panelBox = await panel.boundingBox();
-    expect(panelBox).not.toBeNull();
-    expect(panelBox!.width).toBeLessThanOrEqual(390);
     await expect(page.getByTestId('topology-graph')).toBeVisible();
+  });
+
+  test('shows_no_overlap_for_adjacent_real_docker_cidrs', async ({ page, docker }) => {
+    // GIVEN two networks with adjacent CIDRs reported by the isolated daemon
+    const alpha = await docker.createNetwork('overlap-alpha', { subnet: '10.42.0.0/24' });
+    const beta = await docker.createNetwork('overlap-beta', { subnet: '10.42.1.0/24' });
+
+    // WHEN the topology is loaded and the neighboring networks are inspected
+    await openApp(page);
+
+    // THEN each network reports its CIDR without showing overlap details
+    for (const [network, cidr] of [[alpha, '10.42.0.0/24'], [beta, '10.42.1.0/24']] as const) {
+      await page.getByTestId(`node-select-network-${network.id}`).click();
+      await expect(page.getByTestId('details-network-id')).toHaveText(network.id);
+      await expect(page.getByTestId('details-network-cidrs')).toContainText(cidr);
+      await expect(page.getByTestId('details-network-overlaps')).toHaveCount(0);
+    }
   });
 });

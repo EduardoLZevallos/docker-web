@@ -10,7 +10,7 @@ export type {
   TopologyEdge,
 } from './apiSchemas';
 
-import type { Topology } from './apiSchemas';
+import type { ContainerPort, Topology } from './apiSchemas';
 
 export type NodeKind = 'container' | 'network';
 
@@ -30,6 +30,9 @@ export interface DisplayTopology {
   totalNetworks: number;
   visibleContainers: number;
   visibleNetworks: number;
+  containerMatchReasons: Record<string, string[]>;
+  networkMatchReasons: Record<string, string[]>;
+  containerMatchBindings: Record<string, ContainerPort[]>;
 }
 
 export interface LastSuccess {

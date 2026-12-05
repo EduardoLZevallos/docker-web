@@ -384,12 +384,23 @@ export function filterExpectedTopology(
     return { nodes: topology.nodes, edges: topology.edges };
   }
 
+  const matchingNetworks = topology.networks.filter((network) =>
+    query && network.name.toLowerCase().includes(query) && (!networkId || network.id === networkId),
+  );
   const matchingContainers = topology.containers.filter((container) => {
-    if (
-      query &&
-      !container.name.toLowerCase().includes(query) &&
-      !container.status.toLowerCase().includes(query)
-    ) {
+    const queryMatch =
+      !query ||
+      container.name.toLowerCase().includes(query) ||
+      container.status.toLowerCase().includes(query);
+    const attachedToMatchedNetwork = matchingNetworks.some((network) =>
+      topology.edgePairs.some(
+        (edge) =>
+          edge.containerId === container.id &&
+          edge.networkId === network.id &&
+          edge.kind !== 'namespace_share',
+      ),
+    );
+    if (!queryMatch && !attachedToMatchedNetwork) {
       return false;
     }
     if (
@@ -414,9 +425,8 @@ export function filterExpectedTopology(
     edge.kind !== 'namespace_share' &&
     matchingIds.has(edge.containerId),
   );
-  const includedNetworks = new Set(
-    matchingEdges.map((edge) => edge.networkId),
-  );
+  const includedNetworks = new Set(matchingEdges.map((edge) => edge.networkId));
+  matchingNetworks.forEach((network) => includedNetworks.add(network.id));
   if (networkId && topology.networks.some((network) => network.id === networkId)) {
     includedNetworks.add(networkId);
   }

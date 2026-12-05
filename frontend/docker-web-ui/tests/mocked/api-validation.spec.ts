@@ -81,5 +81,5 @@ test('invalid_topology_refresh_preserves_graph_and_reports_invalid_field', async
     'topology.containers[0].ports[0].private',
   );
   await expect(page.getByTestId(`node-select-container-${CONTAINER_ID}`)).toBeVisible();
-  await expect(page.getByTestId('count-total-networks')).toHaveText('Networks total: 1');
+  await expect(page.getByTestId('topology-summary')).toHaveText('1 container · 1 network');
 });
