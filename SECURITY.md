@@ -18,6 +18,17 @@ all Linux capabilities dropped and no network access. It accepts a
 narrow Docker API allowlist, but access still reveals the complete inventory
 available to the daemon. Rootless Docker is not part of release qualification.
 
+The socket proxy permits only GET requests to the versioned and unversioned
+ping, container-list, and network-list paths. Ping and network-list requests
+accept no query parameters. Container-list requests accept no query or exactly
+`all=true&size=false` or `all=false&size=false`. Unknown paths return 403 and
+other methods return 405. A shared limiter covers every permitted request,
+including ping. Defaults are 10 requests per second with a burst of 20. Set
+`DOCKER_PROXY_RATE_PER_SECOND` and `DOCKER_PROXY_RATE_BURST` in the deployment
+environment or `.env` to positive integers of at most four digits. Saturated
+requests receive 429. The backend API returns a generic `Docker connection
+failed` error. Detailed daemon errors remain in server logs.
+
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities through GitHub's **Private vulnerability

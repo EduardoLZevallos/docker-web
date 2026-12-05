@@ -113,12 +113,37 @@ def verify_proxy(inner, proxy):
     require(ping == b"OK", f"unexpected proxy ping response: {ping!r}")
     containers = json.loads(curl("--fail", "http://localhost/containers/json").stdout)
     require(isinstance(containers, list), "proxy container inventory is not a list")
+    for path in ("/v1.44/_ping", "/containers/json?all=true&size=false",
+                 "/v1.44/containers/json?all=false&size=false", "/v1.44/networks"):
+        curl("--fail", f"http://localhost{path}")
+    for path in ("/containers/json?all=true&size=false&probe=1", "/containers/json?all=True&size=false",
+                 "/_ping?x=1", "/networks?x=1"):
+        code = curl_status(inner, proxy, "GET", path)
+        require(code == b"400", f"unexpected query status for {path}: {code!r}")
     for method, path, expected in (("GET", "/version", b"403"), ("POST", "/_ping", b"405")):
-        code = curl(
-            "-o", "/dev/null", "-w", "%{http_code}", "-X", method,
-            f"http://localhost{path}",
-        )
-        require(code.stdout == expected, f"unexpected status for {method} {path}: {code.stdout!r}")
+        code = curl_status(inner, proxy, method, path)
+        require(code == expected, f"unexpected status for {method} {path}: {code!r}")
+
+    # Each endpoint receives fewer than the burst allowance; together they exceed it.
+    batch_args = [
+        "exec", proxy, "curl", "--silent", "--show-error", "--parallel",
+        "--parallel-immediate", "--parallel-max", "36", "--unix-socket", PROXY_SOCKET,
+        "-w", "%{http_code}\\n",
+    ]
+    for path in ("/_ping", "/networks", "/containers/json"):
+        for _ in range(12):
+            batch_args.extend(("-o", "/dev/null", f"http://localhost{path}"))
+    outcomes = inner(*batch_args, capture=True).stdout.splitlines()
+    require(len(outcomes) == 36 and set(outcomes) == {b"200", b"429"},
+            f"shared proxy limiter did not produce success and 429: {outcomes}")
+
+
+def curl_status(inner, proxy, method, path):
+    return inner(
+        "exec", proxy, "curl", "--silent", "--show-error",
+        "--unix-socket", PROXY_SOCKET, "-o", "/dev/null", "-w", "%{http_code}",
+        "-X", method, f"http://localhost{path}", capture=True,
+    ).stdout
 
 
 def wait_for(check, attempts, error):
@@ -265,6 +290,10 @@ def smoke(mode, bundle, compose_file):
             container = container_id(compose, service)
             services[service] = verify_service(service, container, inner)
         verify_proxy(inner, container_id(compose, "docker-socket-proxy"))
+        wait_for(
+            lambda: curl(f"{WEB_URL}/api/topology", check=False).returncode == 0,
+            15, "topology did not recover after proxy rate limiting",
+        )
         compose("up", "-d", "--no-build", "--pull", "never", "--no-deps",
                 "--force-recreate", "docker-socket-proxy")
         proxy = container_id(compose, "docker-socket-proxy")
