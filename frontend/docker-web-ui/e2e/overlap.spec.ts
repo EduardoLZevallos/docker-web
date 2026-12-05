@@ -13,7 +13,10 @@ test.describe('network subnet overlap details', () => {
 
     // WHEN the topology is loaded and a network is selected
     await openApp(page);
+    await expect(page.getByTestId('overlap-panel')).toHaveCount(0);
     await expect(page.getByTestId('details-network-overlaps')).toHaveCount(0);
+    const networkFilter = page.getByTestId('network-filter');
+    await networkFilter.selectOption(local.id);
     await page.getByTestId(`node-select-network-${local.id}`).click();
 
     // THEN the affected network shows the counterpart and shared CIDR, with selection navigation
@@ -22,11 +25,12 @@ test.describe('network subnet overlap details', () => {
     await expect(overlap).toContainText(subnet);
     await expect(overlap).toContainText('does not indicate a routing or reachability problem');
 
-    await page.getByRole('button', { name: global.name }).click();
+    await overlap.getByRole('button', { name: global.name, exact: true }).click();
+    await expect(networkFilter).toHaveValue(local.id);
     await expect(page.getByTestId('details-network-id')).toHaveText(global.id);
     await expect(page.getByTestId(`node-select-network-${global.id}`)).toHaveAttribute('aria-pressed', 'true');
 
-    // WHEN another live snapshot contains only distinct adjacent CIDRs
+    // The selected network and graph remain usable on narrow screens.
     await page.setViewportSize({ width: 390, height: 844 });
     await expectNoHorizontalOverflow(page);
     await expect(page.getByTestId('topology-graph')).toBeVisible();
