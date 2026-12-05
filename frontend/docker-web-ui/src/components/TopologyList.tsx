@@ -1,5 +1,6 @@
 import type { Container, Network, NodeSelection } from '../types';
-import { sortContainers, sortNetworks, textOrDash } from '../utils/topology';
+import type { ContainerPort } from '../types';
+import { formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyList.css';
 
 interface TopologyListProps {
@@ -9,6 +10,9 @@ interface TopologyListProps {
   onSelect: (selection: NodeSelection) => void;
   emptyContainerMessage: string;
   emptyNetworkMessage: string;
+  containerMatchReasons?: Record<string, string[]>;
+  networkMatchReasons?: Record<string, string[]>;
+  containerMatchBindings?: Record<string, ContainerPort[]>;
 }
 
 function TopologyList({
@@ -18,6 +22,9 @@ function TopologyList({
   onSelect,
   emptyContainerMessage,
   emptyNetworkMessage,
+  containerMatchReasons = {},
+  networkMatchReasons = {},
+  containerMatchBindings = {},
 }: TopologyListProps) {
   const sortedContainers = sortContainers(containers);
   const sortedNetworks = sortNetworks(networks);
@@ -67,6 +74,16 @@ function TopologyList({
                     <span className="node-list-meta">
                       {textOrDash(container.state ?? container.status)}
                     </span>
+                    {(containerMatchReasons[container.id] ?? []).map((reason, index) => (
+                      <span className="node-list-meta match-evidence" key={`${reason}-${index}`} data-testid={`match-reason-${container.id}`}>
+                        {reason}
+                      </span>
+                    ))}
+                    {(containerMatchBindings[container.id] ?? []).map((port, index) => (
+                      <span className="node-list-meta match-evidence" key={`binding-${index}`} data-testid={`match-binding-${container.id}`}>
+                        {port.host_ip ? formatHostAddress(port.host_ip) : 'unknown'}:{port.public} → {name}:{port.private}/{port.protocol}
+                      </span>
+                    ))}
                   </button>
                 </li>
               );
@@ -105,6 +122,9 @@ function TopologyList({
                     data-node-id={network.id}
                   >
                     <span className="node-list-name">{name}</span>
+                    {(networkMatchReasons[network.id] ?? []).map((reason) => (
+                      <span className="node-list-meta match-evidence" key={reason}>{reason}</span>
+                    ))}
                     <span className="node-list-meta">
                       {textOrDash(network.driver)}
                       {network.subnet ? ` - ${network.subnet}` : ''}

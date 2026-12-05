@@ -1,5 +1,6 @@
 import { expect, test } from './support/test';
 import { filterExpectedTopology } from './support/fixtures';
+import { expectedContainer, expectedPortBindings } from './support/fixtures';
 import {
   expectGraph,
   expectNoSelection,
@@ -8,6 +9,44 @@ import {
 } from './support/ui';
 
 test.describe('container name and raw-status search', () => {
+  test('search_query_matches_network_ip_and_exact_current_host_port', async ({
+    page,
+    docker,
+  }) => {
+    // GIVEN a published container and an empty network in a real Docker fixture.
+    const network = await docker.createNetwork('search-direct-network');
+    const emptyNetwork = await docker.createNetwork('search-empty-network');
+    const container = await docker.createContainer('address-owner', {
+      networks: [network.name],
+      publishPort: 8181,
+    });
+    const expected = docker.expectedTopology();
+    const bindings = expectedPortBindings(expectedContainer(expected, container.id));
+    const hostPort = bindings.find((binding) => binding.public !== null)?.public;
+    const address = expectedContainer(expected, container.id).inspect.NetworkSettings?.Networks?.[network.name]?.IPAddress;
+    expect(hostPort).toBeDefined();
+    expect(address).toBeTruthy();
+    await openApp(page);
+    await expectGraph(page, expected);
+
+    // WHEN the query is an exact host port, THEN only its current owner appears with its binding.
+    await page.getByTestId('search-input').fill(String(hostPort));
+    await expectGraph(page, filterExpectedTopology(expected, String(hostPort)));
+    await expect(listButton(page, 'container', container.id)).toBeVisible();
+    await expect(page.getByTestId(`match-reason-${container.id}`).filter({ hasText: `Host port ${hostPort}` })).toBeVisible();
+    await expect(page.getByTestId(`match-binding-${container.id}`).first()).toContainText(`:${hostPort} → address-owner:`);
+
+    // WHEN the query is an attachment address, THEN its owner row names the attached network.
+    await page.getByTestId('search-input').fill(address as string);
+    await expectGraph(page, filterExpectedTopology(expected, address as string));
+    await expect(page.getByTestId(`match-reason-${container.id}`).filter({ hasText: `IP ${address} on ${network.name}` })).toBeVisible();
+
+    // WHEN the query is an empty network name, THEN the network remains discoverable without containers.
+    await page.getByTestId('search-input').fill(emptyNetwork.name);
+    await expectGraph(page, filterExpectedTopology(expected, emptyNetwork.name));
+    await expect(listButton(page, 'network', emptyNetwork.id)).toBeVisible();
+  });
+
   test('matches container names case-insensitively and restores the full graph when cleared', async ({
     page,
     docker,

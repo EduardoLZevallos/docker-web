@@ -93,6 +93,13 @@
   white-space: nowrap;
 }
 
+.node-list-meta.match-evidence {
+  flex-basis: 100%;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
 .list-empty {
   padding: 10px 12px;
   border: 1px dashed var(--border);

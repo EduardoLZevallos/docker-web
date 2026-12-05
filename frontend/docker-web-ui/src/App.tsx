@@ -293,7 +293,7 @@ function App() {
         title: 'No containers match',
         description: hasAdvancedFilters
           ? 'No containers match the current filters.'
-          : `No container name or raw status contains "${display?.query ?? ''}".`,
+      : `No container, network, address, or current host port matches "${display?.query ?? ''}".`,
       }
     : topology
       ? {
@@ -452,6 +452,9 @@ function App() {
               onSelect={handleSelect}
               emptyContainerMessage={emptyContainerMessage}
               emptyNetworkMessage={emptyNetworkMessage}
+              containerMatchReasons={display?.containerMatchReasons}
+              networkMatchReasons={display?.networkMatchReasons}
+              containerMatchBindings={display?.containerMatchBindings}
             />
             <DetailsPanel
               topology={topology}

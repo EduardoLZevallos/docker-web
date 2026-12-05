@@ -18,7 +18,7 @@ function SearchBar({ value, onChange }: SearchBarProps) {
   return (
     <div className="search-bar">
       <label className="sr-only" htmlFor="topology-search">
-        Search containers by name or status
+        Search containers, networks, IP addresses, or host ports
       </label>
       <div className="search-input-container">
         <input
@@ -26,7 +26,7 @@ function SearchBar({ value, onChange }: SearchBarProps) {
           type="search"
           value={value}
           onChange={handleInputChange}
-          placeholder="Search containers by name or status"
+          placeholder="Search containers, networks, IPs, or host ports"
           className="search-input"
           autoComplete="off"
           spellCheck={false}

@@ -87,6 +87,9 @@ export interface DisplayTopology {
   totalNetworks: number;
   visibleContainers: number;
   visibleNetworks: number;
+  containerMatchReasons: Record<string, string[]>;
+  networkMatchReasons: Record<string, string[]>;
+  containerMatchBindings: Record<string, ContainerPort[]>;
 }
 
 export interface LastSuccess {
