@@ -133,14 +133,18 @@ test.describe('topology search', () => {
     const pausedFiltered = filterExpectedTopology(expected, pausedQuery);
     await page.getByTestId('search-input').fill(pausedQuery);
     await expectGraph(page, pausedFiltered);
-    await expect(page.getByTestId('topology-summary')).toContainText('1 of 1 containers · 1 of 1 networks');
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `1 of ${expected.containers.length} containers · 1 of ${expected.networks.length} networks`,
+    );
     await expect(listButton(page, 'container', paused.id)).toBeVisible();
 
     const exitedQuery = 'EXITED (7)';
     const exitedFiltered = filterExpectedTopology(expected, exitedQuery);
     await page.getByTestId('search-input').fill(exitedQuery);
     await expectGraph(page, exitedFiltered);
-    await expect(page.getByTestId('topology-summary')).toContainText('1 of 1 containers · 0 of 1 networks');
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `1 of ${expected.containers.length} containers · 0 of ${expected.networks.length} networks`,
+    );
     await expect(listButton(page, 'container', exited.id)).toBeVisible();
     await expect(page.getByTestId('network-list-empty')).toBeVisible();
 
@@ -173,7 +177,9 @@ test.describe('topology search', () => {
     await expect(page.getByTestId('container-list-empty')).toBeVisible();
     await expect(page.getByTestId('network-list-empty')).toBeVisible();
     await expect(page.getByTestId('details-panel')).toHaveCount(0);
-    await expect(page.getByTestId('topology-summary')).toContainText('0 of 1 containers · 0 of 1 networks');
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `0 of 1 container · 0 of ${expected.networks.length} networks`,
+    );
     await expectGraph(page, { nodes: [], edges: [] });
     await expectNoSelection(page);
 
@@ -183,7 +189,7 @@ test.describe('topology search', () => {
     await expectGraph(page, expected);
     await expect(page.getByTestId('details-panel')).toHaveCount(0);
     await expect(page.getByTestId('topology-summary')).toHaveText(
-      `${expected.containers.length} containers · ${expected.networks.length} networks`,
+      `1 container · ${expected.networks.length} networks`,
     );
   });
 });

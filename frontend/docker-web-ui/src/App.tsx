@@ -309,9 +309,11 @@ function App() {
             description: 'Connecting to /api/config and /api/topology.',
           };
 
+  const containerTotal = `${totalContainers} ${totalContainers === 1 ? 'container' : 'containers'}`;
+  const networkTotal = `${totalNetworks} ${totalNetworks === 1 ? 'network' : 'networks'}`;
   const topologySummary = filtersActive
-    ? `${visibleContainers} of ${totalContainers} containers · ${visibleNetworks} of ${totalNetworks} networks`
-    : `${totalContainers} containers · ${totalNetworks} networks`;
+    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}`
+    : `${containerTotal} · ${networkTotal}`;
 
   return (
     <div

@@ -161,7 +161,9 @@ test.describe('real Docker mutations and refresh behavior', () => {
     const initial = docker.expectedTopology();
     await openApp(page);
     await expectGraph(page, initial);
-    await expect(page.getByTestId('topology-summary')).toHaveText('1 containers · 1 networks');
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `1 container · ${initial.networks.length} networks`,
+    );
 
     const before = await page
       .getByTestId('last-success-timestamp')
