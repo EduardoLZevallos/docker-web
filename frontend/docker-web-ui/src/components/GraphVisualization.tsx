@@ -890,7 +890,8 @@ function GraphVisualization({
             identity, traffic, or reachability.
           </p>
           <p className="graph-controls-help" id="graph-controls-help">
-            Scroll to zoom · Drag to pan
+            Click a container or network to select it · Scroll to zoom · Drag
+            to pan
           </p>
         </div>
         <div className="graph-header-actions">

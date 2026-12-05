@@ -92,7 +92,7 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
 
 .notice-stack {
@@ -190,9 +190,9 @@
 
 .workspace {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(320px, 410px);
-  align-items: start;
-  gap: 18px;
+  grid-template-columns: minmax(0, 1fr) minmax(290px, 350px);
+  align-items: stretch;
+  gap: 0;
   flex: 1;
   min-height: 0;
 }
@@ -204,22 +204,22 @@
 .sidebar {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
   min-width: 0;
+  padding-left: 16px;
+  margin-left: 16px;
+  border-left: 1px solid var(--border);
 }
 
 .status-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 18px;
+  gap: 12px;
   flex-wrap: wrap;
-  padding: 14px 18px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--panel-bg);
-  box-shadow: var(--shadow);
-  font-size: 0.84rem;
+  padding: 10px 2px 0;
+  border-top: 1px solid var(--border);
+  font-size: 0.78rem;
 }
 
 .status-counts {
@@ -237,7 +237,7 @@
   gap: 6px 18px;
   flex-wrap: wrap;
   flex: 1;
-  justify-content: center;
+  justify-content: flex-start;
   color: var(--text-subtle);
 }
 
@@ -245,6 +245,11 @@
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+.status-bar .refresh-button {
+  padding: 6px 11px;
+  font-size: 0.78rem;
 }
 
 .mono {
@@ -255,12 +260,16 @@
 @media (max-width: 1120px) {
   .workspace {
     grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
   }
 
   .sidebar {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     align-items: start;
+    margin-left: 0;
+    padding-left: 0;
+    border-left: 0;
   }
 }
 
