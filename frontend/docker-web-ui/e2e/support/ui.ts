@@ -10,6 +10,10 @@ export interface GraphNodeSnapshot {
   rawId: string;
   kind: 'container' | 'network';
   label: string;
+  group: string;
+  systemNetwork: boolean;
+  shape: string;
+  borderStyle: string;
   renderedPosition: { x: number; y: number };
   modelPosition: { x: number; y: number };
   renderedBounds: { x1: number; y1: number; x2: number; y2: number };
@@ -25,6 +29,10 @@ export interface GraphEdgeSnapshot {
   rawTargetId: string;
   sourceInternalId: string;
   targetInternalId: string;
+  kind: string;
+  label: string;
+  lineStyle: string;
+  targetArrowShape: string;
 }
 
 export interface GraphSnapshot {
@@ -38,6 +46,7 @@ export interface GraphSnapshot {
   highlightedNodeRawIds: string[];
   highlightedNodeInternalIds: string[];
   highlightedEdgeInternalIds: string[];
+  focusedEdgeInternalIds: string[];
   zoom: number;
   pan: { x: number; y: number };
   canvas: { width: number; height: number };

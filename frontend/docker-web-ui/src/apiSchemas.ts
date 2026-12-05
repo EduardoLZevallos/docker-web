@@ -51,6 +51,7 @@ const containerSchema = v.object({
   image: v.string(),
   status: v.string(),
   state: optionalNullableString,
+  network_mode: v.optional(nullableString),
   created: v.pipe(v.number(), v.finite()),
   ports: v.array(containerPortSchema),
   networks: containerNetworksSchema,
@@ -75,6 +76,7 @@ const networkSchema = v.object({
 const topologyEdgeSchema = v.object({
   source: v.string(),
   target: v.string(),
+  kind: v.optional(v.picklist(['membership', 'namespace_share'])),
 });
 
 export const topologySchema = v.object({

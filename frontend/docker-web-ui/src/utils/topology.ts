@@ -65,8 +65,9 @@ export function containerIsMemberOfNetwork(
 ): boolean {
   return topology.edges.some(
     (edge) =>
-      (edge.source === containerId && edge.target === networkId) ||
-      (edge.source === networkId && edge.target === containerId),
+      (edge.kind === undefined || edge.kind === 'membership') &&
+      ((edge.source === containerId && edge.target === networkId) ||
+        (edge.source === networkId && edge.target === containerId)),
   );
 }
 
@@ -213,6 +214,7 @@ export function filterTopology(
   const connectedNetworkIds = new Set<string>();
 
   for (const edge of topology.edges) {
+    if (edge.kind === 'namespace_share') continue;
     if (
       matchedContainerIds.has(edge.source) &&
       allNetworkIds.has(edge.target)
@@ -280,6 +282,7 @@ export function getNetworkMembersWithAttachments(
   const memberIds = new Set<string>();
 
   for (const edge of topology.edges) {
+    if (edge.kind === 'namespace_share') continue;
     if (edge.source === networkId) {
       const container = containersById.get(edge.target);
       if (container) {

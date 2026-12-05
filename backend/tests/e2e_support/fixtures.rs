@@ -236,6 +236,7 @@ pub fn edge_set(body: &Value) -> BTreeSet<(String, String)> {
         .as_array()
         .unwrap_or_else(|| panic!("topology edges must be an array: {body}"))
         .iter()
+        .filter(|edge| edge["kind"] == "membership" || edge["kind"].is_null())
         .map(|edge| {
             (
                 edge["source"].as_str().unwrap().to_owned(),
