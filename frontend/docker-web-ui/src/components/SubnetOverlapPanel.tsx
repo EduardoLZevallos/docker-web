@@ -29,8 +29,6 @@ function relationLabel(relation: OverlapRelation): string {
       return 'left CIDR contains right CIDR';
     case 'contained-by':
       return 'right CIDR contains left CIDR';
-    case 'overlap':
-      return 'overlapping CIDRs';
   }
 }
 

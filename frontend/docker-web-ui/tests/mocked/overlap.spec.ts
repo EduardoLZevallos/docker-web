@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { Topology } from '../../src/types';
 
 const NETWORK_A_ID = 'a'.repeat(64);
 const NETWORK_B_ID = 'b'.repeat(64);
@@ -6,7 +7,7 @@ const NETWORK_INVALID_ID = 'c'.repeat(64);
 const CONTAINER_A_ID = '1'.repeat(64);
 const CONTAINER_B_ID = '2'.repeat(64);
 
-const topology = {
+const topology: Topology = {
   containers: [
     {
       id: CONTAINER_A_ID,
@@ -89,7 +90,7 @@ const topology = {
 
 async function mockApi(
   page: Page,
-  options: { failTopologyAfter?: number } = {},
+  options: { failTopologyAfter?: number; topologyPayload?: typeof topology } = {},
 ): Promise<void> {
   let topologyRequests = 0;
   await page.route('**/api/**', async (route) => {
@@ -122,7 +123,7 @@ async function mockApi(
       await route.fulfill({
         status: 200,
         contentType: 'application/json',
-        body: JSON.stringify(topology),
+        body: JSON.stringify(options.topologyPayload ?? topology),
       });
       return;
     }
@@ -130,7 +131,32 @@ async function mockApi(
   });
 }
 
-test.describe('mocked API only: impossible Docker subnet overlap', () => {
+test.describe('mocked API only: overlapping local subnets and invalid IPAM data', () => {
+  test('classify_host_binding_expanded_ipv6_returns_wildcard_and_loopback', async ({ page }) => {
+    // GIVEN a real app receiving Docker-shaped host addresses through its HTTP API
+    const payload = structuredClone(topology);
+    payload.containers[0].ports = [
+      { private: 8080, public: 18080, protocol: 'tcp', host_ip: '0::' },
+      { private: 8081, public: 18081, protocol: 'tcp', host_ip: '0::1' },
+      {
+        private: 8082,
+        public: 18082,
+        protocol: 'tcp',
+        host_ip: '::ffff:7f00:1',
+      },
+    ];
+    await mockApi(page, { topologyPayload: payload });
+
+    // WHEN the container's published bindings are viewed
+    await page.goto('/');
+    await page.getByTestId(`node-select-container-${CONTAINER_A_ID}`).click();
+
+    // THEN exact unspecified IPv6 is wildcard and both loopback forms are local
+    const ports = page.getByTestId('details-container-ports');
+    await expect(ports.locator('[data-testid="details-container-port-0"]')).toContainText('wildcard');
+    await expect(ports.locator('[data-testid="details-container-port-1"]')).toContainText('loopback');
+    await expect(ports.locator('[data-testid="details-container-port-2"]')).toContainText('loopback');
+  });
 
   test('labels the mock, shows overlap coverage, and clears filters when a finding selects either network', async ({
     page,

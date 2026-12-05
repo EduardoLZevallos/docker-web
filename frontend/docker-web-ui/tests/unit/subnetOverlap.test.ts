@@ -51,9 +51,23 @@ test('compareCidrs_supports_compressed_and_embedded_ipv6_without_mixing_families
   assert.equal(mapped.family, 'ipv6');
   assert.equal(formatCidr(mapped), '::ffff:192.0.2.0/120');
 
+  const ipv4Compatible = parseCidr('::192.0.2.1/120');
+  assert.ok(ipv4Compatible);
+  assert.equal(formatCidr(ipv4Compatible), '::c000:200/120');
+  const allZeroCompatible = parseCidr('::0.0.0.0/96');
+  assert.ok(allZeroCompatible);
+  assert.equal(formatCidr(allZeroCompatible), '::/96');
+
   const compressed = parseCidr('2001:0db8:0000:0000:0000:0000:0000:0001/64');
   assert.ok(compressed);
   assert.equal(formatCidr(compressed), '2001:db8::/64');
+
+  const paddedBracketed = parseCidr('[ 2001:db8:: ]/64');
+  assert.ok(paddedBracketed);
+  assert.equal(formatCidr(paddedBracketed), '2001:db8::/64');
+  const paddedZone = parseCidr('fe80::1 %eth0/64');
+  assert.ok(paddedZone);
+  assert.equal(formatCidr(paddedZone), 'fe80::/64');
 });
 
 test('parseCidr_normalizes_brackets_zones_and_host_bits_and_rejects_invalid_values', () => {
@@ -68,6 +82,10 @@ test('parseCidr_normalizes_brackets_zones_and_host_bits_and_rejects_invalid_valu
   const hostBits = parseCidr('10.0.0.99/24');
   assert.ok(hostBits);
   assert.equal(formatCidr(hostBits), '10.0.0.0/24');
+
+  const leadingZeroIpv4 = parseCidr('010.000.000.001/32');
+  assert.ok(leadingZeroIpv4);
+  assert.equal(formatCidr(leadingZeroIpv4), '10.0.0.1/32');
 
   for (const invalid of [
     '',

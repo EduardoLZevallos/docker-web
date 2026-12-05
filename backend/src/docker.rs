@@ -13,10 +13,6 @@ pub enum DockerError {
     /// The Docker daemon is unreachable or the connection was lost.
     #[error("Failed to connect to Docker daemon: {0}")]
     ConnectionError(#[from] bollard::errors::Error),
-
-    /// An operation on a specific container or network failed.
-    #[error("Container operation failed: {0}")]
-    ContainerError(String),
 }
 
 /// Client for querying the local Docker daemon via its Unix socket.
@@ -60,18 +56,9 @@ impl DockerClient {
         Ok(())
     }
 
-    /// List all running containers with their ports and network attachments.
-    pub async fn list_running_containers(&self) -> Result<Vec<ContainerInfo>, DockerError> {
-        self.list_containers_with_all(false).await
-    }
-
     /// List all containers, including inactive ones, with their ports and network attachments.
     pub async fn list_containers(&self) -> Result<Vec<ContainerInfo>, DockerError> {
-        self.list_containers_with_all(true).await
-    }
-
-    async fn list_containers_with_all(&self, all: bool) -> Result<Vec<ContainerInfo>, DockerError> {
-        let options = Some(ListContainersOptionsBuilder::new().all(all).build());
+        let options = Some(ListContainersOptionsBuilder::new().all(true).build());
 
         let containers = self.client.list_containers(options).await?;
 
