@@ -8,8 +8,12 @@ test.describe('network subnet overlap details', () => {
     const local = await docker.createNetwork('overlap-local', { subnet });
     docker.initializeSwarm();
     const global = await docker.createNetwork('overlap-global', { driver: 'overlay', subnet });
-    expect(docker.inspectNetwork(local.id).Scope).toBe('local');
-    expect(docker.inspectNetwork(global.id).Scope).toBe('swarm');
+    const localInspect = docker.inspectNetwork(local.id);
+    const globalInspect = docker.inspectNetwork(global.id);
+    expect(localInspect.Scope).toBe('local');
+    expect(globalInspect.Scope).toBe('swarm');
+    expect(localInspect.IPAM?.Config?.map((config) => config.Subnet)).toContain(subnet);
+    expect(globalInspect.IPAM?.Config?.map((config) => config.Subnet)).toContain(subnet);
 
     // WHEN the topology is loaded and a network is selected
     await openApp(page);
@@ -34,5 +38,22 @@ test.describe('network subnet overlap details', () => {
     await page.setViewportSize({ width: 390, height: 844 });
     await expectNoHorizontalOverflow(page);
     await expect(page.getByTestId('topology-graph')).toBeVisible();
+  });
+
+  test('shows_no_overlap_for_adjacent_real_docker_cidrs', async ({ page, docker }) => {
+    // GIVEN two networks with adjacent CIDRs reported by the isolated daemon
+    const alpha = await docker.createNetwork('overlap-alpha', { subnet: '10.42.0.0/24' });
+    const beta = await docker.createNetwork('overlap-beta', { subnet: '10.42.1.0/24' });
+
+    // WHEN the topology is loaded and the neighboring networks are inspected
+    await openApp(page);
+
+    // THEN each network reports its CIDR without showing overlap details
+    for (const [network, cidr] of [[alpha, '10.42.0.0/24'], [beta, '10.42.1.0/24']] as const) {
+      await page.getByTestId(`node-select-network-${network.id}`).click();
+      await expect(page.getByTestId('details-network-id')).toHaveText(network.id);
+      await expect(page.getByTestId('details-network-cidrs')).toContainText(cidr);
+      await expect(page.getByTestId('details-network-overlaps')).toHaveCount(0);
+    }
   });
 });

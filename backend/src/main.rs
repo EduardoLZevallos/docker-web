@@ -1,7 +1,43 @@
+use std::{future::Future, io};
+
 use actix_cors::Cors;
 use actix_web::{App, HttpServer, http, middleware::Logger, web};
 use docker_web::{api, config::Config, docker::DockerClient};
 use log::info;
+
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+
+    Ok(async move {
+        tokio::select! {
+            _ = sigterm.recv() => info!("SIGTERM received; draining HTTP requests..."),
+            _ = sigint.recv() => info!("SIGINT received; draining HTTP requests..."),
+        }
+    })
+}
+
+#[cfg(windows)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send> {
+    let mut ctrl_c = tokio::signal::windows::ctrl_c()?;
+    Ok(async move {
+        ctrl_c.recv().await;
+        info!("Ctrl-C received; draining HTTP requests...");
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send> {
+    Ok(async move {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => info!("Ctrl-C received; draining HTTP requests..."),
+            Err(error) => log::error!("Ctrl-C listener failed: {error}"),
+        }
+    })
+}
 
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
@@ -28,6 +64,8 @@ async fn main() -> std::io::Result<()> {
 
     let bind_address = config.bind_address.clone();
     info!("Starting server on {}", bind_address);
+    let shutdown_signal = shutdown_signal()?;
+    // This custom hook handles SIGTERM and SIGINT; SIGQUIT remains OS-default.
     let server = HttpServer::new(move || {
         let cors = Cors::default()
             .allowed_origin("http://localhost:5173")
@@ -43,36 +81,9 @@ async fn main() -> std::io::Result<()> {
             .wrap(Logger::default())
             .service(web::scope("/api").configure(api::configure_routes))
     })
+    .shutdown_signal(shutdown_signal)
     .bind(&bind_address)?
     .run();
-
-    let server_handle = server.handle();
-
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to register SIGTERM handler");
-
-        #[cfg(unix)]
-        {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("SIGINT received, stopping server gracefully...");
-                }
-                _ = sigterm.recv() => {
-                    info!("SIGTERM received, stopping server gracefully...");
-                }
-            }
-        }
-
-        #[cfg(not(unix))]
-        {
-            tokio::signal::ctrl_c().await.ok();
-            info!("Shutdown signal received, stopping server gracefully...");
-        }
-
-        server_handle.stop(true).await;
-    });
 
     server.await
 }

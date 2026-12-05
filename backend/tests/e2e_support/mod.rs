@@ -33,6 +33,7 @@ pub mod browser;
 pub mod fixtures;
 pub mod lifecycle;
 pub mod resilience;
+pub mod shutdown;
 pub mod topology;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -251,7 +252,7 @@ impl E2eHarness {
             .map_err(|e| format!("create DinD data volume {dind_volume_name}: {e}"))?;
         let mut startup_guard = StartupGuard::new(run_id.clone(), dind_volume_name.clone());
 
-        let dind_script = root.join("backend/tests/e2e_assets/dind-entrypoint.sh");
+        let dind_script = root.join("backend/tests/e2e_assets/dind_entrypoint.sh");
         let dind_image = GenericImage::new("docker", "26.1.4-dind")
             .with_entrypoint("/bin/sh")
             .with_mount(Mount::bind_mount(
@@ -460,6 +461,15 @@ impl E2eHarness {
 
     /// Performs a real HTTP GET and decodes the JSON body on every status code.
     pub async fn get(&self, path: &str) -> (StatusCode, Value) {
+        let (status, _, body) = self.get_with_headers(path).await;
+        (status, body)
+    }
+
+    /// Performs a real HTTP GET and returns response headers with the decoded JSON body.
+    pub async fn get_with_headers(
+        &self,
+        path: &str,
+    ) -> (StatusCode, reqwest::header::HeaderMap, Value) {
         let response = self
             .http
             .get(format!("{}{}", self.base_url, path))
@@ -467,6 +477,7 @@ impl E2eHarness {
             .await
             .expect("backend HTTP GET failed");
         let status = response.status();
+        let headers = response.headers().clone();
         let text = response
             .text()
             .await
@@ -476,7 +487,7 @@ impl E2eHarness {
         let body = serde_json::from_str(&text).unwrap_or_else(|error| {
             panic!("backend response was not JSON for {path} ({status}): {error}; body={text}")
         });
-        (status, body)
+        (status, headers, body)
     }
 
     /// Labels to apply to all inner fixture networks and containers.
@@ -540,6 +551,39 @@ impl E2eHarness {
             .state
             .unwrap_or_default();
         assert_ne!(state.paused, Some(true), "DinD must be unpaused");
+    }
+
+    /// Sends a Unix shutdown signal to this harness's backend container only.
+    pub async fn signal_backend(&self, signal: &str) {
+        let backend = self.backend.as_ref().expect("backend fixture exists");
+        self.outer_docker
+            .kill_container(
+                backend.id(),
+                Some(bollard::container::KillContainerOptions { signal }),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("send {signal} to isolated backend: {error}"));
+    }
+
+    /// Waits for this harness's backend container to exit and returns its code.
+    pub async fn wait_backend_exit(&self, timeout: Duration) -> i64 {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let backend = self.backend.as_ref().expect("backend fixture exists");
+                let inspect = self
+                    .outer_docker
+                    .inspect_container(backend.id(), None::<InspectContainerOptions>)
+                    .await
+                    .expect("inspect isolated backend state");
+                let state = inspect.state.unwrap_or_default();
+                if state.running == Some(false) {
+                    return state.exit_code.unwrap_or(-1);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("isolated backend must exit within the shutdown timeout")
     }
 
     pub async fn stop_dind(&self) {

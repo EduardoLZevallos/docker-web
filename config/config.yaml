@@ -10,11 +10,6 @@ docker_timeout_seconds: 120
 # Server settings
 bind_address: "0.0.0.0:3000"
 
-# Logging configuration
-logging_level: "info"
-log_file_path: "/var/log/docker-web.log"
-metrics_log_file_path: "/var/log/docker-web-metrics.log"
-
 # Frontend settings
 frontend_theme: "light"
 demo_mode: false

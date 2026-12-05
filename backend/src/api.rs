@@ -97,21 +97,12 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
 }
 
 fn docker_error_response(err: &DockerError) -> HttpResponse {
-    let status = match err {
-        DockerError::ConnectionError(_) => actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
-        DockerError::ContainerError(_) => actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    let error_type = if matches!(err, DockerError::ConnectionError(_)) {
-        "Docker connection failed"
-    } else {
-        "Container operation failed"
-    };
     let error_resp = serde_json::json!({
-        "error": error_type,
+        "error": "Docker connection failed",
         "message": err.to_string(),
         "timestamp": timestamp_now()
     });
-    HttpResponse::build(status)
+    HttpResponse::ServiceUnavailable()
         .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
         .json(error_resp)
 }

@@ -7,6 +7,8 @@ import type {
   Network,
   Topology,
 } from '../types';
+import ipaddr from 'ipaddr.js';
+import { parseIpAddress, stripIpAddressBrackets } from './ipAddress.ts';
 
 export type HostBindingKind = 'unknown' | 'wildcard' | 'loopback' | 'specific';
 
@@ -19,7 +21,6 @@ export interface HostBindingClassification {
 export interface NetworkMember {
   container: Container;
   endpoint: ContainerNetworkEndpoint | null;
-  endpointName: string | null;
 }
 
 export interface ContainerNetworkAttachment {
@@ -70,43 +71,13 @@ export function containerIsMemberOfNetwork(
   );
 }
 
-function stripAddressBrackets(value: string): string {
-  if (value.startsWith('[') && value.endsWith(']')) {
-    return value.slice(1, -1);
-  }
-  return value;
-}
-
-function stripZone(value: string): string {
-  const zoneIndex = value.indexOf('%');
-  return zoneIndex >= 0 ? value.slice(0, zoneIndex) : value;
-}
-
-function parseIpv4(value: string): number[] | null {
-  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
-  if (!match) {
-    return null;
-  }
-  const octets = match.slice(1).map(Number);
-  return octets.every((octet) => octet >= 0 && octet <= 255) ? octets : null;
-}
-
-function isZeroIpv6(value: string): boolean {
-  return value === '::' || /^0*:0*:0*:0*:0*:0*:0*:0*$/.test(value);
-}
-
-function isIpv6Loopback(value: string): boolean {
-  if (value === '::1') {
-    return true;
-  }
-  return /^0*:0*:0*:0*:0*:0*:0*:0*1$/.test(value);
-}
-
-function classifyIpv4(octets: number[]): HostBindingKind | null {
-  if (octets.every((octet) => octet === 0)) {
+function classifyIpv4(
+  address: import('ipaddr.js').IPv4,
+): HostBindingKind | null {
+  if (address.octets.every((octet) => octet === 0)) {
     return 'wildcard';
   }
-  if (octets[0] === 127) {
+  if (address.range() === 'loopback') {
     return 'loopback';
   }
   return null;
@@ -120,31 +91,30 @@ export function classifyHostBinding(
     return { kind: 'unknown', address: null, label: 'host IP unknown' };
   }
 
-  const address = stripZone(stripAddressBrackets(raw)).toLowerCase();
-  const ipv4 = parseIpv4(address);
-  if (ipv4) {
-    const kind = classifyIpv4(ipv4) ?? 'specific';
-    return { kind, address: raw, label: hostBindingKindLabel(kind) };
+  const parsed = parseIpAddress(raw);
+  if (!parsed) {
+    return {
+      kind: 'specific',
+      address: raw,
+      label: hostBindingKindLabel('specific'),
+    };
   }
 
-  if (address.startsWith('::ffff:')) {
-    const mapped = parseIpv4(address.slice('::ffff:'.length));
-    if (mapped) {
-      const kind = classifyIpv4(mapped) ?? 'specific';
-      return { kind, address: raw, label: hostBindingKindLabel(kind) };
+  let kind: HostBindingKind | null = null;
+  if (parsed instanceof ipaddr.IPv4) {
+    kind = classifyIpv4(parsed);
+  } else if (parsed.isIPv4MappedAddress()) {
+    kind = classifyIpv4(parsed.toIPv4Address());
+  } else {
+    const bytes = parsed.toByteArray();
+    if (bytes.every((byte) => byte === 0)) {
+      kind = 'wildcard';
+    } else if (parsed.range() === 'loopback') {
+      kind = 'loopback';
     }
   }
-
-  if (address.includes(':')) {
-    if (isZeroIpv6(address)) {
-      return { kind: 'wildcard', address: raw, label: hostBindingKindLabel('wildcard') };
-    }
-    if (isIpv6Loopback(address)) {
-      return { kind: 'loopback', address: raw, label: hostBindingKindLabel('loopback') };
-    }
-  }
-
-  return { kind: 'specific', address: raw, label: hostBindingKindLabel('specific') };
+  kind ??= 'specific';
+  return { kind, address: raw, label: hostBindingKindLabel(kind) };
 }
 
 export function hostBindingKindLabel(kind: HostBindingKind): string {
@@ -165,7 +135,7 @@ export function formatHostAddress(hostIp: string | null | undefined): string {
   if (!raw) {
     return 'unknown';
   }
-  const unwrapped = stripAddressBrackets(raw);
+  const unwrapped = stripIpAddressBrackets(raw);
   return unwrapped.includes(':') && !unwrapped.includes('/')
     ? `[${unwrapped}]`
     : unwrapped;
@@ -348,15 +318,6 @@ export function filterTopology(
   };
 }
 
-export function getNetworkMembers(
-  topology: Topology,
-  networkId: string,
-): Container[] {
-  return getNetworkMembersWithAttachments(topology, networkId).map(
-    (member) => member.container,
-  );
-}
-
 export function getNetworkMembersWithAttachments(
   topology: Topology,
   networkId: string,
@@ -402,7 +363,6 @@ export function getNetworkMembersWithAttachments(
       return {
         container,
         endpoint: endpointEntry ? endpointEntry[1] : null,
-        endpointName: endpointEntry ? endpointEntry[0] : null,
       };
     });
 }
