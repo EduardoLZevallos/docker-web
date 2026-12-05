@@ -1,10 +1,6 @@
 .details-panel {
   min-width: 0;
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: var(--panel-bg);
-  box-shadow: var(--shadow);
+  padding: 0;
 }
 
 .details-panel > h2 {
@@ -145,6 +141,8 @@
   overflow-wrap: anywhere;
 }
 .details-link-button {
+  display: inline-block;
+  max-width: 100%;
   border: 0;
   padding: 0;
   color: var(--accent-color, #2563eb);
@@ -152,6 +150,14 @@
   font: inherit;
   text-decoration: underline;
   cursor: pointer;
+  overflow-wrap: anywhere;
+  text-align: left;
+  white-space: normal;
+}
+
+[data-testid='details-network-overlaps'] > ul > li {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .details-link-button:focus-visible {

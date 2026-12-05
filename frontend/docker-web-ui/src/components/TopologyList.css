@@ -1,10 +1,6 @@
 .topology-list {
   min-width: 0;
-  padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  background: var(--panel-bg);
-  box-shadow: var(--shadow);
+  padding: 0;
 }
 
 .topology-list > h2 {
@@ -42,7 +38,7 @@
 .node-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 0;
   max-height: 240px;
   overflow: auto;
   padding-right: 2px;
@@ -52,52 +48,65 @@
   width: 100%;
   display: flex;
   align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 9px 11px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
-  background: var(--panel-muted);
+  justify-content: flex-start;
+  gap: 3px 10px;
+  padding: 9px 4px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
   color: var(--text);
   text-align: left;
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .node-list-button:hover {
-  border-color: var(--accent);
-  background: var(--panel-bg);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 .node-list-button.is-selected {
-  border-color: var(--accent);
+  border-color: var(--border);
   background: color-mix(in srgb, var(--accent) 12%, var(--panel-bg));
-  box-shadow: inset 4px 0 0 var(--accent);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.node-list-button:focus-visible {
+  position: relative;
+  z-index: 1;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .node-list-name {
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1 1 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
   font-size: 0.86rem;
   font-weight: 650;
 }
 
 .node-list-meta {
-  flex: 0 0 auto;
-  max-width: 48%;
-  overflow: hidden;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   color: var(--text-subtle);
   font-size: 0.72rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .node-list-meta.match-evidence {
-  flex-basis: 100%;
+  flex: 1 0 100%;
   max-width: 100%;
   overflow-wrap: anywhere;
   white-space: normal;
+}
+
+.node-list-meta.network-summary {
+  flex-basis: 100%;
+  color: var(--text-muted);
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
 }
 
 .list-empty {
@@ -117,13 +126,4 @@
 
 .node-list-button {
   flex-wrap: wrap;
-}
-
-.node-list-id {
-  flex-basis: 100%;
-  overflow: hidden;
-  color: var(--text-subtle);
-  font-size: 0.65rem;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
