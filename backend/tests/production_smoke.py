@@ -198,7 +198,12 @@ def verify_inventory(inner, curl, run_id):
                 f"{key}: fixture {expected} is missing",
             )
     require(
-        {"source": container_id, "target": network_id} in topology["edges"],
+        any(
+            edge.get("source") == container_id
+            and edge.get("target") == network_id
+            and edge.get("kind") == "membership"
+            for edge in topology["edges"]
+        ),
         "topology edge between the fixture container and network is missing",
     )
 
