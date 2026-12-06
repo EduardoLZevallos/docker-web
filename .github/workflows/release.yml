@@ -59,6 +59,58 @@ jobs:
           fi
           printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
+  coverage-badge:
+    name: Update E2E coverage badge
+    if: github.ref == 'refs/heads/main'
+    needs: required-ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency:
+      group: e2e-coverage-badge
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Download E2E coverage reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: '*-e2e-coverage'
+          path: ${{ runner.temp }}/e2e-coverage
+          merge-multiple: false
+      - name: Publish badge for current main
+        run: |
+          set -euo pipefail
+          current_main_sha="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          if [[ "$current_main_sha" != "$GITHUB_SHA" ]]; then
+            echo 'Main has advanced. Skipping this badge update.'
+            exit 0
+          fi
+
+          reports="$RUNNER_TEMP/e2e-coverage"
+          python3 -B scripts/e2e_coverage_badge.py \
+            "$reports/backend-e2e-coverage/coverage.json" \
+            "$reports/frontend-e2e-coverage/e2e-summary.json" > "$RUNNER_TEMP/e2e-coverage.svg"
+
+          badge_branch=refs/heads/coverage-badge
+          existing_branch="$(git ls-remote origin "$badge_branch")"
+          if [[ -n "$existing_branch" ]]; then
+            git fetch --depth=1 origin "$badge_branch"
+            git switch --detach FETCH_HEAD
+          else
+            git switch --orphan coverage-badge
+          fi
+
+          cp "$RUNNER_TEMP/e2e-coverage.svg" e2e-coverage.svg
+          git add -- e2e-coverage.svg
+          if git diff --cached --quiet; then
+            echo 'The coverage badge is current.'
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'docs: update E2E coverage badge' -m "Source commit: $GITHUB_SHA"
+          git push origin "HEAD:$badge_branch"
+
   build:
     name: Build and scan (${{ matrix.arch }})
     needs: [required-ci, validate-source]

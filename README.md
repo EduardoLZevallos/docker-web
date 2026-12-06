@@ -1,5 +1,7 @@
 <h1><img src="docs/assets/docker-web-logo.svg" alt="" width="46" height="46" align="middle"> Docker Web</h1>
 
+[![E2E line coverage](https://raw.githubusercontent.com/EduardoLZevallos/docker-web/coverage-badge/e2e-coverage.svg)](https://github.com/EduardoLZevallos/docker-web/actions/workflows/release.yml?query=branch%3Amain)
+
 A read-only viewer for one Docker host. See networks, attached containers, IP
 addresses, and published ports.
 
