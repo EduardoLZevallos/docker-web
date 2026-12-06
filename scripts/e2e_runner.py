@@ -118,20 +118,32 @@ def remove_image(tag):
 
 def remove_suite_fixtures(suite_id):
     label = f"{SUITE_LABEL}={suite_id}"
-    containers = subprocess.run(
-        ["docker", "ps", "-aq", "--filter", f"label={label}"],
-        capture_output=True,
-        text=True,
-    ).stdout.split()
-    if containers:
-        subprocess.run(["docker", "rm", "-f", *containers], capture_output=True)
-    volumes = subprocess.run(
-        ["docker", "volume", "ls", "-q", "--filter", f"label={label}"],
-        capture_output=True,
-        text=True,
-    ).stdout.split()
-    if volumes:
-        subprocess.run(["docker", "volume", "rm", "-f", *volumes], capture_output=True)
+    errors = []
+
+    def checked(command, description):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True)
+        except OSError as error:
+            errors.append(f"{description} failed: {error}")
+            return None
+        if result.returncode:
+            errors.append(f"{description} failed: {result.stderr.strip() or result.returncode}")
+            return None
+        return result.stdout.split()
+
+    for resource, list_args, remove_args in (
+        ("containers", ["ps", "-aq"], ["rm", "-f"]),
+        ("volumes", ["volume", "ls", "-q"], ["volume", "rm", "-f"]),
+    ):
+        list_command = ["docker", *list_args, "--filter", f"label={label}"]
+        fixtures = checked(list_command, f"list suite-labeled {resource}")
+        if fixtures:
+            checked(["docker", *remove_args, *fixtures], f"remove suite-labeled {resource}")
+
+        remaining = checked(list_command, f"verify suite-labeled {resource}")
+        if remaining:
+            errors.append(f"suite-labeled {resource} remain: {', '.join(remaining)}")
+    return errors
 
 
 def run_backend(args):
@@ -198,11 +210,15 @@ def run_backend(args):
                     shutil.copy2(report, coverage_dir / report.name)
                 status = status or coverage_status
         finally:
-            remove_suite_fixtures(suite_id)
-            image_removed = remove_image(tag)
-            if not image_removed:
-                print(f"error: owned test image {tag} remains after cleanup", file=sys.stderr)
-    return status or int(not image_removed)
+            cleanup_errors = remove_suite_fixtures(suite_id)
+            try:
+                if not remove_image(tag):
+                    cleanup_errors.append(f"owned test image {tag} remains after cleanup")
+            except OSError as error:
+                cleanup_errors.append(f"remove owned test image {tag} failed: {error}")
+            for error in cleanup_errors:
+                print(f"error: {error}", file=sys.stderr)
+    return status or int(bool(cleanup_errors))
 
 
 def frontend_env(*, playwright=False):
