@@ -13,6 +13,21 @@ const context = await browser.newContext({ ignoreHTTPSErrors: true, viewport: { 
 const trace = await context.tracing.start({ screenshots: true, snapshots: true, sources: true });
 const diagnostics = [];
 
+async function readGraphViewport(frame, rawId, kind = 'container') {
+  const graph = frame.getByTestId('topology-graph');
+  const viewport = await graph.evaluate((element, { rawId, kind }) => {
+    // Cytoscape exposes its production core on the graph container; use it only
+    // to locate the rendered node and observe the real viewport state.
+    const cy = element._cyreg?.cy;
+    if (!cy) throw new Error('Cytoscape core is not attached to the graph container');
+    const node = cy.getElementById(`${kind}:${rawId}`);
+    if (node.empty()) throw new Error(`Rendered ${kind} node ${rawId} is missing`);
+    return { zoom: cy.zoom(), position: node.renderedPosition() };
+  }, { rawId, kind });
+
+  return { graph, ...viewport };
+}
+
 try {
   // GIVEN an isolated browser context and a real Homepage widget URL
   const page = await context.newPage();
@@ -50,17 +65,25 @@ try {
     await expect(frame.getByTestId('container-list-empty')).toBeVisible();
     await frame.getByTestId('search-input').fill(`docker-web-smoke-container-${runId}`);
     await expect(containerNode).toBeVisible();
-    await containerNode.click();
 
-    // THEN the graph controls and container details remain interactive
-    await frame.getByTestId('zoom-in-button').click();
-    await frame.getByTestId('zoom-out-button').click();
+    // WHEN a user clicks the rendered Cytoscape node with a real pointer
+    const rendered = await readGraphViewport(frame, containerId);
+    await rendered.graph.click({ position: rendered.position });
     await expect(frame.getByTestId('details-container')).toBeVisible();
     await expect(frame.getByTestId('details-container-id')).toContainText(containerId.slice(0, 12));
 
+    // THEN the graph zoom control changes the production iframe viewport
+    const initialZoom = (await readGraphViewport(frame, containerId)).zoom;
+    await frame.getByTestId('zoom-in-button').click();
+    await expect.poll(async () => (await readGraphViewport(frame, containerId)).zoom).toBeGreaterThan(initialZoom);
+    const zoomedIn = (await readGraphViewport(frame, containerId)).zoom;
+    await frame.getByTestId('zoom-out-button').click();
+    await expect.poll(async () => (await readGraphViewport(frame, containerId)).zoom).toBeLessThan(zoomedIn);
+
     // WHEN the user selects the seeded network
     await frame.getByTestId('search-clear').click();
-    await frame.getByTestId(`node-select-network-${networkId}`).click();
+    const renderedNetwork = await readGraphViewport(frame, networkId, 'network');
+    await renderedNetwork.graph.click({ position: renderedNetwork.position });
 
     // THEN the network details are available in the same iframe
     await expect(frame.getByTestId('details-network')).toBeVisible();
