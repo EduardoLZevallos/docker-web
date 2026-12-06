@@ -109,6 +109,51 @@ export const runtimeConfigSchema = v.pipe(
   })),
 );
 
+export const logEntrySchema = v.object({
+  timestamp: nullableString,
+  stream: v.string(),
+  line: v.string(),
+  truncated: v.boolean(),
+});
+
+export const logsHistorySchema = v.object({
+  container_id: v.string(),
+  entries: v.array(logEntrySchema),
+  truncated: v.boolean(),
+  fetched_at: v.string(),
+});
+
+const logStreamLineEventSchema = v.object({
+  type: v.literal('line'),
+  timestamp: nullableString,
+  stream: v.string(),
+  line: v.string(),
+  truncated: v.boolean(),
+});
+
+const logStreamHeartbeatEventSchema = v.object({
+  type: v.literal('heartbeat'),
+  at: v.string(),
+});
+
+const logStreamEndEventSchema = v.object({
+  type: v.literal('end'),
+  reason: v.picklist(['stream_closed', 'duration_limit', 'server_shutdown']),
+});
+
+const logStreamErrorEventSchema = v.object({
+  type: v.literal('error'),
+  code: v.string(),
+  message: v.string(),
+});
+
+export const logStreamEventSchema = v.variant('type', [
+  logStreamLineEventSchema,
+  logStreamHeartbeatEventSchema,
+  logStreamEndEventSchema,
+  logStreamErrorEventSchema,
+]);
+
 export type ContainerNetworkEndpoint = v.InferOutput<typeof containerNetworkEndpointSchema>;
 export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;
@@ -117,6 +162,9 @@ export type Network = v.InferOutput<typeof networkSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
+export type LogEntry = v.InferOutput<typeof logEntrySchema>;
+export type LogsHistory = v.InferOutput<typeof logsHistorySchema>;
+export type LogStreamEvent = v.InferOutput<typeof logStreamEventSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {
   const path = issue.path?.map((item) => item.key).reduce<string>((result, key) => {

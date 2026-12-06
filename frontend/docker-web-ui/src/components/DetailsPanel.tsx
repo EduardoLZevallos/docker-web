@@ -13,6 +13,7 @@ import {
   isInactiveState,
   textOrDash,
 } from '../utils/topology';
+import ContainerLogs from './ContainerLogs';
 import './DetailsPanel.css';
 
 function configuredNamespaceParent(
@@ -251,6 +252,11 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
             </p>
           </div>
         </dl>
+        <ContainerLogs
+          key={container.id}
+          containerId={container.id}
+          canFollow={activeRuntime}
+        />
       </section>
     );
   }

@@ -233,6 +233,116 @@ def verify_inventory(inner, curl, run_id):
     )
 
 
+def verify_logs(inner, curl, proxy, run_id):
+    history_name = f"docker-web-smoke-logs-{run_id}"
+    follow_name = f"docker-web-smoke-follow-{run_id}"
+    inner(
+        "run", "-d", "--name", history_name, "busybox:1.37",
+        "sh", "-c", "echo smoke-log-marker; sleep 60", quiet=True,
+    )
+    inner(
+        "run", "-d", "--name", follow_name, "busybox:1.37",
+        "sh", "-c",
+        "while [ ! -f /tmp/smoke-live ]; do sleep 0.1; done; "
+        "echo smoke-live-marker; sleep 30",
+        quiet=True,
+    )
+    history_id = inner(
+        "inspect", "-f", "{{.Id}}", history_name, capture=True
+    ).stdout.decode().strip()
+    follow_id = inner(
+        "inspect", "-f", "{{.Id}}", follow_name, capture=True
+    ).stdout.decode().strip()
+    require(
+        len(history_id) == 64 and len(follow_id) == 64,
+        f"log fixtures did not produce full IDs: {history_id!r}, {follow_id!r}",
+    )
+
+    canonical = "follow=false&stdout=true&stderr=true&since=0&until=0&timestamps=true&tail=10"
+    history_path = f"/containers/{history_id}/logs?{canonical}"
+    proxy_curl = partial(
+        inner, "exec", proxy, "curl", "--silent", "--show-error",
+        "--unix-socket", PROXY_SOCKET, capture=True,
+    )
+
+    def proxy_history():
+        headers, body = response_parts(proxy_curl("-D", "-", f"http://localhost{history_path}"))
+        require(headers, "proxy log history returned no HTTP headers")
+        status_line = headers[0].split(b" ", 2)
+        require(len(status_line) == 3, f"unexpected log status line: {headers[0]!r}")
+        status = status_line[1]
+        require(status == b"200", f"proxy log history returned HTTP {status!r}")
+        return body
+
+    wait_for(
+        lambda: b"smoke-log-marker" in proxy_history(),
+        10,
+        "proxy log history never returned smoke-log-marker",
+    )
+
+    uppercase_id = "A" + history_id[1:]
+    for path in (
+        f"/containers/{history_name}/logs?{canonical}",
+        f"/containers/{history_id[:12]}/logs?{canonical}",
+        f"/containers/{uppercase_id}/logs?{canonical}",
+    ):
+        code = curl_status(inner, proxy, "GET", path)
+        require(code == b"403", f"unexpected log path status for {path}: {code!r}")
+    for tail in ("all", "1001"):
+        path = (
+            f"/containers/{history_id}/logs?follow=false&stdout=true&stderr=true"
+            f"&since=0&until=0&timestamps=true&tail={tail}"
+        )
+        code = curl_status(inner, proxy, "GET", path)
+        require(code == b"400", f"unexpected log query status for {path}: {code!r}")
+    extra_path = f"/containers/{history_id}/logs?{canonical}&probe=1"
+    code = curl_status(inner, proxy, "GET", extra_path)
+    require(code == b"400", f"unexpected log query status for {extra_path}: {code!r}")
+    code = curl_status(inner, proxy, "POST", history_path)
+    require(code == b"405", f"unexpected POST log status: {code!r}")
+
+    history = json.loads(curl(f"{WEB_URL}/api/containers/{history_id}/logs?tail=10").stdout)
+    entries = history.get("entries")
+    require(isinstance(entries, list), "web log history entries are not a list")
+    require(
+        any(
+            entry.get("line") == "smoke-log-marker"
+            and isinstance(entry.get("timestamp"), str)
+            for entry in entries
+        ),
+        "web log history is missing smoke-log-marker with a timestamp",
+    )
+
+    fixture = f"docker-web-smoke-{run_id}"
+    stream_url = f"{WEB_URL}/api/containers/{follow_id}/logs/stream?tail=0"
+    process = subprocess.Popen(
+        (
+            "docker", "exec", fixture, "curl", "--fail", "--silent", "--no-buffer",
+            "--max-time", "8", stream_url,
+        ),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        time.sleep(1)
+        inner("exec", follow_name, "sh", "-c", "touch /tmp/smoke-live", quiet=True)
+        try:
+            stdout, stderr = process.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise ValueError("live log stream did not finish within 15s")
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    require(
+        b"smoke-live-marker" in stdout,
+        f"live log stream is missing smoke-live-marker; exit={process.returncode}, "
+        f"stderr={stderr[-400:]!r}",
+    )
+
+
 def smoke(mode, bundle, compose_file):
     docker("compose", "version", quiet=True)
     docker("info", quiet=True)
@@ -309,6 +419,7 @@ def smoke(mode, bundle, compose_file):
         verify_health(curl)
         verify_web(curl)
         verify_inventory(inner, curl, run_id)
+        verify_logs(inner, curl, proxy, run_id)
 
         ports = services["web"]["NetworkSettings"]["Ports"].get("8080/tcp")
         require(
