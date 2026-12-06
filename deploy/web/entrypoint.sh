@@ -15,6 +15,9 @@ else
             }
             return 1
         }
+        function ends_in_number(label) {
+            return label ~ /^[0-9]+$/ || label ~ /^0[xX][[:xdigit:]]*$/
+        }
         BEGIN {
             raw = ENVIRON["DOCKER_WEB_FRAME_ANCESTORS"]
             if (raw ~ /[^A-Za-z0-9.\/: \t-]/ || raw ~ /\n/ || raw ~ /\r/) exit 1
@@ -33,7 +36,7 @@ else
                 }
                 if (!valid_host(token)) exit 1
                 n = split(token, host_parts, ".")
-                if (host_parts[n] !~ /^[A-Za-z]/) exit 1
+                if (ends_in_number(host_parts[n])) exit 1
                 origins[++valid_count] = origins[i]
             }
             if (valid_count == 0) exit 1

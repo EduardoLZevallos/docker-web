@@ -308,23 +308,33 @@ http {{
     browser_homepage_check(host_port, "default", run_id, fixture_container_id, network_id,
                            trace_dir / f"homepage-default-{run_id}.zip")
 
-    # GIVEN a syntactically invalid origin in a one-off Compose container
-    rejected_compose = partial(
-        docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
-        "-e", "DOCKER_WEB_FRAME_ANCESTORS=https://invalid.example/path", name,
-        "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
-    )
-    # WHEN the web entrypoint validates the value before serving
-    rejected = rejected_compose("run", "--rm", "--no-deps", "--pull", "never", "web",
-                                quiet=True, check=False)
-    # THEN invalid configuration exits before the existing web service is recreated
-    require(rejected.returncode == 64,
-            f"invalid frame origin did not fail closed with status 64: {rejected.returncode}")
+    # GIVEN malformed origins and browser-interpreted IPv4 forms in one-off Compose containers
+    for invalid_origin in (
+        "https://invalid.example/path",
+        "https://127.0.0.1",
+        "https://2130706433",
+        "https://0177.0.0.1",
+        "https://0x7f000001",
+        "https://0x",
+    ):
+        rejected_compose = partial(
+            docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
+            "-e", f"DOCKER_WEB_FRAME_ANCESTORS={invalid_origin}", name,
+            "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
+        )
+        # WHEN the web entrypoint validates each value before serving
+        rejected = rejected_compose("run", "--rm", "--no-deps", "--pull", "never", "web",
+                                    quiet=True, check=False)
+        # THEN invalid configuration exits before the existing web service is recreated
+        require(rejected.returncode == 64,
+                f"invalid frame origin {invalid_origin} did not fail closed with status 64: "
+                f"{rejected.returncode}")
 
-    # WHEN only the web service is recreated with the Homepage origin explicitly allowed
+    # WHEN only the web service is recreated with Homepage and digit-leading DNS origins allowed
+    allowed_origins = f"https://{homepage_host} https://3home https://home.3internal"
     allowed_compose = partial(
         docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
-        "-e", f"DOCKER_WEB_FRAME_ANCESTORS=https://{homepage_host}", name,
+        "-e", f"DOCKER_WEB_FRAME_ANCESTORS={allowed_origins}", name,
         "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
     )
     allowed_compose("up", "-d", "--no-build", "--pull", "never", "--no-deps",
@@ -334,7 +344,7 @@ http {{
                            capture=True, check=False).stdout.strip() == b"healthy",
              60, "allowed web did not become healthy")
     headers, _body = response_parts(curl("-D", "-", f"{WEB_URL}/"))
-    expected_policy = f"content-security-policy: frame-ancestors https://{homepage_host}".encode()
+    expected_policy = f"content-security-policy: frame-ancestors {allowed_origins}".encode()
     require(expected_policy in headers, f"unexpected allowed framing policy: {headers}")
     require(not any(line.startswith(b"x-frame-options:") for line in headers),
             "allowed deployment still emits a conflicting X-Frame-Options header")
