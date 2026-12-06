@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 190 120" role="img" aria-labelledby="title desc">
+  <title id="title">Docker Web whale</title>
+  <desc id="desc">A friendly blue whale facing left, with a raised tail and a spiderweb across its body.</desc>
+  <defs>
+    <clipPath id="whale-body">
+      <path d="M17 68c4-21 26-32 55-29 21 2 37 11 54 12 12 1 20-5 27-16 1 12 7 20 19 23-8 8-18 11-29 10-4 23-25 38-57 39H57c-24-1-42-12-40-31Z"/>
+    </clipPath>
+  </defs>
+  <path fill="#2496ed" d="M17 68c4-21 26-32 55-29 21 2 37 11 54 12 12 1 20-5 27-16 1 12 7 20 19 23-8 8-18 11-29 10-4 23-25 38-57 39H57c-24-1-42-12-40-31Z"/>
+  <path fill="#2496ed" d="M150 39c-8-8-10-19-5-28 8 4 13 11 15 21 1-11 6-20 15-25 4 11 2 22-5 31 8-5 15-7 22-5-4 10-12 16-24 18Z"/>
+  <g clip-path="url(#whale-body)" fill="none" stroke="#fff" stroke-linecap="round" stroke-width="1.8" opacity=".9">
+    <circle cx="98" cy="74" r="9"/><circle cx="98" cy="74" r="18"/><circle cx="98" cy="74" r="27"/><circle cx="98" cy="74" r="36"/>
+    <path d="M98 74 61 60m37 14-22-29m22 29 0-36m0 36 23-30m-23 30 36-12m-36 12 34 15m-34-15 18 31m-18-31-3 37m3-37-25 28m25-28-37 13"/>
+  </g>
+  <circle cx="39" cy="57" r="3.2" fill="#102a43"/>
+  <path d="M22 68c7 8 16 10 26 6" fill="none" stroke="#102a43" stroke-linecap="round" stroke-width="2.8"/>
+</svg>
