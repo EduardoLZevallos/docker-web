@@ -18,6 +18,9 @@ Open <http://127.0.0.1:8080>. The UI displays the daemon's inventory and has
 no built-in authentication. Keep it bound to loopback. See [Security](SECURITY.md)
 for remote access.
 
+The Docker socket proxy allowlist, request limits, and environment settings are
+documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy).
+
 Run `docker compose down` to stop the stack. Edit
 [`deploy/config/config.yaml`](deploy/config/config.yaml) to change the backend
 settings, then run `docker compose up -d --force-recreate backend`.
