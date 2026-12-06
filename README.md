@@ -1,7 +1,21 @@
-# Docker Web
+<h1><img src="docs/assets/docker-web-logo.svg" alt="" width="46" height="46" align="middle"> Docker Web</h1>
+
+[![E2E line coverage](https://raw.githubusercontent.com/EduardoLZevallos/docker-web/coverage-badge/e2e-coverage.svg)](https://github.com/EduardoLZevallos/docker-web/actions/workflows/release.yml?query=branch%3Amain)
 
 A read-only viewer for one Docker host. See networks, attached containers, IP
 addresses, and published ports.
+
+![Docker Web topology overview showing containers connected to their Docker networks](docs/assets/topology-overview.png)
+
+*Three demo networks with a container shared by frontend and backend.*
+
+![Selected container details showing network attachment addresses and loopback and wildcard published port bindings](docs/assets/container-details.png)
+
+*The shared container’s network addresses and its loopback and wildcard port bindings.*
+
+![Topology filtered to containers with published host ports](docs/assets/published-ports-filter.png)
+
+*The published-ports filter narrows the graph to the shared container and its two networks.*
 
 ## Run
 
@@ -15,8 +29,7 @@ docker compose up --build -d --wait
 ```
 
 Open <http://127.0.0.1:8080>. The UI displays the daemon's inventory and has
-no built-in authentication. Keep it bound to loopback. See [Security](SECURITY.md)
-for remote access.
+no built-in authentication. Keep it bound to loopback.
 
 The Docker socket proxy allowlist, request limits, and environment settings are
 documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy).
