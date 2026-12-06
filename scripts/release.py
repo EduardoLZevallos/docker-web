@@ -226,6 +226,38 @@ def promote(directory, version, registry):
         require(sha256(registry_raw(ref)) == image["digest"], f"promoted digest changed: {ref}")
 
 
+def promote_main(directory, revision, registry, *, update_main):
+    manifest = json.loads((directory / "release/release-manifest.json").read_text(encoding="utf-8"))
+    require(
+        manifest["version"] == "main" and manifest["source"] == revision == source_sha(),
+        "wrong main image manifest",
+    )
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "invalid source commit")
+    pending = []
+    for name in DOCKERFILES:
+        image = manifest["images"][name]
+        repository = f"{registry}/{name}"
+        require(image["ref"] == f"{repository}@{image['digest']}", f"wrong repository for {name}")
+        require(checked_index(image["ref"], image["children"]) == image["digest"], f"candidate changed: {name}")
+        ref = f"{repository}:sha-{revision}"
+        current = registry_raw(ref, optional=True)
+        if current is None:
+            pending.append((ref, image))
+        else:
+            require(sha256(current) == image["digest"], f"refusing to overwrite existing tag {ref}")
+
+    for ref, image in pending:
+        run("docker", "buildx", "imagetools", "create", "--tag", ref, image["ref"])
+        require(sha256(registry_raw(ref)) == image["digest"], f"promoted digest changed: {ref}")
+
+    if update_main:
+        for name in DOCKERFILES:
+            image = manifest["images"][name]
+            ref = f"{registry}/{name}:main"
+            run("docker", "buildx", "imagetools", "create", "--tag", ref, image["ref"])
+            require(sha256(registry_raw(ref)) == image["digest"], f"main tag changed: {name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -237,12 +269,26 @@ def main():
         command.add_argument("directory", type=Path)
         command.add_argument("version")
         command.add_argument("registry")
+    main_images = commands.add_parser("promote-main")
+    main_images.add_argument("directory", type=Path)
+    main_images.add_argument("revision")
+    main_images.add_argument("registry")
+    main_images.add_argument("--update-main", action="store_true")
     args = parser.parse_args()
     try:
         if args.command == "build":
             build(args.arch, args.directory.resolve())
+        elif args.command == "promote-main":
+            require(re.fullmatch(r"ghcr\.io/[a-z0-9_.-]+/[a-z0-9_.-]+", args.registry), "invalid GHCR repository")
+            promote_main(args.directory.resolve(), args.revision, args.registry, update_main=args.update_main)
         else:
-            require(re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", args.version), "invalid release version")
+            if args.command == "publish" and args.version == "main":
+                valid_version = True
+            else:
+                valid_version = re.fullmatch(
+                    r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", args.version,
+                )
+            require(valid_version, "invalid release version")
             require(re.fullmatch(r"ghcr\.io/[a-z0-9_.-]+/[a-z0-9_.-]+", args.registry), "invalid GHCR repository")
             action = publish if args.command == "publish" else promote
             action(args.directory.resolve(), args.version, args.registry)

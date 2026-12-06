@@ -33,4 +33,15 @@ docker compose pull
 docker compose up -d --no-build --wait
 ```
 
+## Images from main
+
+Every successful merge to `main` publishes the three scanned images to GHCR.
+The moving `:main` tags point to the latest successful main commit. Each
+commit also has immutable `:sha-<full-commit-sha>` tags for all three images.
+Versioned release tags remain available for deployments pinned to a release.
+
+```sh
+docker pull ghcr.io/eduardolzevallos/docker-web/web:main
+```
+
 [Contributing](CONTRIBUTING.md) · [Topology API](docs/topology-api.md) · [MIT License](LICENSE)

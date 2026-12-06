@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 
@@ -9,22 +10,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
   required-ci:
     name: Required CI
-    needs: validate-tag
+    needs: validate-source
     uses: ./.github/workflows/ci.yml
 
-  validate-tag:
-    name: Validate protected release tag
+  validate-source:
+    name: Validate protected source
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     outputs:
       source_sha: ${{ steps.validate.outputs.source_sha }}
+      environment: ${{ steps.validate.outputs.environment }}
     steps:
       - name: Checkout exact tag commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -32,23 +34,34 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Verify strict version, protected tag, main ancestry, and CI identity
+      - name: Verify protected source ref and CI identity
         id: validate
         env:
           REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
           REF_PROTECTED: ${{ github.ref_protected }}
-          TAG_SHA: ${{ github.sha }}
+          SOURCE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          [[ "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           [[ "$REF_PROTECTED" == true ]]
-          test "$(git rev-parse "refs/tags/$REF_NAME^{commit}")" = "$TAG_SHA"
-          git merge-base --is-ancestor "$TAG_SHA" origin/main
-          printf 'source_sha=%s\n' "$TAG_SHA" >> "$GITHUB_OUTPUT"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          if [[ "$REF_TYPE" == tag ]]; then
+            [[ "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            test "$(git rev-parse "refs/tags/$REF_NAME^{commit}")" = "$SOURCE_SHA"
+            git merge-base --is-ancestor "$SOURCE_SHA" origin/main
+            printf 'environment=production-release\n' >> "$GITHUB_OUTPUT"
+          elif [[ "$REF_TYPE" == branch && "$REF_NAME" == main ]]; then
+            git merge-base --is-ancestor "$SOURCE_SHA" origin/main
+            printf 'environment=main-image-publish\n' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Only protected main commits and protected version tags may publish.' >&2
+            exit 1
+          fi
+          printf 'source_sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build and scan (${{ matrix.arch }})
-    needs: [required-ci, validate-tag]
+    needs: [required-ci, validate-source]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     strategy:
@@ -65,7 +78,7 @@ jobs:
       - name: Checkout validated source SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate-tag.outputs.source_sha }}
+          ref: ${{ needs.validate-source.outputs.source_sha }}
           persist-credentials: false
       - name: Install Ubuntu release utilities
         run: |
@@ -173,9 +186,10 @@ jobs:
 
   publish:
     name: Publish and attest release
-    needs: [required-ci, validate-tag, build]
+    needs: [required-ci, validate-source, build]
     runs-on: ubuntu-24.04
-    environment: production-release
+    environment:
+      name: ${{ needs.validate-source.outputs.environment }}
     timeout-minutes: 60
     permissions:
       contents: write
@@ -186,7 +200,7 @@ jobs:
       - name: Checkout validated source SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.validate-tag.outputs.source_sha }}
+          ref: ${{ needs.validate-source.outputs.source_sha }}
           persist-credentials: false
       - name: Install publisher utilities
         run: |
@@ -225,6 +239,7 @@ jobs:
         id: publish
         run: python3 scripts/release.py publish dist "$GITHUB_REF_NAME" "ghcr.io/${GITHUB_REPOSITORY,,}"
       - name: Attest release archive and manifest
+        if: github.ref_type == 'tag'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -256,7 +271,9 @@ jobs:
           verify() {
             gh attestation verify "$1" --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --source-ref "$GITHUB_REF"
           }
-          verify "dist/release/docker-web-$GITHUB_REF_NAME.tar.gz"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            verify "dist/release/docker-web-$GITHUB_REF_NAME.tar.gz"
+          fi
           while IFS= read -r image; do
             if ! skopeo inspect --no-creds --raw "docker://$image" >/dev/null; then
               echo 'Enable public GHCR package visibility for all three staged packages and rerun the publish job.' >&2
@@ -265,8 +282,24 @@ jobs:
             verify "oci://$image"
           done < <(jq -r '.images[].ref' dist/release/release-manifest.json)
       - name: Promote immutable version tags after attestations
+        if: github.ref_type == 'tag'
         run: python3 scripts/release.py promote dist "$GITHUB_REF_NAME" "ghcr.io/${GITHUB_REPOSITORY,,}"
+      - name: Publish main and immutable commit image tags
+        if: github.ref_type == 'branch'
+        env:
+          SOURCE_SHA: ${{ needs.validate-source.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          args=(promote-main dist "$SOURCE_SHA" "ghcr.io/${GITHUB_REPOSITORY,,}")
+          current_main_sha="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [[ "$current_main_sha" == "$SOURCE_SHA" ]]; then
+            args+=(--update-main)
+          else
+            echo 'A newer main commit exists, so only the immutable commit tags will be updated.'
+          fi
+          python3 scripts/release.py "${args[@]}"
       - name: Create GitHub release
+        if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
