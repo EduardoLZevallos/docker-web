@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use std::os::unix::net::UnixListener;
 
 use actix_web::{App, http::StatusCode, test, web};

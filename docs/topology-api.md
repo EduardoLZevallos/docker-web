@@ -25,8 +25,7 @@ the topology payload.
 
 | Backend method | Docker API path | Used for |
 | --- | --- | --- |
-| `DockerClient::list_containers()` | `GET /containers/json?all=1` | all containers, including inactive ones |
-| `DockerClient::list_running_containers()` | `GET /containers/json?all=0` | legacy running-only callers and tests |
+| `DockerClient::list_containers()` | `GET /containers/json?all=true&size=false` | all containers, including inactive ones |
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
 
 The production topology path calls the all-state container list and the network
@@ -52,6 +51,21 @@ Network data comes from the network list response:
 `network.containers` may remain empty because the non-verbose list endpoint does
 not populate network-side membership. Topology edges are derived from the
 container-side attachments instead.
+
+## Docker socket proxy
+
+The deployment proxy permits only `GET` requests to the versioned and
+unversioned ping, container-list, and network-list paths. Ping and network-list
+requests accept no query parameters. Container-list requests accept no query or
+exactly `all=true&size=false` or `all=false&size=false`. Unknown paths return
+403, other methods return 405, and invalid query parameters return 400. A shared
+limiter covers every permitted request, including ping. Defaults are 10 requests
+per second with a burst of 20. Set `DOCKER_PROXY_RATE_PER_SECOND` and
+`DOCKER_PROXY_RATE_BURST` in the deployment environment or `.env` to positive
+integers of at most four digits. Saturated requests receive 429. Docker
+operation failures on backend inventory endpoints return HTTP 503 with the
+generic `Docker connection failed` message. Detailed daemon errors remain in
+server logs.
 
 ## Container object
 
