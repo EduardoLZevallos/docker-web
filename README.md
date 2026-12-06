@@ -3,7 +3,7 @@
 [![E2E line coverage](https://raw.githubusercontent.com/EduardoLZevallos/docker-web/coverage-badge/e2e-coverage.svg)](https://github.com/EduardoLZevallos/docker-web/actions/workflows/release.yml?query=branch%3Amain)
 
 A read-only viewer for one Docker host. See networks, attached containers, IP
-addresses, and published ports.
+addresses, published ports, and recent or live container logs.
 
 ![Docker Web topology overview showing containers connected to their Docker networks](docs/assets/topology-overview.png)
 
@@ -28,8 +28,10 @@ Start the stack from a checkout.
 docker compose up --build -d --wait
 ```
 
-Open <http://127.0.0.1:8080>. The UI displays the daemon's inventory and has
-no built-in authentication. Keep it bound to loopback.
+Open <http://127.0.0.1:8080>. The UI displays the daemon's inventory and recent
+or live container logs. Container logs can contain credentials or other
+sensitive output. The UI has no built-in authentication, so keep the deployment
+bound to loopback.
 
 The Docker socket proxy allowlist, request limits, and environment settings are
 documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy).
