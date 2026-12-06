@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "backend"
 FRONTEND = ROOT / "frontend" / "docker-web-ui"
 BACKEND_RUNNER = BACKEND / "tests" / "run_backend_e2e.sh"
+SUITE_LABEL = "com.docker-web.e2e.suite"
 
 
 class Interrupted(Exception):
@@ -115,11 +116,46 @@ def remove_image(tag):
     )
 
 
+def remove_suite_fixtures(suite_id):
+    label = f"{SUITE_LABEL}={suite_id}"
+    errors = []
+
+    def checked(command, description):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True)
+        except OSError as error:
+            errors.append(f"{description} failed: {error}")
+            return None
+        if result.returncode:
+            errors.append(f"{description} failed: {result.stderr.strip() or result.returncode}")
+            return None
+        return result.stdout.split()
+
+    for resource, list_args, remove_args in (
+        ("containers", ["ps", "-aq"], ["rm", "-f"]),
+        ("volumes", ["volume", "ls", "-q"], ["volume", "rm", "-f"]),
+    ):
+        list_command = ["docker", *list_args, "--filter", f"label={label}"]
+        fixtures = checked(list_command, f"list suite-labeled {resource}")
+        if fixtures:
+            checked(["docker", *remove_args, *fixtures], f"remove suite-labeled {resource}")
+
+        remaining = checked(list_command, f"verify suite-labeled {resource}")
+        if remaining:
+            errors.append(f"suite-labeled {resource} remain: {', '.join(remaining)}")
+    return errors
+
+
 def run_backend(args):
     timeout = seconds("DOCKER_WEB_E2E_SHUTDOWN_TIMEOUT_SECONDS", 120)
-    default_tag = f"docker-web-e2e:suite-{time.time_ns()}-{os.getpid()}"
+    suite_id = f"{time.time_ns()}-{os.getpid()}"
+    default_tag = f"docker-web-e2e:suite-{suite_id}"
     tag = setting("DOCKER_WEB_E2E_SUITE_IMAGE", default_tag)
-    env = dict(os.environ, DOCKER_WEB_E2E_SUITE_IMAGE=tag)
+    env = dict(
+        os.environ,
+        DOCKER_WEB_E2E_SUITE_IMAGE=tag,
+        DOCKER_WEB_E2E_SUITE_ID=suite_id,
+    )
     coverage = os.environ.get("DOCKER_WEB_E2E_COVERAGE_DIR")
     coverage_dir = Path(coverage).resolve() if coverage else None
     if coverage_dir is not None:
@@ -174,10 +210,15 @@ def run_backend(args):
                     shutil.copy2(report, coverage_dir / report.name)
                 status = status or coverage_status
         finally:
-            image_removed = remove_image(tag)
-            if not image_removed:
-                print(f"error: owned test image {tag} remains after cleanup", file=sys.stderr)
-    return status or int(not image_removed)
+            cleanup_errors = remove_suite_fixtures(suite_id)
+            try:
+                if not remove_image(tag):
+                    cleanup_errors.append(f"owned test image {tag} remains after cleanup")
+            except OSError as error:
+                cleanup_errors.append(f"remove owned test image {tag} failed: {error}")
+            for error in cleanup_errors:
+                print(f"error: {error}", file=sys.stderr)
+    return status or int(bool(cleanup_errors))
 
 
 def frontend_env(*, playwright=False):
