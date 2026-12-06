@@ -61,3 +61,8 @@ docker pull ghcr.io/eduardolzevallos/docker-web/web:main
 ```
 
 [Contributing](CONTRIBUTING.md) · [Topology API](docs/topology-api.md) · [MIT License](LICENSE)
+
+## Embed in Homepage
+
+See [the Homepage embed guide](docs/homepage-embed.md) for exact-origin framing,
+an authenticated HTTPS reverse proxy example, and an isolated browser demo.

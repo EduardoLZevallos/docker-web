@@ -10,6 +10,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -182,7 +183,12 @@ def response_parts(response):
 
 
 def verify_web(curl):
-    page = curl(f"{WEB_URL}/").stdout.decode()
+    response = curl("-D", "-", f"{WEB_URL}/")
+    headers, body = response_parts(response)
+    require(b"x-frame-options: deny" in headers, "default UI response is not framed DENY")
+    require(not any(line.startswith(b"content-security-policy:") for line in headers),
+            "default UI unexpectedly has a framing policy")
+    page = body.decode()
     require("<html" in page or "<!doctype html" in page, "production UI HTML missing")
     asset = ScriptAsset()
     asset.feed(page)
@@ -192,6 +198,160 @@ def verify_web(curl):
     require(any(line.startswith(js_types) for line in headers), f"unexpected asset type: {headers}")
     require(b"x-content-type-options: nosniff" in headers, "asset is missing nosniff header")
     require(b"createRoot" in body, "production JS asset is missing the React entry point")
+
+
+def browser_homepage_check(port, mode, run_id, container_id, network_id, trace_path):
+    script = ROOT / "frontend/docker-web-ui/tests/homepage_smoke.mjs"
+    result = subprocess.run(
+        ("node", str(script), str(port), mode, run_id, container_id, network_id, str(trace_path)),
+        cwd=ROOT / "frontend/docker-web-ui", check=False,
+    )
+    require(result.returncode == 0, f"Homepage browser smoke failed in {mode} mode; trace={trace_path}")
+
+
+def homepage_fixture(inner, compose, curl, run_id, fixture_container_id, network_id,
+                     fixture_dir, host_port, name, compose_file, trace_dir):
+    homepage_host = f"homepage.localhost:{host_port}"
+    denied_host = f"unlisted.localhost:{host_port}"
+    app_host = f"docker-web.localhost:{host_port}"
+    homepage_config = fixture_dir / "homepage"
+    homepage_config.mkdir()
+    cert = fixture_dir / "localhost.crt"
+    key = fixture_dir / "localhost.key"
+    fixture_dir.chmod(0o755)
+    subprocess.run(("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                    "-subj", "/CN=homepage.localhost", "-addext",
+                    "subjectAltName=DNS:homepage.localhost,DNS:unlisted.localhost,DNS:docker-web.localhost",
+                    "-keyout", str(key), "-out", str(cert)), check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    (homepage_config / "services.yaml").write_text(
+        "- Docker Web:\n"
+        "    - Topology:\n"
+        "        widget:\n"
+        "          type: iframe\n"
+        "          name: Docker Web\n"
+        f"          src: https://{app_host}\n",
+        encoding="utf-8",
+    )
+    (homepage_config / "settings.yaml").write_text("title: Docker Web isolated demo\n", encoding="utf-8")
+    (homepage_config / "widgets.yaml").write_text("[]\n", encoding="utf-8")
+    (homepage_config / "custom.css").write_text(
+        f'iframe[src^="https://{app_host}"] {{ height: 800px !important; }}\n', encoding="utf-8")
+    key.chmod(0o644)
+    cert.chmod(0o644)
+    (fixture_dir / "nginx.conf").write_text(f'''pid /tmp/nginx.pid;
+error_log /dev/stderr warn;
+events {{ worker_connections 128; }}
+http {{
+  include /etc/nginx/mime.types;
+  access_log /dev/stdout;
+  client_body_temp_path /tmp/client_body;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+  server {{ listen 8443 ssl; server_name homepage.localhost unlisted.localhost;
+    ssl_certificate /fixtures/localhost.crt; ssl_certificate_key /fixtures/localhost.key;
+    location / {{ proxy_pass http://127.0.0.1:3000;
+      proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Host $http_host;
+      proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }}
+  }}
+  server {{ listen 8443 ssl; server_name docker-web.localhost;
+    ssl_certificate /fixtures/localhost.crt; ssl_certificate_key /fixtures/localhost.key;
+    location / {{ proxy_pass http://127.0.0.1:8080;
+      proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Host $http_host;
+      proxy_set_header X-Forwarded-Proto https; proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }}
+  }}
+}}\n''', encoding="utf-8")
+    # GIVEN a default-deny web deployment and a real Homepage process without a Docker socket
+    homepage_container = f"{run_id}-homepage"
+    inner("create", "--name", homepage_container, "--network", "host",
+          "-e", "HOSTNAME=127.0.0.1",
+          "-e", f"HOMEPAGE_ALLOWED_HOSTS={homepage_host},{denied_host}",
+          "ghcr.io/gethomepage/homepage:v2.9.1@sha256:62d91aa40aaa6ce04facb0d378d683f0b1e1b55c5d529153ecf589d87e5fd35e", quiet=True)
+    inner("cp", "/fixtures/homepage", f"{homepage_container}:/app/config")
+    inner("start", homepage_container, quiet=True)
+    homepage_info = json.loads(inner("inspect", homepage_container, capture=True).stdout)[0]
+    homepage_mounts = {mount["Destination"] for mount in homepage_info["Mounts"]}
+    require("/var/run/docker.sock" not in homepage_mounts,
+            "Homepage test container unexpectedly has a Docker socket")
+    inner("run", "-d", "--name", f"{run_id}-gateway", "--network", "host",
+          "--mount", "type=bind,source=/fixtures/nginx.conf,destination=/fixtures/nginx.conf,readonly",
+          "--mount", "type=bind,source=/fixtures/localhost.crt,destination=/fixtures/localhost.crt,readonly",
+          "--mount", "type=bind,source=/fixtures/localhost.key,destination=/fixtures/localhost.key,readonly",
+          "--entrypoint", "/usr/bin/nginx", "docker-web/web:local",
+          "-e", "stderr", "-g", "daemon off;", "-c", "/fixtures/nginx.conf", quiet=True)
+    gateway_state = inner("inspect", "-f", "{{.State.Status}}", f"{run_id}-gateway",
+                          capture=True).stdout.decode().strip()
+    if gateway_state != "running":
+        details = inner("inspect", "-f", "{{json .State}}", f"{run_id}-gateway",
+                        capture=True).stdout.decode(errors="replace")
+        gateway_logs = inner("logs", f"{run_id}-gateway", capture=True,
+                             check=False).stdout.decode(errors="replace")
+        raise ValueError(f"TLS gateway did not stay running: state={details} logs={gateway_logs}")
+    gateway_config = inner("exec", f"{run_id}-gateway", "sh", "-c",
+                            "nginx -t -c /fixtures/nginx.conf 2>&1", capture=True, check=False)
+    require(gateway_config.returncode == 0,
+            f"TLS gateway configuration failed: {gateway_config.stdout.decode(errors='replace')}")
+    external_check = subprocess.run(
+        ("curl", "--silent", "--show-error", "--fail", "--insecure",
+         "--retry", "10", "--retry-connrefused", "--retry-delay", "1", "--max-time", "3",
+         "--resolve", f"homepage.localhost:{host_port}:127.0.0.1",
+         f"https://homepage.localhost:{host_port}/"),
+        capture_output=True, check=False,
+    )
+    require(external_check.returncode == 0,
+            f"TLS gateway is not reachable from host loopback: "
+            f"{external_check.stderr.decode(errors='replace')}")
+    browser_homepage_check(host_port, "default", run_id, fixture_container_id, network_id,
+                           trace_dir / f"homepage-default-{run_id}.zip")
+
+    # GIVEN malformed origins and browser-interpreted IPv4 forms in one-off Compose containers
+    for invalid_origin in (
+        "https://invalid.example/path",
+        "https://127.0.0.1",
+        "https://2130706433",
+        "https://0177.0.0.1",
+        "https://0x7f000001",
+        "https://0x",
+    ):
+        rejected_compose = partial(
+            docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
+            "-e", f"DOCKER_WEB_FRAME_ANCESTORS={invalid_origin}", name,
+            "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
+        )
+        # WHEN the web entrypoint validates each value before serving
+        rejected = rejected_compose("run", "--rm", "--no-deps", "--pull", "never", "web",
+                                    quiet=True, check=False)
+        # THEN invalid configuration exits before the existing web service is recreated
+        require(rejected.returncode == 64,
+                f"invalid frame origin {invalid_origin} did not fail closed with status 64: "
+                f"{rejected.returncode}")
+
+    # WHEN only the web service is recreated with Homepage and digit-leading DNS origins allowed
+    allowed_origins = f"https://{homepage_host} https://3home https://home.3internal"
+    allowed_compose = partial(
+        docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
+        "-e", f"DOCKER_WEB_FRAME_ANCESTORS={allowed_origins}", name,
+        "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
+    )
+    allowed_compose("up", "-d", "--no-build", "--pull", "never", "--no-deps",
+                    "--force-recreate", "web")
+    web_id = container_id(allowed_compose, "web")
+    wait_for(lambda: inner("inspect", "-f", "{{.State.Health.Status}}", web_id,
+                           capture=True, check=False).stdout.strip() == b"healthy",
+             60, "allowed web did not become healthy")
+    headers, _body = response_parts(curl("-D", "-", f"{WEB_URL}/"))
+    expected_policy = f"content-security-policy: frame-ancestors {allowed_origins}".encode()
+    require(expected_policy in headers, f"unexpected allowed framing policy: {headers}")
+    require(not any(line.startswith(b"x-frame-options:") for line in headers),
+            "allowed deployment still emits a conflicting X-Frame-Options header")
+    browser_homepage_check(host_port, "allowed", run_id, fixture_container_id, network_id,
+                           trace_dir / f"homepage-allowed-{run_id}.zip")
+    logs = inner("logs", f"{run_id}-homepage", capture=True, check=False).stdout
+    print(f"Homepage logs: {logs.decode(errors='replace')[-2000:]}", flush=True)
 
 
 def verify_inventory(inner, curl, run_id):
@@ -231,9 +391,10 @@ def verify_inventory(inner, curl, run_id):
         ),
         "topology edge between the fixture container and network is missing",
     )
+    return container_id, network_id
 
 
-def smoke(mode, bundle, compose_file):
+def smoke(mode, bundle, compose_file, homepage=False):
     docker("compose", "version", quiet=True)
     docker("info", quiet=True)
     version = docker("version", "--format", "{{.Server.Version}}", capture=True)
@@ -243,6 +404,8 @@ def smoke(mode, bundle, compose_file):
 
     run_id = f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(2)}"
     name = f"docker-web-smoke-{run_id}"
+    fixture_dir = Path(tempfile.mkdtemp(prefix="docker-web-homepage-")) if homepage else None
+    host_port = None
     execute = partial(docker, "exec", name)
 
     def inner(*args, interactive=False, **kwargs):
@@ -252,18 +415,25 @@ def smoke(mode, bundle, compose_file):
 
     compose = partial(
         docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
+        "-e", "DOCKER_WEB_FRAME_ANCESTORS=",
         name, "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
     )
     curl = partial(execute, "curl", "--fail", "--silent", "--show-error", capture=True)
     print(f"Starting private {DIND_IMAGE} for {mode} smoke ({run_id})", flush=True)
-    fixture = docker(
-        "run", "-d", "--privileged", "--name", name,
-        "--label", f"com.docker-web.production-smoke={run_id}",
-        "--mount", f"type=bind,source={bundle},target=/bundle,readonly",
-        DIND_IMAGE, "dockerd", "--host=unix:///var/run/docker.sock", "--storage-driver=overlay2",
-        capture=True,
-    ).stdout.decode().strip()
+    fixture_args = ["run", "-d", "--privileged", "--name", name,
+                    "--label", f"com.docker-web.production-smoke={run_id}",
+                    "--mount", f"type=bind,source={bundle},target=/bundle,readonly"]
+    if homepage:
+        fixture_args.extend(("-p", "127.0.0.1::8443", "--mount",
+                             f"type=bind,source={fixture_dir},target=/fixtures,readonly"))
+    fixture_args.extend((DIND_IMAGE, "dockerd", "--host=unix:///var/run/docker.sock", "--storage-driver=overlay2"))
+    fixture = docker(*fixture_args, capture=True).stdout.decode().strip()
     try:
+        if homepage:
+            publication = docker("port", fixture, "8443/tcp", capture=True).stdout.decode().strip()
+            require(publication.startswith("127.0.0.1:"),
+                    f"TLS gateway is not published on loopback: {publication}")
+            host_port = int(publication.rsplit(":", 1)[1])
         wait_for(
             lambda: inner("info", quiet=True, check=False).returncode == 0,
             90, "private DinD did not start",
@@ -308,7 +478,7 @@ def smoke(mode, bundle, compose_file):
         verify_socket(inner, proxy)
         verify_health(curl)
         verify_web(curl)
-        verify_inventory(inner, curl, run_id)
+        fixture_container, fixture_network = verify_inventory(inner, curl, run_id)
 
         ports = services["web"]["NetworkSettings"]["Ports"].get("8080/tcp")
         require(
@@ -321,14 +491,27 @@ def smoke(mode, bundle, compose_file):
                 not any((info["NetworkSettings"]["Ports"] or {}).values()),
                 f"{service} has published ports",
             )
+        if homepage:
+            trace_dir = ROOT / "frontend/docker-web-ui/test-results"
+            trace_dir.mkdir(exist_ok=True)
+            homepage_fixture(inner, compose, curl, run_id, fixture_container, fixture_network,
+                             fixture_dir, host_port, name, compose_file, trace_dir)
     except BaseException:
         compose("ps", "-a", check=False)
         compose("logs", "--tail", "80", check=False)
+        if homepage:
+            for container_name in (f"{run_id}-homepage", f"{run_id}-gateway"):
+                logs = docker("exec", name, "docker", "logs", "--tail", "80", container_name,
+                              capture=True, check=False).stdout
+                print(f"{container_name} logs:\n{logs.decode(errors='replace')}", file=sys.stderr)
         docker("logs", "--tail", "50", fixture, check=False)
         raise
     finally:
         if docker("rm", "-fv", fixture, quiet=True, check=False).returncode:
             raise ValueError(f"could not remove owned DinD fixture: {fixture}")
+        if fixture_dir:
+            import shutil
+            shutil.rmtree(fixture_dir, ignore_errors=True)
     print(f"PASS: {mode} production smoke completed in isolated DinD ({run_id})")
 
 
@@ -340,7 +523,9 @@ class Interrupted(Exception):
 def main():
     parser = argparse.ArgumentParser(prog="run_production_smoke.sh")
     modes = parser.add_subparsers(dest="mode", required=True)
-    modes.add_parser("build")
+    build = modes.add_parser("build")
+    build.add_argument("--homepage", action="store_true",
+                       help="also run the isolated official Homepage browser smoke")
     prebuilt = modes.add_parser("prebuilt")
     prebuilt.add_argument("compose_file", type=Path)
     args = parser.parse_args()
@@ -359,7 +544,7 @@ def main():
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, interrupt)
     try:
-        smoke(args.mode, path.parent, path.name)
+        smoke(args.mode, path.parent, path.name, homepage=getattr(args, "homepage", False))
     except Interrupted as error:
         return 128 + error.signum
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
