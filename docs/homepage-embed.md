@@ -81,6 +81,13 @@ to reach both Homepage and Docker Web over HTTPS, and the user's authenticated
 session for `docker.example.com` must be available to the iframe. The browser
 loads Docker Web directly; Homepage's server does not proxy its API calls.
 
+To reuse a direct login, serve Homepage and Docker Web from HTTPS subdomains of
+the same registrable domain, such as `home.example.com` and
+`docker.example.com`. Firefox and other browsers can cache HTTP authentication
+separately for each top-level site. A cross-site Homepage iframe can therefore
+receive `401 Unauthorized` after the user successfully signs in to Docker Web
+in its own tab.
+
 ## Isolated demo and browser evidence
 
 With Docker, Node 26, the frontend dependencies installed, and Playwright
