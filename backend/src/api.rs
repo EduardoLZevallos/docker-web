@@ -6,7 +6,7 @@ use serde::Serialize;
 use time::OffsetDateTime;
 
 use crate::config::Config;
-use crate::docker::{ContainerInfo, DockerClient, DockerError, NetworkInfo};
+use crate::docker::{ContainerInfo, DockerClient, NetworkInfo};
 
 #[derive(Debug, Serialize)]
 struct Edge {
@@ -96,10 +96,11 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
     edges
 }
 
-fn docker_error_response(err: &DockerError) -> HttpResponse {
+fn docker_error_response() -> HttpResponse {
+    let message = "Docker connection failed";
     let error_resp = serde_json::json!({
-        "error": "Docker connection failed",
-        "message": err.to_string(),
+        "error": message,
+        "message": message,
         "timestamp": timestamp_now()
     });
     HttpResponse::ServiceUnavailable()
@@ -142,7 +143,7 @@ pub async fn get_containers(docker_client: web::Data<DockerClient>) -> ActixResu
         }
         Err(err) => {
             log::error!("Container operation error: {}", err);
-            Ok(docker_error_response(&err))
+            Ok(docker_error_response())
         }
     }
 }
@@ -158,7 +159,7 @@ pub async fn get_networks(docker_client: web::Data<DockerClient>) -> ActixResult
         }
         Err(err) => {
             log::error!("Network operation error: {}", err);
-            Ok(docker_error_response(&err))
+            Ok(docker_error_response())
         }
     }
 }
@@ -199,11 +200,11 @@ pub async fn get_network_topology(
         }
         (Err(container_err), _) => {
             log::error!("Failed to retrieve containers: {}", container_err);
-            Ok(docker_error_response(&container_err))
+            Ok(docker_error_response())
         }
         (_, Err(network_err)) => {
             log::error!("Failed to retrieve networks: {}", network_err);
-            Ok(docker_error_response(&network_err))
+            Ok(docker_error_response())
         }
     }
 }
