@@ -78,7 +78,7 @@ class ReleaseTest(unittest.TestCase):
             release.compose_bundle(dest, images)
             result = subprocess.check_output([
                 "docker", "compose", "-f", str(dest / "compose.yaml"), "config", "--format", "json",
-            ], env={"PATH": os.environ["PATH"], "HOME": temp})
+            ], env={"PATH": os.environ["PATH"], "HOME": temp, "DOCKER_WEB_FRAME_ANCESTORS": ""})
             config = json.loads(result)
 
             # THEN no deployment rebuilds source or opens an additional port or socket mount
@@ -90,8 +90,20 @@ class ReleaseTest(unittest.TestCase):
                     "host_ip": "127.0.0.1", "mode": "ingress", "protocol": "tcp", "published": "8080", "target": 8080,
                 }])
             self.assertEqual(config["services"]["docker-socket-proxy"]["network_mode"], "none")
+            self.assertEqual(config["services"]["web"]["environment"]["DOCKER_WEB_FRAME_ANCESTORS"], "")
             self.assertEqual(Path(config["configs"]["docker-web-config"]["file"]), dest / release.CONFIG_PATH)
             self.assertTrue((dest / release.CONFIG_PATH).is_file())
+
+            # GIVEN a release Compose bundle with an explicitly configured exact origin
+            # WHEN Compose resolves its runtime environment
+            configured = subprocess.check_output([
+                "docker", "compose", "-f", str(dest / "compose.yaml"), "config", "--format", "json",
+            ], env={"PATH": os.environ["PATH"], "HOME": temp,
+                   "DOCKER_WEB_FRAME_ANCESTORS": "https://homepage.example:8443"})
+
+            # THEN the runtime policy value survives release generation unchanged
+            configured_web = json.loads(configured)["services"]["web"]["environment"]
+            self.assertEqual(configured_web["DOCKER_WEB_FRAME_ANCESTORS"], "https://homepage.example:8443")
 
     def test_candidate_with_wrong_platform_is_rejected(self):
         # GIVEN a genuine OCI archive shape for an arm64 candidate at the selected commit

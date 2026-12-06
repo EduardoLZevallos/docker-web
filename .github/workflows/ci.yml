@@ -128,8 +128,25 @@ jobs:
             linux/amd64/x86_64|linux/arm64/aarch64|linux/arm64/arm64) ;;
             *) exit 1 ;;
           esac
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.platform == 'linux/amd64'
+        with:
+          node-version: 26.13.1
+          cache: npm
+          cache-dependency-path: frontend/docker-web-ui/package-lock.json
+      - name: Install browser dependencies
+        if: matrix.platform == 'linux/amd64'
+        working-directory: frontend/docker-web-ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
       - name: Build and smoke-test production stack in isolated DinD
-        run: bash backend/tests/run_production_smoke.sh build
+        run: |
+          if [ "${{ matrix.platform }}" = linux/amd64 ]; then
+            bash backend/tests/run_production_smoke.sh build --homepage
+          else
+            bash backend/tests/run_production_smoke.sh build
+          fi
 
   secrets:
     name: Gitleaks full-history scan
