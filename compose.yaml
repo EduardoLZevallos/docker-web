@@ -2,6 +2,9 @@ name: docker-web
 
 services:
   docker-socket-proxy:
+    environment:
+      DOCKER_PROXY_RATE_PER_SECOND: ${DOCKER_PROXY_RATE_PER_SECOND:-10}
+      DOCKER_PROXY_RATE_BURST: ${DOCKER_PROXY_RATE_BURST:-20}
     build:
       context: .
       dockerfile: deploy/docker-socket-proxy/Dockerfile

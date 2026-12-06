@@ -29,6 +29,9 @@ docker compose up --build -d --wait
 Open <http://127.0.0.1:8080>. The UI displays the daemon's inventory and has
 no built-in authentication. Keep it bound to loopback.
 
+The Docker socket proxy allowlist, request limits, and environment settings are
+documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy).
+
 Run `docker compose down` to stop the stack. Edit
 [`deploy/config/config.yaml`](deploy/config/config.yaml) to change the backend
 settings, then run `docker compose up -d --force-recreate backend`.
@@ -42,6 +45,17 @@ Extract the verified bundle into an empty directory and start it there.
 ```sh
 docker compose pull
 docker compose up -d --no-build --wait
+```
+
+## Images from main
+
+Every successful merge to `main` publishes the three scanned images to GHCR.
+The moving `:main` tags point to the latest successful main commit. Each
+commit also has immutable `:sha-<full-commit-sha>` tags for all three images.
+Versioned release tags remain available for deployments pinned to a release.
+
+```sh
+docker pull ghcr.io/eduardolzevallos/docker-web/web:main
 ```
 
 [Contributing](CONTRIBUTING.md) · [Topology API](docs/topology-api.md) · [MIT License](LICENSE)
