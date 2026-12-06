@@ -1,9 +1,7 @@
-<h1><img src="docs/assets/docker-web-logo.svg" alt="" width="72" height="46" align="middle"> Docker Web</h1>
+<h1><img src="docs/assets/docker-web-logo.svg" alt="" width="46" height="46" align="middle"> Docker Web</h1>
 
 A read-only viewer for one Docker host. See networks, attached containers, IP
 addresses, and published ports.
-
-## See it in action
 
 ![Docker Web topology overview showing containers connected to their Docker networks](docs/assets/topology-overview.png)
 

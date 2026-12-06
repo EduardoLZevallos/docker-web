@@ -1,17 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 190 120" role="img" aria-labelledby="title desc">
-  <title id="title">Docker Web whale</title>
-  <desc id="desc">A friendly blue whale facing left, with a raised tail and a spiderweb across its body.</desc>
-  <defs>
-    <clipPath id="whale-body">
-      <path d="M17 68c4-21 26-32 55-29 21 2 37 11 54 12 12 1 20-5 27-16 1 12 7 20 19 23-8 8-18 11-29 10-4 23-25 38-57 39H57c-24-1-42-12-40-31Z"/>
-    </clipPath>
-  </defs>
-  <path fill="#2496ed" d="M17 68c4-21 26-32 55-29 21 2 37 11 54 12 12 1 20-5 27-16 1 12 7 20 19 23-8 8-18 11-29 10-4 23-25 38-57 39H57c-24-1-42-12-40-31Z"/>
-  <path fill="#2496ed" d="M150 39c-8-8-10-19-5-28 8 4 13 11 15 21 1-11 6-20 15-25 4 11 2 22-5 31 8-5 15-7 22-5-4 10-12 16-24 18Z"/>
-  <g clip-path="url(#whale-body)" fill="none" stroke="#fff" stroke-linecap="round" stroke-width="1.8" opacity=".9">
-    <circle cx="98" cy="74" r="9"/><circle cx="98" cy="74" r="18"/><circle cx="98" cy="74" r="27"/><circle cx="98" cy="74" r="36"/>
-    <path d="M98 74 61 60m37 14-22-29m22 29 0-36m0 36 23-30m-23 30 36-12m-36 12 34 15m-34-15 18 31m-18-31-3 37m3-37-25 28m25-28-37 13"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-labelledby="title">
+  <title id="title">Blue spiderweb</title>
+  <g fill="none" stroke="#2496ed" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 3v42M3 24h42M9 9l30 30m0-30L9 39"/>
+    <path d="M24 5Q29 10 37 11Q38 19 43 24Q38 29 37 37Q29 38 24 43Q19 38 11 37Q10 29 5 24Q10 19 11 11Q19 10 24 5Z"/>
+    <path d="M24 12Q27 15 32 16Q33 21 36 24Q33 27 32 32Q27 33 24 36Q21 33 16 32Q15 27 12 24Q15 21 16 16Q21 15 24 12Z"/>
+    <path d="M24 18Q26 20 28 20Q28 22 30 24Q28 26 28 28Q26 28 24 30Q22 28 20 28Q20 26 18 24Q20 22 20 20Q22 20 24 18Z"/>
   </g>
-  <circle cx="39" cy="57" r="3.2" fill="#102a43"/>
-  <path d="M22 68c7 8 16 10 26 6" fill="none" stroke="#102a43" stroke-linecap="round" stroke-width="2.8"/>
 </svg>
