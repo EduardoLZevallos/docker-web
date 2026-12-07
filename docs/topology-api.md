@@ -9,6 +9,8 @@ as-is, including legacy empty strings.
 The application exposes these read-only endpoints.
 
 - `GET /api/containers`
+- `GET /api/containers/{id}/logs`
+- `GET /api/containers/{id}/logs/stream`
 - `GET /api/networks`
 - `GET /api/topology`
 - `GET /api/config`
@@ -20,18 +22,23 @@ and `/api/topology.networks`.
 
 ## Docker data source and packaging boundary
 
-Discovery is list-only. No container or network inspect requests are needed for
-the topology payload.
+Discovery is still list-only. No container or network inspect requests are
+needed for the topology payload. The log endpoints additionally call Docker's
+`GET /containers/{id}/logs`.
 
 | Backend method | Docker API path | Used for |
 | --- | --- | --- |
 | `DockerClient::list_containers()` | `GET /containers/json?all=true&size=false` | all containers, including inactive ones |
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
+| `DockerClient::probe_logs()` | `GET /containers/{id}/logs?...&follow=false&tail=0` | log availability probe before a follow stream |
+| `DockerClient::container_logs()` | `GET /containers/{id}/logs` | finite history and live follow streams |
 
 The production topology path calls the all-state container list and the network
-list concurrently. It does not call `/containers/{id}/json`,
-`/networks/{id}`, stats, logs, or events. Packaging therefore only needs
-read-only access to the Docker socket/API and the application HTTP port.
+list concurrently. The log endpoints call Docker's container logs endpoint,
+including a finite `tail=0&follow=false` probe before a follow stream. The
+backend does not call `/containers/{id}/json`, `/networks/{id}`, stats, or
+events. Packaging therefore only needs read-only access to the Docker
+socket/API and the application HTTP port.
 
 Container data comes from the list response:
 
@@ -55,17 +62,88 @@ container-side attachments instead.
 ## Docker socket proxy
 
 The deployment proxy permits only `GET` requests to the versioned and
-unversioned ping, container-list, and network-list paths. Ping and network-list
-requests accept no query parameters. Container-list requests accept no query or
-exactly `all=true&size=false` or `all=false&size=false`. Unknown paths return
-403, other methods return 405, and invalid query parameters return 400. A shared
-limiter covers every permitted request, including ping. Defaults are 10 requests
-per second with a burst of 20. Set `DOCKER_PROXY_RATE_PER_SECOND` and
-`DOCKER_PROXY_RATE_BURST` in the deployment environment or `.env` to positive
-integers of at most four digits. Saturated requests receive 429. Docker
-operation failures on backend inventory endpoints return HTTP 503 with the
-generic `Docker connection failed` message. Detailed daemon errors remain in
-server logs.
+unversioned ping, container-list, network-list, and container-log paths. Ping
+and network-list requests accept no query parameters. Container-list requests
+accept no query or exactly `all=true&size=false` or `all=false&size=false`.
+Container-log requests accept only full 64-character lowercase hexadecimal
+container IDs. Their query must be exactly
+`follow=(true|false)&stdout=true&stderr=true&since=0&until=0&timestamps=true&tail=0..1000`,
+where `tail` is an integer from 0 to 1000. Container names, short IDs, uppercase
+IDs, extra or reordered parameters, and `tail=all` do not match the allowlist and
+are rejected. Unknown paths return 403, other methods return 405, and invalid
+query parameters return 400. The log locations disable proxy buffering and use a
+35-minute read timeout for follow streams. A shared limiter covers every
+permitted request, including ping and log streams; each stream consumes one
+request slot when it is established. Defaults are 10 requests per second with a
+burst of 20. Set `DOCKER_PROXY_RATE_PER_SECOND` and `DOCKER_PROXY_RATE_BURST` in
+the deployment environment or `.env` to positive integers of at most four
+digits. Saturated requests receive 429. Docker operation failures on backend
+inventory endpoints return HTTP 503 with the generic `Docker connection failed`
+message. Detailed daemon errors remain in server logs.
+
+## Container logs
+
+`GET /api/containers/{id}/logs` returns a finite snapshot of recent log output.
+`{id}` must be a full 64-character lowercase hexadecimal Docker container ID.
+The optional `tail` query parameter defaults to `200` and accepts `1..=1000`.
+The response is never cached.
+
+```json
+{
+  "container_id": "f0d5c0e37a8f4c8d9b7a6e5d4c3b2a10987654321fedcba09876543210abcdef",
+  "entries": [
+    {
+      "timestamp": "2026-11-27T12:34:56.789012345Z",
+      "stream": "stdout",
+      "line": "server ready",
+      "truncated": false
+    }
+  ],
+  "truncated": false,
+  "fetched_at": "2026-11-27T12:34:57Z"
+}
+```
+
+`entries` preserves Docker stream order. `timestamp` is the Docker-provided
+RFC3339 timestamp or `null` when the chunk had none. `stream` is one of
+`stdout`, `stderr`, `stdin`, or `console`. An entry-level `truncated` is true when
+the line exceeded the 64 KiB backend line cap; the response-level `truncated` is
+true when any entry was truncated.
+
+`GET /api/containers/{id}/logs/stream` follows logs as NDJSON
+(`application/x-ndjson`). It validates `{id}` the same way; `tail` accepts
+`0..=1000` with a default of `200`. Each line is one event:
+
+```json
+{"type":"line","timestamp":"2026-11-27T12:34:56.789012345Z","stream":"stdout","line":"server ready","truncated":false}
+{"type":"heartbeat","at":"2026-11-27T12:34:59Z"}
+{"type":"end","reason":"stream_closed"}
+{"type":"error","code":"stream_failed","message":"The container log stream failed"}
+```
+
+- `line` carries a parsed log entry.
+- `heartbeat` is emitted every 15 seconds while no lines are available.
+- `end` closes the stream with `stream_closed`, `duration_limit`, or
+  `server_shutdown`.
+- `error` closes the stream with `stream_failed` or `docker_unavailable`.
+
+A follow session is capped at 30 minutes, and at most four follow streams may run
+concurrently. The backend truncates any single rendered line at 64 KiB. The UI
+retains at most 1000 lines and 256 KiB of streamed output.
+
+Log endpoints return:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_request` | container ID or `tail` is invalid |
+| 404 | `container_not_found` | Docker does not know the container |
+| 429 | `docker_rate_limited` | Docker is rate limiting log requests |
+| 429 | `too_many_streams` | four follow streams are already active |
+| 501 | `logs_unsupported` | the logging driver cannot be read |
+| 503 | `docker_unavailable` | Docker is unreachable |
+
+Container logs may contain credentials, tokens, or other sensitive output. The
+application has no authentication and must remain bound to loopback.
 
 ## Container object
 
