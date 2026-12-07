@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import cytoscape from 'cytoscape';
 import type { NodeSelection, NodeKind, ThemeName, Topology } from '../types';
 import { installGraphBridge } from '../e2e/graphBridge';
+import { MAX_EDGE_WIDTH, MAX_NODE_BORDER_WIDTH, routeTopologyEdges } from './edgeRouting';
 import './GraphVisualization.css';
 
 const CONTAINER_NODE_PREFIX = 'container:';
@@ -493,7 +494,8 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
       style: {
         width: 1.5,
         'line-color': color('--graph-edge'),
-        'curve-style': 'bezier',
+        'curve-style': 'straight',
+        'edge-distances': 'node-position',
         opacity: 0.8,
         'transition-property': 'line-color, width, opacity',
         'transition-duration': 150,
@@ -526,7 +528,7 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
     {
       selector: 'node.selected',
       style: {
-        'border-width': 5,
+        'border-width': MAX_NODE_BORDER_WIDTH,
         'border-color': highlightColor,
       },
     },
@@ -545,7 +547,7 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
     {
       selector: 'edge.focused',
       style: {
-        width: 4,
+        width: MAX_EDGE_WIDTH,
         'line-color': highlightColor,
         'target-arrow-color': highlightColor,
         opacity: 1,
@@ -723,6 +725,7 @@ function GraphVisualization({
         layoutMembershipsRef.current,
         layoutGroupsRef.current,
       ));
+      routeTopologyEdges(cy);
       needsLayoutRef.current = false;
     }
     if (autoFitRef.current) cy.fit(cy.elements(), GRAPH_FIT_PADDING);
@@ -764,6 +767,8 @@ function GraphVisualization({
         onSelectRef.current(null);
       }
     });
+
+    cy.on('dragfreeon', 'node', () => routeTopologyEdges(cy));
 
     cy.on('dragpan scrollzoom pinchzoom', () => {
       autoFitRef.current = false;
