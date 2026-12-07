@@ -604,10 +604,13 @@ export default function ContainerLogs({
   useEffect(() => {
     if (!open) {
       cancelHistory();
-      if (historyStatusRef.current === 'loading') {
+      // A reopened viewer should include output emitted while it was hidden.
+      // Mark history for a fresh request on open.
+      if (historyStatusRef.current !== 'idle') {
         historyStatusRef.current = 'idle';
         setHistoryStatus('idle');
       }
+      setHistoryError(null);
       if (
         followStateRef.current !== 'off' ||
         streamAbortRef.current !== null

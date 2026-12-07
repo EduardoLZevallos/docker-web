@@ -49,6 +49,39 @@ test.describe('live container logs', () => {
     await expect(page.getByTestId('container-logs-error')).toHaveCount(0);
   });
 
+  test('container_logs_reopening_after_hidden_output_refreshes_history', async ({
+    page,
+    docker,
+    e2eEnvironment,
+  }) => {
+    // GIVEN a running container with an initial log marker
+    const container = await docker.createContainer('logs-reopen', {
+      command: ['sh', '-c', 'echo initial-marker; sleep 3600'],
+    });
+    await waitForContainerOutput(e2eEnvironment, container.id, 'initial-marker');
+    await openApp(page);
+    await openContainerLogs(page, container.id);
+    const list = page.getByTestId('container-logs-list');
+    await expect(list).toContainText('initial-marker');
+
+    // WHEN the viewer is hidden, a marker is written to the same container's stdout, then reopened
+    await page.getByTestId('container-logs-toggle').click();
+    await expect(page.getByTestId('container-logs-panel')).toHaveCount(0);
+    innerDocker(e2eEnvironment, [
+      'exec',
+      container.id,
+      'sh',
+      '-c',
+      'echo hidden-marker > /proc/1/fd/1',
+    ]);
+    await waitForContainerOutput(e2eEnvironment, container.id, 'hidden-marker');
+    await page.getByTestId('container-logs-toggle').click();
+    await expect(page.getByTestId('container-logs-panel')).toBeVisible();
+
+    // THEN refreshed history includes output emitted while the viewer was hidden
+    await expect(list).toContainText('hidden-marker');
+  });
+
   test('container_logs_follow_shows_output_emitted_after_follow_starts', async ({
     page,
     docker,
