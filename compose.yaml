@@ -71,6 +71,8 @@ services:
       context: .
       dockerfile: frontend/docker-web-ui/Dockerfile
     image: docker-web/web:local
+    environment:
+      DOCKER_WEB_FRAME_ANCESTORS: ${DOCKER_WEB_FRAME_ANCESTORS:-}
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
