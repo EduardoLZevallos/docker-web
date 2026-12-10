@@ -171,12 +171,12 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
 
 #[tokio::test]
 async fn compose_services_reconcile_missing_profile_and_existing_instances() {
-    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running: {image: alpine}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n";
+    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running:\n    image: alpine\n    depends_on:\n      pending: {condition: service_healthy}\n      diagnostics: {condition: service_started}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n";
     let overrides = HarnessOverrides::new()
         .compose_source("planned-project", compose, &["debug"])
         .additional_compose_source(
             "second-project",
-            "services:\n  pending: {image: alpine}\n",
+            "services:\n  pending: {image: alpine}\n  running: {image: alpine, depends_on: [pending, pending]}\n",
             &[],
         );
     E2eHarness::run_with_overrides(overrides, |h| {
@@ -270,9 +270,10 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                         && service["profile_state"] == "inactive")
             );
             assert!(
-                !planned.iter().any(|service| service["service"] == "stopped"
-                    || service["service"] == "replica"
-                    || service["service"] == "running")
+                !planned.iter().any(|service| service["project"] == "planned-project"
+                    && (service["service"] == "stopped"
+                        || service["service"] == "replica"
+                        || service["service"] == "running"))
             );
             for id in [&stopped.id, &replica_a.id, &replica_b.id] {
                 assert!(
@@ -284,6 +285,46 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                 );
             }
             assert!(before["compose_diagnostics"].as_array().unwrap().is_empty());
+            assert!(before["edges"].as_array().unwrap().iter().any(|edge| {
+                edge["kind"] == "membership"
+                    && edge["source"] == running.id
+                    && edge["target"] == network.id
+            }));
+            // Configured dependencies stay scoped to their project, including when the
+            // same service names occur in another Compose source.
+            let dependency_edges: Vec<_> = before["compose_dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .collect();
+            assert!(
+                dependency_edges
+                    .iter()
+                    .any(|edge| edge["project"] == "planned-project"
+                        && edge["source_service"] == "running"
+                        && edge["target_service"] == "pending"
+                        && edge["condition"] == "service_healthy")
+            );
+            assert!(
+                dependency_edges
+                    .iter()
+                    .any(|edge| edge["project"] == "planned-project"
+                        && edge["source_service"] == "running"
+                        && edge["target_service"] == "diagnostics"
+                        && edge["condition"] == "service_started")
+            );
+            assert!(
+                dependency_edges
+                    .iter()
+                    .any(|edge| edge["project"] == "second-project"
+                        && edge["source_service"] == "running"
+                        && edge["target_service"] == "pending")
+            );
+            assert_eq!(
+                dependency_edges.len(),
+                3,
+                "one edge per configured service pair: {before}"
+            );
 
             // WHEN a container appears with the planned service identity
             let pending = fixtures::create_compose_container(

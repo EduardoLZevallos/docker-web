@@ -71,7 +71,7 @@ interface GraphEdgeData {
   target: string;
   rawSource: string;
   rawTarget: string;
-  kind: 'membership' | 'namespace_share';
+  kind: 'membership' | 'namespace_share' | 'compose_dependency';
   label: string;
 }
 
@@ -96,7 +96,7 @@ function membershipIndex(topology: Topology): Map<string, Set<string>> {
   const networks = new Set(topology.networks.map((network) => network.id));
   const memberships = new Map<string, Set<string>>();
   for (const edge of topology.edges) {
-    if (edge.kind === 'namespace_share') continue;
+    if (edge.kind !== undefined && edge.kind !== 'membership') continue;
     const pair = networks.has(edge.source) && containers.has(edge.target)
       ? [edge.target, edge.source]
       : networks.has(edge.target) && containers.has(edge.source)
@@ -369,8 +369,10 @@ function buildGraphElements(
     });
   }
 
+  const plannedIds = new Set(topology.planned_services.map((service) => service.id));
   const resolveNode = (rawId: string): string | undefined =>
-    containerIds.get(rawId) ?? networkIds.get(rawId);
+    containerIds.get(rawId) ?? networkIds.get(rawId) ??
+    (plannedIds.has(rawId) ? plannedGraphId(rawId) : undefined);
 
   const seenEdges = new Set<string>();
   for (const edge of topology.edges) {
@@ -385,9 +387,7 @@ function buildGraphElements(
     }
 
     const kind = edge.kind ?? 'membership';
-    const id = kind === 'namespace_share'
-      ? `edge:namespace_share:${source}->${target}`
-      : `edge:${source}->${target}`;
+    const id = `edge:${kind}:${source}->${target}`;
     if (seenEdges.has(id)) {
       continue;
     }
@@ -401,7 +401,8 @@ function buildGraphElements(
         rawSource: edge.source,
         rawTarget: edge.target,
         kind,
-        label: kind === 'namespace_share' ? 'Configured to share namespace' : '',
+        label: kind === 'namespace_share' ? 'Configured to share namespace'
+          : kind === 'compose_dependency' ? (edge.condition ? `depends on · ${edge.condition}` : 'depends on') : '',
       },
     });
   }
@@ -539,6 +540,23 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
         'line-color': color('--namespace-edge'),
         'target-arrow-shape': 'triangle',
         'target-arrow-color': color('--namespace-edge'),
+        'arrow-scale': 1.15,
+        label: 'data(label)',
+        'font-size': 9,
+        'text-rotation': 'autorotate',
+        'text-background-color': color('--panel-bg'),
+        'text-background-opacity': 0.9,
+        'text-background-padding': '2px',
+        color: color('--text'),
+      },
+    },
+    {
+      selector: 'edge[kind = "compose_dependency"]',
+      style: {
+        'line-style': 'dotted',
+        'line-color': color('--compose-edge'),
+        'target-arrow-shape': 'triangle',
+        'target-arrow-color': color('--compose-edge'),
         'arrow-scale': 1.15,
         label: 'data(label)',
         'font-size': 9,
@@ -940,7 +958,7 @@ function GraphVisualization({
         <div>
           <h2 id="graph-heading">Docker network membership</h2>
           <p className="graph-subtitle" data-testid="graph-membership-note">
-            Select a container or network to see its details. Namespace edges show Docker's
+            Select a container, network, or planned service to see its details. Compose dependency edges show configured startup ordering and conditions; they do not show runtime health, traffic, or reachability. Namespace edges show Docker's
             saved network configuration. They do not prove current namespace
             identity, traffic, or reachability.
           </p>
@@ -965,6 +983,10 @@ function GraphVisualization({
             <span className="legend-item">
               <span className="legend-icon namespace-edge-icon" aria-hidden="true" />
               Configured to share namespace
+            </span>
+            <span className="legend-item">
+              <span className="legend-icon compose-edge-icon" aria-hidden="true" />
+              Configured Compose dependency (not runtime traffic)
             </span>
             <span className="legend-item">
               <span className="legend-icon system-network-icon" aria-hidden="true" />

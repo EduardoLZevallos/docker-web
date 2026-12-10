@@ -241,6 +241,15 @@ as previously exposed. `ipam_configs` is the complete structured view.
       "kind": "membership"
     }
   ],
+  "compose_dependencies": [
+    {
+      "project": "storefront",
+      "source": "/app/compose-inputs/storefront.yaml",
+      "source_service": "backend",
+      "target_service": "database",
+      "condition": "service_healthy"
+    }
+  ],
   "timestamp": "2026-11-27T12:34:56Z"
 }
 ```
@@ -295,6 +304,27 @@ Network filters, network member counts, and attachment details use membership
 edges only. Filtered graph results retain an edge only when both endpoint nodes
 remain visible. The UI labels namespace edges as configured sharing to make
 the limits of list-only data clear.
+
+### Configured Compose dependencies
+
+Each configured source produces logical service dependency records in
+`compose_dependencies`. A record carries the Compose project, source file,
+dependent `source_service`, prerequisite `target_service`, and optional
+`condition` (`service_started`, `service_healthy`, or
+`service_completed_successfully`). Both short list syntax and long mapping
+syntax are supported. Repeated short-form names are deduplicated. A source with
+an undefined dependency target is reported in `compose_diagnostics` and
+produces no partial services or dependencies. Only one Compose source may be
+configured per project; duplicate project sources produce a diagnostic.
+
+These records do not add physical entries to the API `edges` array. The UI
+projects one directed `compose_dependency` graph edge per logical pair, using
+the lowest full-ID visible replica for each endpoint, or the corresponding
+planned-service node when no visible replica exists. If an endpoint is absent
+from the visible topology, that pair has no rendered edge. This keeps configured
+ordering distinct from Docker network membership, namespace configuration,
+runtime health, and traffic. The UI shows conditions and source file in service
+and container details.
 
 ## Backwards compatibility
 

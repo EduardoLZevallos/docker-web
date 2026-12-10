@@ -35,6 +35,14 @@ function configuredNamespaceParent(
   return { reference, parent };
 }
 
+function composeDependencies(topology: Topology, project?: string | null, service?: string | null) {
+  if (!project || !service) return [];
+  return topology.compose_dependencies.filter((dependency) =>
+    dependency.project === project && dependency.source_service === service,
+  ).map((dependency) => ({ service: dependency.target_service, condition: dependency.condition ?? null, source: dependency.source }))
+    .sort((left, right) => left.service.localeCompare(right.service));
+}
+
 interface DetailsPanelProps {
   topology: Topology | null;
   visibleContainerIds: Set<string>;
@@ -51,6 +59,9 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
     const instances = topology.containers.filter((container) =>
       container.compose_project === selection.project && container.compose_service === selection.service,
     ).sort((left, right) => left.id.localeCompare(right.id));
+    const visibleInstance = instances.find((container) => visibleContainerIds.has(container.id));
+    const representative = visibleInstance ?? instances[0];
+    const dependencies = composeDependencies(topology, service?.project ?? selection.project, service?.service ?? selection.service);
     return <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel">
       <p className="details-kind">{instances.length ? 'Compose service instance' : 'Planned Compose service'}</p>
       <h2 id="details-heading">{service?.service ?? selection.service ?? 'Service no longer present'}</h2>
@@ -58,11 +69,18 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
         {service && <><div><dt>Profile state</dt><dd>{service.profile_state}</dd></div>
           <div><dt>Profiles</dt><dd>{service.profiles.join(', ') || 'Default'}</dd></div>
           <div><dt>Compose source</dt><dd className="mono">{service.source}</dd></div></>}
-        {instances.length > 0 ? <><div><dt>Selected container</dt><dd className="mono">{instances[0].id}</dd></div>
-          <div><dt>Docker state</dt><dd>{instances[0].state ?? instances[0].status}</dd></div>
+        {instances.length > 0 && representative ? <><div><dt>Selected container</dt><dd className="mono">{representative.id}</dd></div>
+          <div><dt>Docker state</dt><dd>{representative.state ?? representative.status}</dd></div>
           <div><dt>Replicas</dt><dd>{instances.length}</dd></div></>
-          : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}</dl>}
-      {instances.length > 0 && !visibleContainerIds.has(instances[0].id) && <p role="status" data-testid="planned-selection-filtered">
+          : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}
+        {dependencies.length > 0 && <div className="details-grid-wide"><dt>Depends on</dt><dd data-testid="details-compose-dependencies">
+          <ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.service}:${dependency.condition ?? ''}`}>
+            <strong>{dependency.service}</strong>
+            <span>{dependency.condition ?? 'condition unspecified'}</span>
+            <span className="mono">{dependency.source}</span>
+          </li>)}</ul>
+        </dd></div>}</dl>}
+      {instances.length > 0 && !visibleInstance && <p role="status" data-testid="planned-selection-filtered">
         The deterministic representative is hidden by current filters. The logical service selection is retained.
       </p>}
     </section>;
@@ -97,6 +115,7 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
     const currentBindings = currentPublishedBindings(container);
     const activeRuntime = isCurrentBindingState(container.state);
     const inactive = isInactiveState(container.state);
+    const dependencies = composeDependencies(topology, container.compose_project, container.compose_service);
     const createdDate = new Date(container.created * 1000);
     const createdIso = Number.isNaN(createdDate.getTime())
       ? undefined
@@ -274,6 +293,14 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
               )}
             </dd>
           </div>
+          {dependencies.length > 0 && <div className="details-grid-wide">
+            <dt>Compose dependencies</dt>
+            <dd data-testid="details-compose-dependencies"><ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.service}:${dependency.condition ?? ''}`}>
+              <strong>{dependency.service}</strong>
+              <span>{dependency.condition ?? 'condition unspecified'}</span>
+              <span className="mono">{dependency.source}</span>
+            </li>)}</ul></dd>
+          </div>}
           <div className="details-grid-wide">
             <p className="details-note" data-testid="details-container-membership-note">
               Membership edges show Docker network attachment. A namespace edge

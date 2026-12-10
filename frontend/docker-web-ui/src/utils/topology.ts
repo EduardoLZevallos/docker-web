@@ -71,6 +71,36 @@ export function containerIsMemberOfNetwork(
   );
 }
 
+function composeDependencyEdges(
+  topology: Topology,
+  containers: Container[],
+  plannedServices: Topology['planned_services'],
+): Topology['edges'] {
+  const representatives = new Map<string, string>();
+  for (const container of containers) {
+    if (!container.compose_project || !container.compose_service) continue;
+    const key = `${container.compose_project}\u0000${container.compose_service}`;
+    const current = representatives.get(key);
+    if (!current || container.id < current) representatives.set(key, container.id);
+  }
+  for (const planned of plannedServices) {
+    const key = `${planned.project}\u0000${planned.service}`;
+    if (!representatives.has(key)) representatives.set(key, planned.id);
+  }
+  const endpoint = (project: string, service: string): string | undefined =>
+    representatives.get(`${project}\u0000${service}`);
+  const seen = new Set<string>();
+  return topology.compose_dependencies.flatMap((dependency) => {
+    const source = endpoint(dependency.project, dependency.source_service);
+    const target = endpoint(dependency.project, dependency.target_service);
+    if (!source || !target || source === target) return [];
+    const key = `${dependency.project}\u0000${dependency.source_service}\u0000${dependency.target_service}`;
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{ source, target, kind: 'compose_dependency' as const, condition: dependency.condition ?? null }];
+  });
+}
+
 function classifyIpv4(
   address: import('ipaddr.js').IPv4,
 ): HostBindingKind | null {
@@ -188,7 +218,7 @@ export function filterTopology(
 
   if (!active) {
     return {
-      topology, active: false, query: '', networkId: null, projectName: null,
+      topology: { ...topology, edges: [...topology.edges, ...composeDependencyEdges(topology, topology.containers, topology.planned_services)] }, active: false, query: '', networkId: null, projectName: null,
       publishedOnly: false, hasMatches: totalContainers > 0,
       totalContainers, totalNetworks, visibleContainers: totalContainers,
       visibleNetworks: totalNetworks, containerMatchReasons, networkMatchReasons,
@@ -253,7 +283,7 @@ export function filterTopology(
   const allNetworkIds = new Set(topology.networks.map((network) => network.id));
   const connectedNetworkIds = new Set<string>(directNetworkIds);
   for (const edge of topology.edges) {
-    if (edge.kind === 'namespace_share') continue;
+    if (edge.kind !== undefined && edge.kind !== 'membership') continue;
     if (matchedContainerIds.has(edge.source) && allNetworkIds.has(edge.target)) connectedNetworkIds.add(edge.target);
     if (matchedContainerIds.has(edge.target) && allNetworkIds.has(edge.source)) connectedNetworkIds.add(edge.source);
   }
@@ -261,11 +291,19 @@ export function filterTopology(
   if (pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)) connectedNetworkIds.add(pinnedNetworkId);
 
   const networks = topology.networks.filter((network) => connectedNetworkIds.has(network.id));
-  const includedIds = new Set<string>([...matchedContainerIds, ...connectedNetworkIds]);
-  const edges = topology.edges.filter((edge) => includedIds.has(edge.source) && includedIds.has(edge.target));
+  const includedIds = new Set<string>([
+    ...matchedContainerIds,
+    ...connectedNetworkIds,
+    ...plannedServices.map((service) => service.id),
+  ]);
+  const edges = [
+    ...topology.edges.filter((edge) => edge.kind !== 'compose_dependency' && includedIds.has(edge.source) && includedIds.has(edge.target)),
+    ...composeDependencyEdges(topology, matchedContainers, plannedServices),
+  ];
   return {
     topology: { containers: matchedContainers, networks, edges, timestamp: topology.timestamp,
-      planned_services: plannedServices, compose_diagnostics: topology.compose_diagnostics },
+      planned_services: plannedServices, compose_diagnostics: topology.compose_diagnostics,
+      compose_dependencies: topology.compose_dependencies },
     active, query, networkId, projectName, publishedOnly,
     hasMatches: matchedContainers.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
     totalContainers, totalNetworks, visibleContainers: matchedContainers.length, visibleNetworks: networks.length,
@@ -290,7 +328,7 @@ export function getNetworkMembersWithAttachments(
   const memberIds = new Set<string>();
 
   for (const edge of topology.edges) {
-    if (edge.kind === 'namespace_share') continue;
+    if (edge.kind !== undefined && edge.kind !== 'membership') continue;
     if (edge.source === networkId) {
       const container = containersById.get(edge.target);
       if (container) {

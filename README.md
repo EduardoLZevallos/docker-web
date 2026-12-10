@@ -89,6 +89,15 @@ healthy source and no instances remain, the selection clears with an explanation
 If its source is unavailable, the logical selection is retained and the source
 diagnostic explains the gap.
 
+Configured `depends_on` relationships are returned as project-scoped logical
+records in `/api/topology` and drawn as directed Compose dependency edges.
+Short and long syntax are supported, including the three Compose dependency
+conditions. These edges describe configured startup ordering; they do not
+indicate runtime health, traffic, or reachability. Under filters, each endpoint
+uses the lowest-ID visible replica or its planned-service node when no replica
+is visible. The source file and condition appear in service and container
+details.
+
 `DOCKER_WEB_COMPOSE_SOURCES` can also supply the same source list as a JSON
 array of objects with `project`, `path`, and optional `active_profiles` fields.
 

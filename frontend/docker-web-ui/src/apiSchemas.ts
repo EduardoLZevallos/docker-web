@@ -78,7 +78,8 @@ const networkSchema = v.object({
 const topologyEdgeSchema = v.object({
   source: v.string(),
   target: v.string(),
-  kind: v.optional(v.picklist(['membership', 'namespace_share'])),
+  kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency'])),
+  condition: v.optional(v.nullable(v.string())),
 });
 
 export const topologySchema = v.object({
@@ -88,6 +89,7 @@ export const topologySchema = v.object({
     profile_state: v.picklist(['default', 'active', 'inactive']), source: v.string(),
   })), []),
   compose_diagnostics: v.optional(v.array(v.object({ project: v.string(), source: v.string(), error: v.string() })), []),
+  compose_dependencies: v.optional(v.array(v.object({ project: v.string(), source: v.string(), source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())) })), []),
   networks: v.array(networkSchema),
   edges: v.array(topologyEdgeSchema),
   timestamp: v.string(),

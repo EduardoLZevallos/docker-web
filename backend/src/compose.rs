@@ -13,6 +13,8 @@ use crate::{config::ComposeSource, docker::ContainerInfo};
 
 const MAX_SOURCES: usize = 32;
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+type ServiceDependency = (String, Option<String>);
+type ParsedService = (String, Vec<String>, Vec<ServiceDependency>);
 
 /// A Compose service which has no matching Docker container in this snapshot.
 #[derive(Debug, Clone, Serialize)]
@@ -33,13 +35,28 @@ pub struct ComposeDiagnostic {
     pub error: String,
 }
 
+/// A configured service dependency in one Compose project.
+#[derive(Debug, Clone, Serialize)]
+pub struct ComposeDependency {
+    pub project: String,
+    pub source: String,
+    pub source_service: String,
+    pub target_service: String,
+    pub condition: Option<String>,
+}
+
 /// Parse and reconcile configured files against a complete Docker container inventory.
 pub fn planned_services(
     sources: &[ComposeSource],
     containers: &[ContainerInfo],
-) -> (Vec<PlannedService>, Vec<ComposeDiagnostic>) {
+) -> (
+    Vec<PlannedService>,
+    Vec<ComposeDependency>,
+    Vec<ComposeDiagnostic>,
+) {
     let mut planned = Vec::new();
     let mut diagnostics = Vec::new();
+    let mut dependencies = Vec::new();
     let mut configured_projects = HashSet::new();
     let identities: HashSet<(String, String)> = containers
         .iter()
@@ -56,7 +73,7 @@ pub fn planned_services(
             source: String::new(),
             error: format!("too many Compose sources (maximum {MAX_SOURCES})"),
         });
-        return (planned, diagnostics);
+        return (planned, dependencies, diagnostics);
     }
     for source in sources {
         if !configured_projects.insert(source.project.as_str()) {
@@ -70,7 +87,16 @@ pub fn planned_services(
         let result = read_source(source);
         match result {
             Ok(services) => {
-                for (service, profiles) in services {
+                for (service, profiles, service_dependencies) in services {
+                    dependencies.extend(service_dependencies.into_iter().map(
+                        |(dependency, condition)| ComposeDependency {
+                            project: source.project.clone(),
+                            source: source.path.clone(),
+                            source_service: service.clone(),
+                            target_service: dependency,
+                            condition,
+                        },
+                    ));
                     let exists = identities.contains(&(source.project.clone(), service.clone()));
                     if !exists {
                         let active = profiles.iter().any(|profile| {
@@ -103,10 +129,17 @@ pub fn planned_services(
         }
     }
     planned.sort_by(|a, b| (&a.project, &a.service).cmp(&(&b.project, &b.service)));
-    (planned, diagnostics)
+    dependencies.sort_by(|a, b| {
+        (&a.project, &a.source_service, &a.target_service).cmp(&(
+            &b.project,
+            &b.source_service,
+            &b.target_service,
+        ))
+    });
+    (planned, dependencies, diagnostics)
 }
 
-fn read_source(source: &ComposeSource) -> Result<Vec<(String, Vec<String>)>, String> {
+fn read_source(source: &ComposeSource) -> Result<Vec<ParsedService>, String> {
     let path = Path::new(&source.path);
     let mut contents = Vec::new();
     open_regular_file(path)
@@ -160,7 +193,32 @@ fn read_source(source: &ComposeSource) -> Result<Vec<(String, Vec<String>)>, Str
                 ));
             }
         }
-        result.push((name.to_owned(), profiles));
+        let mut dependencies = definition.depends_on.unwrap_or_default();
+        for (dependency, condition) in &dependencies {
+            reject_interpolation(dependency)?;
+            if let Some(condition) = condition {
+                reject_interpolation(condition)?;
+            }
+            if !valid_service_identifier(dependency) {
+                return Err(format!(
+                    "unsupported dependency service identifier {dependency:?}"
+                ));
+            }
+        }
+        dependencies.sort_by(|a, b| a.0.cmp(&b.0));
+        dependencies.dedup_by(|a, b| a.0 == b.0);
+        result.push((name.to_owned(), profiles, dependencies));
+    }
+    let service_names: HashSet<&str> = result.iter().map(|(name, _, _)| name.as_str()).collect();
+    for (service, _, dependencies) in &result {
+        if let Some((missing, _)) = dependencies
+            .iter()
+            .find(|(dependency, _)| !service_names.contains(dependency.as_str()))
+        {
+            return Err(format!(
+                "unsupported dependency in service {service}: service {missing} is not defined"
+            ));
+        }
     }
     Ok(result)
 }
@@ -332,6 +390,7 @@ impl<'de> Deserialize<'de> for ComposeServices {
 
 struct ComposeService {
     profiles: Option<Vec<String>>,
+    depends_on: Option<Vec<ServiceDependency>>,
     extends: bool,
     merge: bool,
 }
@@ -351,7 +410,8 @@ impl<'de> Deserialize<'de> for ComposeService {
             where
                 A: MapAccess<'de>,
             {
-                let (mut profiles, mut extends, mut merge) = (None, false, false);
+                let (mut profiles, mut depends_on, mut extends, mut merge) =
+                    (None, None, false, false);
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "profiles" => {
@@ -359,6 +419,12 @@ impl<'de> Deserialize<'de> for ComposeService {
                                 return Err(serde::de::Error::custom("duplicate profiles key"));
                             }
                             profiles = Some(map.next_value::<Vec<String>>()?);
+                        }
+                        "depends_on" => {
+                            if depends_on.is_some() {
+                                return Err(serde::de::Error::custom("duplicate depends_on key"));
+                            }
+                            depends_on = Some(map.next_value::<DependsOn>()?.0);
                         }
                         "extends" => {
                             map.next_value::<IgnoredAny>()?;
@@ -375,11 +441,106 @@ impl<'de> Deserialize<'de> for ComposeService {
                 }
                 Ok(ComposeService {
                     profiles,
+                    depends_on,
                     extends,
                     merge,
                 })
             }
         }
         deserializer.deserialize_map(ServiceVisitor(PhantomData))
+    }
+}
+
+struct DependsOn(Vec<ServiceDependency>);
+
+impl<'de> Deserialize<'de> for DependsOn {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DependsVisitor(PhantomData<()>);
+        impl<'de> Visitor<'de> for DependsVisitor {
+            type Value = DependsOn;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a dependency list or mapping")
+            }
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::new();
+                while let Some(value) = seq.next_element::<String>()? {
+                    values.push((value, None));
+                }
+                Ok(DependsOn(values))
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut values = Vec::new();
+                let mut seen = HashSet::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    if !seen.insert(name.clone()) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate dependency key {name}"
+                        )));
+                    }
+                    let options = map.next_value::<DependencyOptions>()?;
+                    values.push((name, options.condition));
+                }
+                Ok(DependsOn(values))
+            }
+        }
+        deserializer.deserialize_any(DependsVisitor(PhantomData))
+    }
+}
+
+#[derive(Default)]
+struct DependencyOptions {
+    condition: Option<String>,
+}
+impl<'de> Deserialize<'de> for DependencyOptions {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptionsVisitor(PhantomData<()>);
+        impl<'de> Visitor<'de> for OptionsVisitor {
+            type Value = DependencyOptions;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("dependency options")
+            }
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut condition = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "condition" {
+                        if condition.is_some() {
+                            return Err(serde::de::Error::custom(
+                                "duplicate dependency condition key",
+                            ));
+                        }
+                        condition = Some(map.next_value::<String>()?);
+                    } else {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                if condition.as_deref().is_some_and(|value| {
+                    !matches!(
+                        value,
+                        "service_started" | "service_healthy" | "service_completed_successfully"
+                    )
+                }) {
+                    return Err(serde::de::Error::custom(
+                        "unsupported Compose dependency condition",
+                    ));
+                }
+                Ok(DependencyOptions { condition })
+            }
+        }
+        deserializer.deserialize_map(OptionsVisitor(PhantomData))
     }
 }

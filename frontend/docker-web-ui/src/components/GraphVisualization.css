@@ -7,6 +7,7 @@
   --network-text: #42492d;
   --graph-edge: #77736b;
   --namespace-edge: #a24f21;
+  --compose-edge: #6840a5;
   --graph-background: #ffffff;
   --graph-highlight: #986113;
   display: flex;
@@ -30,6 +31,7 @@
   --network-text: #e1e7cc;
   --graph-edge: #a6a195;
   --namespace-edge: #ffad73;
+  --compose-edge: #c4a2ff;
   --graph-background: #20211f;
   --graph-highlight: #efb760;
 }
@@ -255,4 +257,18 @@
   border: 4px solid transparent;
   border-right: 0;
   border-left-color: var(--namespace-edge);
+}
+
+.compose-edge-icon {
+  border-top: 2px dotted var(--compose-edge);
+  position: relative;
+}
+.compose-edge-icon::after {
+  content: '';
+  position: absolute;
+  right: 0;
+  top: -4px;
+  border-top: 3px solid transparent;
+  border-bottom: 3px solid transparent;
+  border-left: 4px solid var(--compose-edge);
 }
