@@ -37,8 +37,8 @@ fn load_with_valid_config_file_returns_config_object() {
 }
 
 #[test_log::test]
-fn load_with_unsupported_auth_returns_clear_secret_free_error() {
-    // GIVEN a config that requests unsupported authentication
+fn load_with_malformed_password_hash_returns_secret_free_error() {
+    // GIVEN a config with an invalid stored password hash
     let config_content = r#"
         discovery_interval: 30
         docker_socket_path: "/var/run/docker.sock"
@@ -46,20 +46,48 @@ fn load_with_unsupported_auth_returns_clear_secret_free_error() {
         bind_address: "127.0.0.1:8080"
         frontend_theme: "light"
         auth:
-          username: "admin"
           password_hash: "must-not-be-logged"
+          secure_cookie: false
+          public_origin: "http://localhost"
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
     // WHEN the config file is loaded
     let result = Config::load(config_path);
 
-    // THEN authentication is rejected without exposing its secret
+    // THEN the invalid hash is rejected without exposing its secret
     let Err(ConfigError::ValidationError(message)) = result else {
         panic!("expected unsupported authentication to be rejected");
     };
-    assert!(message.contains("Authentication configuration is not supported"));
+    assert!(
+        message.contains("password_hash must be an Argon2id PHC hash with bounded work factors")
+    );
     assert!(!message.contains("must-not-be-logged"));
+}
+
+#[test_log::test]
+fn load_with_non_loopback_http_auth_origin_fails_closed() {
+    // GIVEN authentication configured for a public HTTP origin
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 120
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        auth:
+          password_file: "/not-read-before-origin-validation"
+          public_origin: "http://inventory.example.com"
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN configuration is loaded
+    let result = Config::load(config_path);
+
+    // THEN insecure public HTTP authentication is rejected before reading secrets
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected public HTTP auth origin to be rejected");
+    };
+    assert!(message.contains("public_origin must be an exact HTTP or HTTPS origin"));
 }
 
 #[test_log::test]

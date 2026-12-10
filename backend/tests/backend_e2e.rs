@@ -5,6 +5,7 @@ mod e2e_support;
 
 use std::{collections::HashMap, fs, path::PathBuf, time::Duration};
 
+use argon2::{Argon2, password_hash::PasswordHasher};
 use bollard::models::{HostConfig, PortBinding};
 use e2e_support::{E2eHarness, HarnessOverrides, fixtures};
 use serde_json::Value;
@@ -12,6 +13,152 @@ use serde_json::Value;
 const DEMO_NETWORKS: [(&str, usize); 3] = [("frontend", 2), ("backend", 3), ("data", 4)];
 const DEMO_CONTAINER_COMMAND: [&str; 3] = ["sh", "-c", "sleep 3600"];
 const DEMO_HOLD_SECONDS_DEFAULT: u64 = 900;
+
+#[tokio::test]
+async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
+    // GIVEN a backend configured with an Argon2 password hash in an isolated Docker fixture
+    let hash = Argon2::default()
+        .hash_password(b"correct-horse")
+        .unwrap()
+        .to_string();
+    let auth_yaml = format!(
+        "password_hash: {hash}\nsession_ttl_seconds: 60\nsecure_cookie: false\npublic_origin: http://localhost"
+    );
+    let overrides = HarnessOverrides::new().config("auth", &auth_yaml);
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // WHEN unauthenticated inventory and public session status are requested
+            let (status, body) = h.get("/api/topology").await;
+            // THEN inventory access is denied and the sign-in boundary remains public
+            assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
+            assert_eq!(body["error"], "authentication required");
+            let (status, body) = h.get("/api/auth/status").await;
+            assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            assert_eq!(body["enabled"], true);
+            assert_eq!(body["authenticated"], false);
+
+            // WHEN an HTTPS origin is sent against the configured HTTP origin
+            let response = h
+                .http
+                .post(format!("{}/api/auth/login", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "https://localhost")
+                .json(&serde_json::json!({"password":"correct-horse"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+
+            // WHEN an incorrect password is submitted from the configured origin
+            let response = h
+                .http
+                .post(format!("{}/api/auth/login", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "http://localhost")
+                .json(&serde_json::json!({"password":"wrong-password"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+            let response = h
+                .http
+                .post(format!("{}/api/auth/login", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "http://localhost")
+                .json(&serde_json::json!({"password":"wrong-password"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+
+            // WHEN the valid password is submitted from the configured origin
+            let response = h
+                .http
+                .post(format!("{}/api/auth/login", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "http://localhost")
+                .json(&serde_json::json!({"password":"correct-horse"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            let cookie = response
+                .headers()
+                .get(reqwest::header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+
+            // THEN inventory becomes accessible, and sign-out revokes that session
+            let response = h
+                .http
+                .get(format!("{}/api/topology", h.base_url))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let response = h
+                .http
+                .post(format!("{}/api/auth/logout", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "http://localhost")
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            let response = h
+                .http
+                .get(format!("{}/api/topology", h.base_url))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+            // WHEN a fresh session is left idle beyond its configured lifetime
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let response = h
+                .http
+                .post(format!("{}/api/auth/login", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "http://localhost")
+                .json(&serde_json::json!({"password":"correct-horse"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            let expiring_cookie = response
+                .headers()
+                .get(reqwest::header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            tokio::time::sleep(Duration::from_secs(61)).await;
+
+            // THEN the expired session cannot retrieve inventory
+            let response = h
+                .http
+                .get(format!("{}/api/topology", h.base_url))
+                .header(reqwest::header::COOKIE, &expiring_cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        })
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn backend_serves_http_against_an_isolated_docker_engine() {
@@ -270,10 +417,12 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                         && service["profile_state"] == "inactive")
             );
             assert!(
-                !planned.iter().any(|service| service["project"] == "planned-project"
-                    && (service["service"] == "stopped"
-                        || service["service"] == "replica"
-                        || service["service"] == "running"))
+                !planned
+                    .iter()
+                    .any(|service| service["project"] == "planned-project"
+                        && (service["service"] == "stopped"
+                            || service["service"] == "replica"
+                            || service["service"] == "running"))
             );
             for id in [&stopped.id, &replica_a.id, &replica_b.id] {
                 assert!(

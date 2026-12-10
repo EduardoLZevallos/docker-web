@@ -163,7 +163,45 @@ def container_id(compose, service):
 
 def verify_health(curl):
     health = json.loads(curl(f"{WEB_URL}/api/health").stdout)
-    require(health["status"] == "healthy" and health["docker"] is True, f"unhealthy API: {health}")
+    require(health["status"] == "healthy" and health.get("docker", True) is True, f"unhealthy API: {health}")
+
+
+def verify_password_auth(inner, compose, curl, backend, execute):
+    status = json.loads(curl(f"{WEB_URL}/api/auth/status").stdout)
+    require(status["enabled"] is True and status["authenticated"] is False, f"unexpected auth status: {status}")
+    direct = inner("exec", backend, "sh", "-c", "wget -S -q -O - http://127.0.0.1:3000/api/topology 2>&1", capture=True, check=False)
+    require(b"401 Unauthorized" in direct.stdout,
+            f"direct backend inventory request was not denied: {direct.stdout!r}")
+
+    # curl is installed in the DinD fixture itself, where 127.0.0.1:8080 is the published web port.
+    def http(*args):
+        return execute("curl", "--silent", "--show-error", *args, capture=True, check=False)
+
+    origin = "http://127.0.0.1:8080"
+    wrong = http("-o", "/tmp/docker-web-auth", "-w", "%{http_code}", "-H", f"Origin: {origin}",
+                 "-H", "Content-Type: application/json", "--data", '{"password":"wrong-password"}',
+                 f"{WEB_URL}/api/auth/login")
+    require(wrong.stdout.strip() == b"401", f"wrong password was not rejected: {wrong.stdout!r}")
+    time.sleep(2)
+    login = http("-o", "/tmp/docker-web-auth", "-w", "%{http_code}", "-c", "/tmp/docker-web-cookies",
+                 "-H", f"Origin: {origin}", "-H", "Content-Type: application/json",
+                 "--data", '{"password":"isolated-smoke-password"}', f"{WEB_URL}/api/auth/login")
+    require(login.stdout.strip() == b"204", f"valid sign-in failed: {login.stdout!r}")
+    topology = http("-b", "/tmp/docker-web-cookies", "-o", "/tmp/docker-web-topology", "-w", "%{http_code}",
+                    f"{WEB_URL}/api/topology")
+    require(topology.stdout.strip() == b"200", f"authenticated inventory request failed: {topology.stdout!r}")
+    logout = http("-b", "/tmp/docker-web-cookies", "-c", "/tmp/docker-web-cookies", "-o", "/tmp/docker-web-auth",
+                  "-w", "%{http_code}", "-X", "POST", "-H", f"Origin: {origin}", f"{WEB_URL}/api/auth/logout")
+    require(logout.stdout.strip() == b"204", f"sign-out failed: {logout.stdout!r}")
+    rejected = http("-b", "/tmp/docker-web-cookies", "-o", "/tmp/docker-web-auth", "-w", "%{http_code}",
+                    f"{WEB_URL}/api/topology")
+    require(rejected.stdout.strip() == b"401", f"signed-out inventory request was not rejected: {rejected.stdout!r}")
+    page = http("-o", "/tmp/docker-web-shell", "-w", "%{http_code}", f"{WEB_URL}/")
+    require(page.stdout.strip() == b"200", "public sign-in shell was not served")
+    relogin = http("-o", "/tmp/docker-web-auth", "-w", "%{http_code}", "-c", "/tmp/docker-web-cookies",
+                   "-H", f"Origin: {origin}", "-H", "Content-Type: application/json",
+                   "--data", '{"password":"isolated-smoke-password"}', f"{WEB_URL}/api/auth/login")
+    require(relogin.stdout.strip() == b"204", f"could not establish isolated inventory session: {relogin.stdout!r}")
 
 
 class ScriptAsset(HTMLParser):
@@ -210,7 +248,7 @@ def browser_homepage_check(port, mode, run_id, container_id, network_id, trace_p
 
 
 def homepage_fixture(inner, compose, curl, run_id, fixture_container_id, network_id,
-                     fixture_dir, host_port, name, compose_file, trace_dir):
+                     fixture_dir, host_port, name, compose_file, trace_dir, auth=False):
     homepage_host = f"homepage.localhost:{host_port}"
     denied_host = f"unlisted.localhost:{host_port}"
     app_host = f"docker-web.localhost:{host_port}"
@@ -348,13 +386,25 @@ http {{
     require(expected_policy in headers, f"unexpected allowed framing policy: {headers}")
     require(not any(line.startswith(b"x-frame-options:") for line in headers),
             "allowed deployment still emits a conflicting X-Frame-Options header")
-    browser_homepage_check(host_port, "allowed", run_id, fixture_container_id, network_id,
+    browser_mode = "auth" if auth else "allowed"
+    if auth:
+        (fixture_dir / "auth-compose.yaml").write_text(
+            "services:\n  backend:\n    environment:\n"
+            "      DOCKER_WEB_PASSWORD_FILE: /run/secrets/docker-web-password\n"
+            f"      DOCKER_WEB_PUBLIC_ORIGIN: https://docker-web.localhost:{host_port}\n"
+            "      DOCKER_WEB_SECURE_COOKIE: 'true'\n      DOCKER_WEB_COOKIE_SAME_SITE: none\n"
+            "    volumes:\n      - /fixtures/password:/run/secrets/docker-web-password:ro\n", encoding="utf-8")
+        compose("up", "-d", "--no-build", "--pull", "never", "--no-deps", "--force-recreate", "backend")
+        wait_for(lambda: inner("inspect", "-f", "{{.State.Health.Status}}", container_id(compose, "backend"),
+                               capture=True, check=False).stdout.strip() == b"healthy",
+                 60, "HTTPS-origin auth backend did not become healthy")
+    browser_homepage_check(host_port, browser_mode, run_id, fixture_container_id, network_id,
                            trace_dir / f"homepage-allowed-{run_id}.zip")
     logs = inner("logs", f"{run_id}-homepage", capture=True, check=False).stdout
     print(f"Homepage logs: {logs.decode(errors='replace')[-2000:]}", flush=True)
 
 
-def verify_inventory(inner, curl, run_id):
+def verify_inventory(inner, curl, run_id, auth=False):
     network = f"docker-web-smoke-net-{run_id}"
     container = f"docker-web-smoke-container-{run_id}"
     inner("network", "create", network, quiet=True)
@@ -370,7 +420,8 @@ def verify_inventory(inner, curl, run_id):
     verify_health(curl)
     inventory = {}
     for endpoint in ("containers", "networks", "topology"):
-        headers, body = response_parts(curl("-D", "-", f"{WEB_URL}/api/{endpoint}"))
+        auth_args = ("-b", "/tmp/docker-web-cookies") if auth else ()
+        headers, body = response_parts(curl(*auth_args, "-D", "-", f"{WEB_URL}/api/{endpoint}"))
         require(b"cache-control: no-store" in headers, f"{endpoint} is missing no-store header")
         inventory[endpoint] = json.loads(body)
 
@@ -394,7 +445,7 @@ def verify_inventory(inner, curl, run_id):
     return container_id, network_id
 
 
-def smoke(mode, bundle, compose_file, homepage=False):
+def smoke(mode, bundle, compose_file, homepage=False, auth=False):
     docker("compose", "version", quiet=True)
     docker("info", quiet=True)
     version = docker("version", "--format", "{{.Server.Version}}", capture=True)
@@ -404,7 +455,7 @@ def smoke(mode, bundle, compose_file, homepage=False):
 
     run_id = f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(2)}"
     name = f"docker-web-smoke-{run_id}"
-    fixture_dir = Path(tempfile.mkdtemp(prefix="docker-web-homepage-")) if homepage else None
+    fixture_dir = Path(tempfile.mkdtemp(prefix="docker-web-smoke-")) if homepage or auth else None
     host_port = None
     execute = partial(docker, "exec", name)
 
@@ -413,19 +464,28 @@ def smoke(mode, bundle, compose_file, homepage=False):
             return docker("exec", "-i", name, "docker", *args, **kwargs)
         return execute("docker", *args, **kwargs)
 
+    compose_args = ["-p", name, "-f", f"/bundle/{compose_file}"]
+    if auth:
+        (fixture_dir / "password").write_text("isolated-smoke-password\n", encoding="utf-8")
+        (fixture_dir / "auth-compose.yaml").write_text(
+            "services:\n  backend:\n    environment:\n      DOCKER_WEB_PASSWORD_FILE: /run/secrets/docker-web-password\n"
+            "      DOCKER_WEB_PUBLIC_ORIGIN: http://127.0.0.1:8080\n      DOCKER_WEB_SECURE_COOKIE: 'false'\n"
+            "    volumes:\n      - /fixtures/password:/run/secrets/docker-web-password:ro\n", encoding="utf-8")
+        compose_args.extend(("-f", "/fixtures/auth-compose.yaml"))
     compose = partial(
         docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
         "-e", "DOCKER_WEB_FRAME_ANCESTORS=",
-        name, "docker", "compose", "-p", name, "-f", f"/bundle/{compose_file}",
+        name, "docker", "compose", *compose_args,
     )
     curl = partial(execute, "curl", "--fail", "--silent", "--show-error", capture=True)
     print(f"Starting private {DIND_IMAGE} for {mode} smoke ({run_id})", flush=True)
     fixture_args = ["run", "-d", "--privileged", "--name", name,
                     "--label", f"com.docker-web.production-smoke={run_id}",
                     "--mount", f"type=bind,source={bundle},target=/bundle,readonly"]
-    if homepage:
-        fixture_args.extend(("-p", "127.0.0.1::8443", "--mount",
-                             f"type=bind,source={fixture_dir},target=/fixtures,readonly"))
+    if fixture_dir:
+        if homepage:
+            fixture_args.extend(("-p", "127.0.0.1::8443"))
+        fixture_args.extend(("--mount", f"type=bind,source={fixture_dir},target=/fixtures,readonly"))
     fixture_args.extend((DIND_IMAGE, "dockerd", "--host=unix:///var/run/docker.sock", "--storage-driver=overlay2"))
     fixture = docker(*fixture_args, capture=True).stdout.decode().strip()
     try:
@@ -461,8 +521,8 @@ def smoke(mode, bundle, compose_file, homepage=False):
             services[service] = verify_service(service, container, inner)
         verify_proxy(inner, container_id(compose, "docker-socket-proxy"))
         wait_for(
-            lambda: curl(f"{WEB_URL}/api/topology", check=False).returncode == 0,
-            15, "topology did not recover after proxy rate limiting",
+            lambda: (curl(f"{WEB_URL}/api/auth/status", check=False).returncode == 0 if auth else curl(f"{WEB_URL}/api/topology", check=False).returncode == 0),
+            15, "API did not recover after proxy rate limiting",
         )
         compose("up", "-d", "--no-build", "--pull", "never", "--no-deps",
                 "--force-recreate", "docker-socket-proxy")
@@ -478,7 +538,9 @@ def smoke(mode, bundle, compose_file, homepage=False):
         verify_socket(inner, proxy)
         verify_health(curl)
         verify_web(curl)
-        fixture_container, fixture_network = verify_inventory(inner, curl, run_id)
+        if auth:
+            verify_password_auth(inner, compose, curl, container_id(compose, "backend"), execute)
+        fixture_container, fixture_network = verify_inventory(inner, curl, run_id, auth=auth)
 
         ports = services["web"]["NetworkSettings"]["Ports"].get("8080/tcp")
         require(
@@ -495,7 +557,7 @@ def smoke(mode, bundle, compose_file, homepage=False):
             trace_dir = ROOT / "frontend/docker-web-ui/test-results"
             trace_dir.mkdir(exist_ok=True)
             homepage_fixture(inner, compose, curl, run_id, fixture_container, fixture_network,
-                             fixture_dir, host_port, name, compose_file, trace_dir)
+                             fixture_dir, host_port, name, compose_file, trace_dir, auth=auth)
     except BaseException:
         compose("ps", "-a", check=False)
         compose("logs", "--tail", "80", check=False)
@@ -526,6 +588,7 @@ def main():
     build = modes.add_parser("build")
     build.add_argument("--homepage", action="store_true",
                        help="also run the isolated official Homepage browser smoke")
+    build.add_argument("--auth", action="store_true", help="also check password auth through production nginx")
     prebuilt = modes.add_parser("prebuilt")
     prebuilt.add_argument("compose_file", type=Path)
     args = parser.parse_args()
@@ -544,7 +607,7 @@ def main():
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, interrupt)
     try:
-        smoke(args.mode, path.parent, path.name, homepage=getattr(args, "homepage", False))
+        smoke(args.mode, path.parent, path.name, homepage=getattr(args, "homepage", False), auth=getattr(args, "auth", False))
     except Interrupted as error:
         return 128 + error.signum
     except (OSError, subprocess.SubprocessError, ValueError, KeyError) as error:

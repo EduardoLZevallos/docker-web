@@ -52,6 +52,10 @@ try {
     await expect.poll(() => diagnostics.join('\n')).toMatch(/X-Frame-Options|frame-ancestors/i);
     await directPage.close();
   } else {
+    if (mode === 'auth') {
+      await frame.getByLabel('Password').fill('isolated-smoke-password');
+      await frame.getByRole('button', { name: 'Sign in' }).click();
+    }
     await expect(frame.getByTestId('app-root')).toBeVisible({ timeout: 30000 });
     await expect(frame.getByTestId('topology-graph')).toBeVisible();
     await expect(frame.getByTestId('node-select-container-' + containerId)).toBeVisible();

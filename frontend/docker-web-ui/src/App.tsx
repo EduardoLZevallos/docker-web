@@ -5,7 +5,8 @@ import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
-import { ApiError, fetchRuntimeConfig, fetchTopology } from './services/api';
+import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, signIn, signOut } from './services/api';
+import type { AuthStatus } from './services/api';
 import type {
   LastSuccess,
   NodeSelection,
@@ -74,6 +75,9 @@ function App() {
   const [selectionNotice, setSelectionNotice] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const configRef = useRef<RuntimeConfig | null>(null);
   const intervalRef = useRef(FALLBACK_INTERVAL_SECONDS);
@@ -81,6 +85,48 @@ function App() {
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
   const mountedRef = useRef(false);
+  const authenticatedRef = useRef(false);
+  const authExpiryTimerRef = useRef<number | null>(null);
+
+  const invalidateSession = useCallback(() => {
+    authenticatedRef.current = false;
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+    timerRef.current = null;
+    authExpiryTimerRef.current = null;
+    abortRef.current?.abort();
+    configRef.current = null;
+    intervalRef.current = FALLBACK_INTERVAL_SECONDS;
+    setConfig(null);
+    setTopology(null);
+    setSelection(null);
+    setLastSuccess(null);
+    setQuery('');
+    setNetworkId('');
+    setPublishedOnly(false);
+    setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
+  }, []);
+
+  const scheduleAuthExpiry = useCallback((status: AuthStatus) => {
+    authenticatedRef.current = status.authenticated;
+    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+    authExpiryTimerRef.current = null;
+    if (
+      status.enabled &&
+      status.authenticated &&
+      typeof status.expires_in_seconds === 'number' &&
+      Number.isFinite(status.expires_in_seconds)
+    ) {
+      const wakeAfter = Math.min(
+        status.expires_in_seconds * 1000 + 250,
+        2_147_000_000,
+      );
+      authExpiryTimerRef.current = window.setTimeout(
+        () => window.dispatchEvent(new Event('docker-web-auth-check')),
+        wakeAfter,
+      );
+    }
+  }, []);
 
   const runRefreshCycle = useCallback(async () => {
     if (refreshInFlightRef.current || !mountedRef.current) {
@@ -142,7 +188,7 @@ function App() {
       abortRef.current = null;
       refreshInFlightRef.current = false;
 
-      if (mountedRef.current) {
+      if (mountedRef.current && !controller.signal.aborted && authenticatedRef.current) {
         setIsInitialLoad(false);
         setIsRefreshing(false);
         intervalRef.current = nextInterval;
@@ -160,7 +206,24 @@ function App() {
 
   useEffect(() => {
     mountedRef.current = true;
-    void runRefreshCycle();
+    window.addEventListener('docker-web-auth-required', invalidateSession);
+    const recheckSession = () => {
+      void fetchAuthStatus().then((status) => {
+        setAuthStatus(status);
+        scheduleAuthExpiry(status);
+        if (status.enabled && !status.authenticated) invalidateSession();
+      }).catch((error: unknown) => {
+        invalidateSession();
+        setAuthError(describeError(error));
+      });
+    };
+    window.addEventListener('docker-web-auth-check', recheckSession);
+    void fetchAuthStatus().then((status) => {
+      if (!mountedRef.current) return;
+      setAuthStatus(status);
+      scheduleAuthExpiry(status);
+      if (status.authenticated) void runRefreshCycle();
+    }).catch((error: unknown) => setAuthError(describeError(error)));
 
     return () => {
       mountedRef.current = false;
@@ -169,8 +232,11 @@ function App() {
         timerRef.current = null;
       }
       abortRef.current?.abort();
+      if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+      window.removeEventListener('docker-web-auth-required', invalidateSession);
+      window.removeEventListener('docker-web-auth-check', recheckSession);
     };
-  }, [runRefreshCycle]);
+  }, [runRefreshCycle, invalidateSession, scheduleAuthExpiry]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -309,6 +375,56 @@ function App() {
     setProfileStateFilter('all');
   }, []);
 
+  const handleSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setAuthError(null);
+    try {
+      await signIn(password);
+      const status = await fetchAuthStatus();
+      setAuthStatus(status);
+      scheduleAuthExpiry(status);
+      setPassword('');
+      if (status.enabled && !status.authenticated) {
+        throw new Error(
+          'Sign-in did not establish a session. Check that cookies are enabled for this origin.',
+        );
+      }
+      if (status.authenticated) handleRefresh();
+    } catch (error) {
+      setAuthError(describeError(error));
+    }
+  };
+  const handleSignOut = async () => {
+    try {
+      await signOut();
+      invalidateSession();
+    } catch (error) {
+      setAuthError(describeError(error));
+    }
+  };
+  const handleAuthRetry = async () => {
+    setAuthError(null);
+    try {
+      const status = await fetchAuthStatus();
+      setAuthStatus(status);
+      scheduleAuthExpiry(status);
+      if (status.authenticated) handleRefresh();
+    } catch (error) { setAuthError(describeError(error)); }
+  };
+
+  if (authStatus === null) return <main className="app auth-shell" aria-live="polite">{authError ?? 'Loading…'}{authError && <button type="button" onClick={() => void handleAuthRetry()}>Retry</button>}</main>;
+  if (authStatus.enabled && !authStatus.authenticated) return (
+    <main className={`app auth-shell ${theme === 'dark' ? 'dark-mode' : ''}`}>
+      <form className="auth-card" onSubmit={(event) => void handleSignIn(event)}>
+        <h1>Docker Web</h1><p>Sign in to view Docker inventory.</p>
+        <label htmlFor="auth-password">Password</label>
+        <input id="auth-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required autoFocus />
+        {authError && <p role="alert">{authError}</p>}
+        <button type="submit">Sign in</button>
+      </form>
+    </main>
+  );
+
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
   const totalNetworks = display?.totalNetworks ?? topology?.networks.length ?? 0;
@@ -386,11 +502,13 @@ function App() {
             isDarkMode={theme === 'dark'}
             onToggle={handleThemeToggle}
           />
+          {authStatus.enabled && <button type="button" className="refresh-button" onClick={() => void handleSignOut()}>Sign out</button>}
         </div>
       </header>
 
       <main className="app-main">
         <div className="notice-stack">
+
           {selectionNotice && <div className="notice notice-info" role="status" data-testid="selection-reconciled-notice">{selectionNotice}</div>}
           {(topology?.compose_diagnostics.length ?? 0) > 0 && (
             <div className="notice notice-warning" role="status" data-testid="compose-source-diagnostics">
@@ -401,6 +519,8 @@ function App() {
               Docker inventory remains available; planned services from failed sources are omitted.
             </div>
           )}
+{authError && <div className="notice notice-error" role="alert">{authError}</div>}
+
           {isInitialLoad && (
             <div
               className="notice notice-info"
