@@ -18,16 +18,16 @@ thiserror = "2.0"  # For error handling
 validator = { version = "0.21", features = ["derive"] }
 log = "0.4"        # Logging interface
 env_logger = "0.11"  # Logging implementation
-bollard = { version = "0.19.4", default-features = false, features = ["http", "pipe"] }  # Docker API client over the local socket
+bollard = { version = "0.19.4", default-features = false, features = ["http", "pipe", "ssl"] }  # Docker API client over local and mutual TLS transports
 tokio = { version = "1.32", features = ["full"] }  # Async runtime for bollard
 actix-web = "4.4"  # Web framework for REST API
 serde_json = "1.0"  # JSON serialization
 dotenvy = "0.15.7"
 actix-cors = "0.7.1"
 time = { version = "0.3.53", features = ["formatting"] }
+futures-util = "0.3.34"
 
 [dev-dependencies]
-futures-util = "0.3"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
 tempfile = "3.8"    # For creating temporary test files
 test-log = "0.2"    # For capturing logs in tests

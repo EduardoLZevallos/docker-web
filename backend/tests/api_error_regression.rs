@@ -14,6 +14,7 @@ async fn list_networks_broken_socket_returns_generic_service_unavailable() {
     let config = Config {
         discovery_interval: 30,
         docker_socket_path: socket_path.to_string_lossy().into_owned(),
+        docker_hosts: Vec::new(),
         docker_timeout_seconds: 1,
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),

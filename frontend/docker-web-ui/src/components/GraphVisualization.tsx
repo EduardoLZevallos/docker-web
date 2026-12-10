@@ -217,12 +217,17 @@ function compactGraphLabel(name: string, id: string, measureText: TextWidth): st
 }
 
 function graphLabels(topology: Topology, measureText: TextWidth): Map<string, string> {
+  const scopedName = (hostId: string | null | undefined, name: string) => {
+    if (topology.hosts.length < 2 || !hostId) return name;
+    const host = topology.hosts.find((candidate) => candidate.id === hostId);
+    return host ? `${host.name} · ${name}` : name;
+  };
   const entries = [
     ...topology.containers.map((item) => ({
-      key: `container:${item.id}`, id: item.id, name: item.name,
+      key: `container:${item.id}`, id: item.id, name: scopedName(item.host_id, item.name),
     })),
     ...topology.networks.map((item) => ({
-      key: `network:${item.id}`, id: item.id, name: item.name,
+      key: `network:${item.id}`, id: item.id, name: scopedName(item.host_id, item.name),
     })),
   ].sort((a, b) => a.id.localeCompare(b.id));
   const labels = new Map(entries.map(({ key, id, name }) => [

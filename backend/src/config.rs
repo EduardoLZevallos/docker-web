@@ -38,6 +38,11 @@ pub struct Config {
     #[validate(custom(function = "validate_socket_path"))]
     pub docker_socket_path: String,
 
+    /// Explicit Docker engines to include in the topology. When omitted, the
+    /// legacy `docker_socket_path` is used as a single local engine.
+    #[serde(default)]
+    pub docker_hosts: Vec<DockerHostConfig>,
+
     #[validate(range(
         min = 1,
         max = 300,
@@ -57,6 +62,34 @@ pub struct Config {
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
+}
+
+/// Connection and LAN metadata for one named Docker Engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct DockerHostConfig {
+    #[validate(length(min = 1))]
+    pub id: String,
+    #[validate(length(min = 1))]
+    pub name: String,
+    /// Docker API URL. Use `unix:///...` locally and `https://...` for TLS.
+    pub endpoint: String,
+    /// Address assigned to this Docker host on the configured LAN.
+    #[serde(default)]
+    pub lan_address: Option<String>,
+    /// LAN CIDRs visible in this installation's topology.
+    #[serde(default)]
+    pub lan_subnets: Vec<String>,
+    /// CA, client certificate, and key paths for authenticated TLS endpoints.
+    #[serde(default)]
+    pub tls: Option<DockerTlsConfig>,
+}
+
+/// Mutual TLS credentials for a remote Docker Engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct DockerTlsConfig {
+    pub ca_cert: PathBuf,
+    pub client_cert: PathBuf,
+    pub client_key: PathBuf,
 }
 
 fn validate_socket_path(path: &str) -> Result<(), ValidationError> {
@@ -128,6 +161,70 @@ impl Config {
             let message = "Authentication configuration is not supported";
             error!("Configuration validation failed: {}", message);
             return Err(ConfigError::ValidationError(message.to_string()));
+        }
+
+        let mut host_ids = std::collections::HashSet::new();
+        for host in &config.docker_hosts {
+            host.validate().map_err(|errors| {
+                ConfigError::ValidationError(format!("Invalid Docker host: {errors}"))
+            })?;
+            if !host_ids.insert(&host.id) {
+                return Err(ConfigError::ValidationError(format!(
+                    "Duplicate Docker host ID: {}",
+                    host.id
+                )));
+            }
+            if host.endpoint.is_empty() {
+                return Err(ConfigError::ValidationError(
+                    "Docker host endpoint cannot be empty".into(),
+                ));
+            }
+            if host.tls.is_some()
+                && !host.endpoint.starts_with("https://")
+                && !host.endpoint.starts_with("tcp://")
+            {
+                return Err(ConfigError::ValidationError(format!(
+                    "Docker host {} uses TLS credentials but its endpoint is not HTTPS/TCP",
+                    host.id
+                )));
+            }
+            if host.tls.is_none()
+                && (host.endpoint.starts_with("https://")
+                    || host.endpoint.starts_with("tcp://")
+                    || host.endpoint.starts_with("http://"))
+            {
+                return Err(ConfigError::ValidationError(format!(
+                    "Remote Docker host {} must use authenticated TLS",
+                    host.id
+                )));
+            }
+            if host
+                .lan_address
+                .as_deref()
+                .is_some_and(|address| address.parse::<std::net::IpAddr>().is_err())
+            {
+                return Err(ConfigError::ValidationError(format!(
+                    "Docker host {} has an invalid LAN address",
+                    host.id
+                )));
+            }
+            for subnet in &host.lan_subnets {
+                let valid = subnet.rsplit_once('/').is_some_and(|(address, prefix)| {
+                    address
+                        .parse::<std::net::IpAddr>()
+                        .ok()
+                        .zip(prefix.parse::<u8>().ok())
+                        .is_some_and(|(address, prefix)| {
+                            prefix <= if address.is_ipv4() { 32 } else { 128 }
+                        })
+                });
+                if !valid {
+                    return Err(ConfigError::ValidationError(format!(
+                        "Docker host {} has an invalid LAN subnet: {subnet}",
+                        host.id
+                    )));
+                }
+            }
         }
 
         // Validate configuration
