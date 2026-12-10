@@ -1,9 +1,10 @@
-import type { Container, ContainerPort, Network, NodeSelection } from '../types';
+import type { Container, ContainerPort, Network, NodeSelection, Topology } from '../types';
 import { formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyList.css';
 
 interface TopologyListProps {
   containers: Container[];
+  plannedServices: Topology['planned_services'];
   networks: Network[];
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection) => void;
@@ -16,6 +17,7 @@ interface TopologyListProps {
 
 function TopologyList({
   containers,
+  plannedServices,
   networks,
   selection,
   onSelect,
@@ -38,6 +40,24 @@ function TopologyList({
     >
       <h2 id="topology-list-heading">Topology nodes</h2>
 
+      <div
+        className="topology-list-group"
+        data-testid="topology-list-planned-services"
+      >
+        <h3>Planned Compose services</h3>
+        {plannedServices.length === 0 ? <p className="list-empty">No planned services.</p> : (
+          <ul className="node-list">{plannedServices.map((service) => {
+            const selected = selection?.kind === 'planned-service' && selection.id === service.id;
+            return <li key={service.id}><button type="button" className={`node-list-button ${selected ? 'is-selected' : ''}`}
+              onClick={() => onSelect({ kind: 'planned-service', id: service.id, project: service.project, service: service.service })} aria-pressed={selected}
+              aria-label={`Select planned service ${service.project}/${service.service}`}
+              data-testid={`node-select-planned-${service.id}`}>
+              <span className="node-list-name">{service.service}</span>
+              <span className="node-list-meta">Project: {service.project} · {service.profile_state === 'default' ? 'default profile' : `${service.profile_state} profile${service.profiles.length ? `: ${service.profiles.join(', ')}` : ''}`}</span>
+            </button></li>;
+          })}</ul>
+        )}
+      </div>
       <div
         className="topology-list-group"
         data-testid="topology-list-containers"

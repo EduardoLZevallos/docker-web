@@ -98,6 +98,7 @@ impl StartupFault {
 #[derive(Clone, Debug, Default)]
 pub struct HarnessOverrides {
     config: Vec<(String, String)>,
+    compose_sources: Vec<(String, String, Vec<String>)>,
 }
 
 impl HarnessOverrides {
@@ -107,6 +108,40 @@ impl HarnessOverrides {
 
     pub fn config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn compose_source(
+        mut self,
+        project: &str,
+        contents: &str,
+        active_profiles: &[&str],
+    ) -> Self {
+        self.compose_sources.push((
+            project.to_owned(),
+            contents.to_owned(),
+            active_profiles
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+        ));
+        self
+    }
+
+    pub fn additional_compose_source(
+        mut self,
+        project: &str,
+        contents: &str,
+        active_profiles: &[&str],
+    ) -> Self {
+        self.compose_sources.push((
+            project.to_owned(),
+            contents.to_owned(),
+            active_profiles
+                .iter()
+                .map(|value| (*value).to_owned())
+                .collect(),
+        ));
         self
     }
 }
@@ -238,6 +273,34 @@ impl E2eHarness {
             &config_path,
         )
         .map_err(|e| format!("copy backend config: {e}"))?;
+        let compose_source_paths = if !overrides.compose_sources.is_empty() {
+            let mut source_config = Vec::new();
+            let mut source_paths = Vec::new();
+            for (index, (project, contents, active_profiles)) in
+                overrides.compose_sources.iter().enumerate()
+            {
+                let target_path = format!("/app/compose-input-{index}.yaml");
+                let host_path = config_dir
+                    .path()
+                    .join(format!("compose-input-{index}.yaml"));
+                std::fs::write(&host_path, contents)
+                    .map_err(|error| format!("write private Compose fixture: {error}"))?;
+                source_config.push(serde_json::json!({
+                    "project": project, "path": target_path, "active_profiles": active_profiles
+                }));
+                source_paths.push(host_path);
+            }
+            let config_value = serde_yaml::to_string(&source_config)
+                .map_err(|error| format!("serialize Compose source override: {error}"))?;
+            let source_overrides = HarnessOverrides {
+                config: vec![("compose_sources".into(), config_value)],
+                ..Default::default()
+            };
+            apply_config_overrides(&config_path, &source_overrides)?;
+            Some(source_paths)
+        } else {
+            None
+        };
         apply_config_overrides(&config_path, overrides)?;
 
         let outer_docker = Docker::connect_with_socket_defaults()
@@ -377,6 +440,17 @@ impl E2eHarness {
                 "/app/config",
             ))
             .with_container_name(format!("docker-web-e2e-backend-{}", harness.run_id));
+        if let Some(source_paths) = compose_source_paths {
+            for (index, source_path) in source_paths.iter().enumerate() {
+                backend = backend.with_mount(
+                    Mount::bind_mount(
+                        source_path.to_string_lossy().into_owned(),
+                        format!("/app/compose-input-{index}.yaml"),
+                    )
+                    .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
+                );
+            }
+        }
         if let Some(coverage_dir) = std::env::var_os("DOCKER_WEB_E2E_COVERAGE_DIR") {
             let coverage_dir = std::path::PathBuf::from(coverage_dir);
             backend = backend.with_env_var(

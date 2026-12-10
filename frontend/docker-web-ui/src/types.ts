@@ -10,13 +10,15 @@ export type {
   TopologyEdge,
 } from './apiSchemas';
 
-import type { ContainerPort, Topology } from './apiSchemas';
+import type { ContainerPort, PlannedService, Topology } from './apiSchemas';
 
-export type NodeKind = 'container' | 'network';
+export type NodeKind = 'container' | 'network' | 'planned-service';
 
 export interface NodeSelection {
   kind: NodeKind;
   id: string;
+  project?: string;
+  service?: string;
 }
 
 export interface DisplayTopology {
@@ -31,9 +33,12 @@ export interface DisplayTopology {
   totalNetworks: number;
   visibleContainers: number;
   visibleNetworks: number;
+  visiblePlannedServices: number;
   containerMatchReasons: Record<string, string[]>;
   networkMatchReasons: Record<string, string[]>;
   containerMatchBindings: Record<string, ContainerPort[]>;
+  plannedServices: PlannedService[];
+  profileStateFilter: 'all' | 'default' | 'active' | 'inactive';
 }
 
 export interface LastSuccess {

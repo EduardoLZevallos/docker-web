@@ -83,6 +83,11 @@ const topologyEdgeSchema = v.object({
 
 export const topologySchema = v.object({
   containers: v.array(containerSchema),
+  planned_services: v.optional(v.array(v.object({
+    id: v.string(), project: v.string(), service: v.string(), profiles: v.array(v.string()),
+    profile_state: v.picklist(['default', 'active', 'inactive']), source: v.string(),
+  })), []),
+  compose_diagnostics: v.optional(v.array(v.object({ project: v.string(), source: v.string(), error: v.string() })), []),
   networks: v.array(networkSchema),
   edges: v.array(topologyEdgeSchema),
   timestamp: v.string(),
@@ -118,6 +123,7 @@ export type IpamConfig = v.InferOutput<typeof ipamConfigSchema>;
 export type Network = v.InferOutput<typeof networkSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;
+export type PlannedService = Topology['planned_services'][number];
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {

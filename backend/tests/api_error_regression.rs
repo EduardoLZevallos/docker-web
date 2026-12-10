@@ -18,6 +18,7 @@ async fn list_networks_broken_socket_returns_generic_service_unavailable() {
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
         demo_mode: false,
+        compose_sources: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");

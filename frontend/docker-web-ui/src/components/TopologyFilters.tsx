@@ -8,11 +8,13 @@ interface TopologyFiltersProps {
   projects: string[];
   projectName: string;
   publishedOnly: boolean;
+  profileStateFilter: 'all' | 'default' | 'active' | 'inactive';
   publishedCount: number;
   query: string;
   onChangeNetwork: (networkId: string) => void;
   onChangeProject: (projectName: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
+  onChangeProfileState: (state: 'all' | 'default' | 'active' | 'inactive') => void;
   onReset: () => void;
 }
 
@@ -22,11 +24,13 @@ function TopologyFilters({
   projects,
   projectName,
   publishedOnly,
+  profileStateFilter,
   publishedCount,
   query,
   onChangeNetwork,
   onChangeProject,
   onChangePublishedOnly,
+  onChangeProfileState,
   onReset,
 }: TopologyFiltersProps) {
   const sortedNetworks = sortNetworks(networks);
@@ -35,7 +39,7 @@ function TopologyFilters({
     const name = network.name.trim();
     if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
   }
-  const hasActiveFilters = Boolean(query.trim() || networkId || projectName || publishedOnly);
+  const hasActiveFilters = Boolean(query.trim() || networkId || projectName || publishedOnly || profileStateFilter !== 'all');
 
   return (
     <div
@@ -79,6 +83,20 @@ function TopologyFilters({
         </span>
       </label>
 
+      <label className="filter-field" htmlFor="profile-state-filter">
+        <span className="filter-label">Planned profile services</span>
+        <span className="filter-control">
+          <select id="profile-state-filter" className="filter-select" value={profileStateFilter}
+            onChange={(event) => onChangeProfileState(event.target.value as typeof profileStateFilter)}
+            data-testid="profile-state-filter">
+            <option value="all">All states</option>
+            <option value="default">Default</option>
+            <option value="active">Active profile</option>
+            <option value="inactive">Inactive profile</option>
+          </select>
+        </span>
+      </label>
+
       <label className="published-filter">
         <input
           type="checkbox"
@@ -99,7 +117,9 @@ function TopologyFilters({
           host-port mapping in the current search and network scope, whether
           checked or not; it does not indicate that a service is listening or
           reachable. Networks connected to matches stay visible, along with
-          explicitly filtered or pinned networks.
+          explicitly filtered or pinned networks. The planned profile filter
+          scopes only planned services; active and inactive means whether a
+          service profile matches the configured active-profile list.
         </p>
       </details>
 

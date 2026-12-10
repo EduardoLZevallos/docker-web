@@ -165,6 +165,7 @@ export function filterTopology(
     projectName?: string | null;
     publishedOnly?: boolean;
     pinnedNetworkId?: string | null;
+    profileState?: 'all' | 'default' | 'active' | 'inactive';
   } = {},
 ): DisplayTopology {
   const query = rawQuery.trim();
@@ -172,9 +173,15 @@ export function filterTopology(
   const projectName = options.projectName ?? null;
   const publishedOnly = options.publishedOnly ?? false;
   const pinnedNetworkId = options.pinnedNetworkId ?? null;
+  const profileStateFilter = options.profileState ?? 'all';
   const totalContainers = topology.containers.length;
   const totalNetworks = topology.networks.length;
-  const active = Boolean(query || networkId || projectName || publishedOnly);
+  const plannedServices = topology.planned_services.filter((service) =>
+    (!projectName || service.project === projectName) && !networkId && !publishedOnly &&
+    (profileStateFilter === 'all' || service.profile_state === profileStateFilter) &&
+    (!normalizedSearch(rawQuery) || `${service.project} ${service.service} ${service.profiles.join(' ')}`.toLowerCase().includes(normalizedSearch(rawQuery))),
+  );
+  const active = Boolean(query || networkId || projectName || publishedOnly || profileStateFilter !== 'all');
   const containerMatchReasons: Record<string, string[]> = {};
   const networkMatchReasons: Record<string, string[]> = {};
   const containerMatchBindings: Record<string, ContainerPort[]> = {};
@@ -185,7 +192,9 @@ export function filterTopology(
       publishedOnly: false, hasMatches: totalContainers > 0,
       totalContainers, totalNetworks, visibleContainers: totalContainers,
       visibleNetworks: totalNetworks, containerMatchReasons, networkMatchReasons,
-      containerMatchBindings,
+      containerMatchBindings, plannedServices: topology.planned_services,
+      visiblePlannedServices: topology.planned_services.length,
+      profileStateFilter,
     };
   }
 
@@ -255,13 +264,18 @@ export function filterTopology(
   const includedIds = new Set<string>([...matchedContainerIds, ...connectedNetworkIds]);
   const edges = topology.edges.filter((edge) => includedIds.has(edge.source) && includedIds.has(edge.target));
   return {
-    topology: { containers: matchedContainers, networks, edges, timestamp: topology.timestamp },
+    topology: { containers: matchedContainers, networks, edges, timestamp: topology.timestamp,
+      planned_services: plannedServices, compose_diagnostics: topology.compose_diagnostics },
     active, query, networkId, projectName, publishedOnly,
-    hasMatches: matchedContainers.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
+    hasMatches: matchedContainers.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
     totalContainers, totalNetworks, visibleContainers: matchedContainers.length, visibleNetworks: networks.length,
-    containerMatchReasons, networkMatchReasons, containerMatchBindings,
+    containerMatchReasons, networkMatchReasons, containerMatchBindings, plannedServices,
+    visiblePlannedServices: plannedServices.length,
+    profileStateFilter,
   };
 }
+
+function normalizedSearch(value: string): string { return value.trim().toLowerCase(); }
 
 export function getNetworkMembersWithAttachments(
   topology: Topology,

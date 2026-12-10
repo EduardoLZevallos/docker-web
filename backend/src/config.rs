@@ -54,9 +54,25 @@ pub struct Config {
     #[serde(default)]
     pub demo_mode: bool,
 
+    /// Explicit read-only Compose model sources, keyed to a Compose project.
+    #[serde(default)]
+    pub compose_sources: Vec<ComposeSource>,
+
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
+}
+
+/// One explicitly configured, pre-resolved Compose YAML file.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ComposeSource {
+    #[validate(length(min = 1))]
+    pub project: String,
+    #[validate(length(min = 1))]
+    pub path: String,
+    /// Profiles explicitly activated for this project. Omitted profiles remain inactive.
+    #[serde(default)]
+    pub active_profiles: Vec<String>,
 }
 
 fn validate_socket_path(path: &str) -> Result<(), ValidationError> {
@@ -111,7 +127,7 @@ impl Config {
         };
 
         // Parse YAML content
-        let config: Config = match serde_yaml::from_str(&contents) {
+        let mut config: Config = match serde_yaml::from_str(&contents) {
             Ok(cfg) => {
                 info!("Successfully parsed YAML configuration");
                 cfg
@@ -121,6 +137,27 @@ impl Config {
                 return Err(ConfigError::YamlError(e));
             }
         };
+
+        if let Ok(sources) = std::env::var("DOCKER_WEB_COMPOSE_SOURCES") {
+            config.compose_sources = serde_json::from_str(&sources).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_COMPOSE_SOURCES must be a JSON array of project/path objects: {error}"
+                ))
+            })?;
+        }
+        if config.compose_sources.iter().any(|source| {
+            !valid_compose_identifier(&source.project)
+                || source.path.len() > 512
+                || !std::path::Path::new(&source.path).is_absolute()
+                || source.active_profiles.len() > 64
+                || source.active_profiles.iter().any(|profile| {
+                    profile.len() > 128 || (profile != "*" && !valid_compose_profile(profile))
+                })
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Compose sources require a valid project identifier, an absolute path up to 512 bytes, and at most 64 active profiles".into(),
+            ));
+        }
 
         // Authentication is not implemented, so reject configurations that
         // would otherwise imply that credentials protect the API.
@@ -141,4 +178,21 @@ impl Config {
         info!("Configuration loaded and validated successfully");
         Ok(config)
     }
+}
+
+fn valid_compose_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn valid_compose_profile(value: &str) -> bool {
+    !value.is_empty()
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }

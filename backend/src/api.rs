@@ -3,10 +3,13 @@ use std::time::Duration;
 
 use actix_web::{HttpResponse, Result as ActixResult, web};
 use serde::Serialize;
+use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 
 use crate::config::Config;
 use crate::docker::{ContainerInfo, DockerClient, NetworkInfo};
+
+static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct Edge {
@@ -171,6 +174,7 @@ pub async fn get_networks(docker_client: web::Data<DockerClient>) -> ActixResult
 /// containers remain as nodes without edges.
 pub async fn get_network_topology(
     docker_client: web::Data<DockerClient>,
+    config: web::Data<Config>,
 ) -> ActixResult<HttpResponse> {
     let (containers_result, networks_result) = tokio::join!(
         docker_client.list_containers(),
@@ -186,11 +190,52 @@ pub async fn get_network_topology(
             );
 
             let edges = topology_edges(&containers, &networks);
+            let loaded = if config.compose_sources.is_empty() {
+                Ok((Vec::new(), Vec::new()))
+            } else {
+                let semaphore = COMPOSE_LOADER_PERMITS
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                    .clone();
+                match semaphore.try_acquire_owned() {
+                    Err(_) => Err("Compose loader is at capacity"),
+                    Ok(permit) => {
+                        let sources = config.compose_sources.clone();
+                        let inventory = containers.clone();
+                        let task = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            crate::compose::planned_services(&sources, &inventory)
+                        });
+                        match tokio::time::timeout(Duration::from_millis(500), task).await {
+                            Ok(Ok(result)) => Ok(result),
+                            Ok(Err(_)) => Err("Compose loader failed"),
+                            Err(_) => {
+                                Err("Compose source loading exceeded the 500 ms request deadline")
+                            }
+                        }
+                    }
+                }
+            };
+            let (planned_services, compose_diagnostics) = match loaded {
+                Ok(result) => result,
+                Err(error) => {
+                    log::error!("Compose source loader failed: {error}");
+                    (
+                        Vec::new(),
+                        vec![crate::compose::ComposeDiagnostic {
+                            project: String::new(),
+                            source: String::new(),
+                            error: error.into(),
+                        }],
+                    )
+                }
+            };
 
             let topology = serde_json::json!({
                 "containers": containers,
                 "networks": networks,
                 "edges": edges,
+                "planned_services": planned_services,
+                "compose_diagnostics": compose_diagnostics,
                 "timestamp": timestamp_now()
             });
 

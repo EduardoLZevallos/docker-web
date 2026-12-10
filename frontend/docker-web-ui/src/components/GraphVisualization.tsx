@@ -7,6 +7,7 @@ import './GraphVisualization.css';
 
 const CONTAINER_NODE_PREFIX = 'container:';
 const NETWORK_NODE_PREFIX = 'network:';
+const PLANNED_NODE_PREFIX = 'planned-service:';
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 4;
 const ZOOM_STEP = 1.2;
@@ -53,6 +54,8 @@ interface GraphNodeData {
   label: string;
   group: 'namespace' | 'retained' | 'unreported' | 'none';
   systemNetwork: boolean;
+  project?: string | null;
+  service?: string | null;
 }
 
 interface UnattachedCounts {
@@ -82,6 +85,10 @@ function containerGraphId(rawId: string): string {
 
 function networkGraphId(rawId: string): string {
   return `${NETWORK_NODE_PREFIX}${rawId}`;
+}
+
+function plannedGraphId(rawId: string): string {
+  return `${PLANNED_NODE_PREFIX}${rawId}`;
 }
 
 function membershipIndex(topology: Topology): Map<string, Set<string>> {
@@ -330,6 +337,8 @@ function buildGraphElements(
         label: labels.get(`container:${container.id}`) ?? (container.name || container.id),
         group: groups.get(container.id) ?? 'unreported',
         systemNetwork: false,
+        project: container.compose_project,
+        service: container.compose_service,
       },
     });
   }
@@ -346,6 +355,16 @@ function buildGraphElements(
         label: labels.get(`network:${network.id}`) ?? (network.name || network.id),
         group: 'none',
         systemNetwork: isSystemNetwork(network.name, network.driver),
+      },
+    });
+  }
+
+  for (const service of topology.planned_services) {
+    elements.push({
+      group: 'nodes',
+      data: {
+        id: plannedGraphId(service.id), rawId: service.id, kind: 'planned-service',
+        label: `${service.project}/${service.service}`, group: 'none', systemNetwork: false,
       },
     });
   }
@@ -461,6 +480,17 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
       },
     },
     {
+      selector: 'node[kind = "planned-service"]',
+      style: {
+        shape: 'round-rectangle',
+        'background-color': color('--container-fill'),
+        'border-color': color('--container-key'),
+        'border-style': 'dashed',
+        'border-width': 2,
+        color: color('--container-text'),
+      },
+    },
+    {
       selector: 'node[kind = "network"]',
       style: {
         shape: 'round-rectangle',
@@ -570,8 +600,16 @@ function applySelection(
   const internalId =
     selection.kind === 'container'
       ? containerGraphId(selection.id)
-      : networkGraphId(selection.id);
-  const node = cy.getElementById(internalId);
+      : selection.kind === 'network'
+        ? networkGraphId(selection.id)
+        : plannedGraphId(selection.id);
+  let node: cytoscape.CollectionReturnValue = cy.$id(internalId);
+  if (node.length === 0 && selection.kind === 'planned-service' && selection.project && selection.service) {
+    const replicas = cy.nodes().filter((candidate) =>
+      candidate.data('kind') === 'container' && candidate.data('project') === selection.project && candidate.data('service') === selection.service,
+    ).sort((left, right) => String(left.data('rawId')).localeCompare(String(right.data('rawId'))));
+    node = cy.collection(replicas.first());
+  }
 
   if (node.length === 0) {
     return;
@@ -669,6 +707,12 @@ function layoutMembership(
       isolatedTop += (Math.ceil(groupContainers.length / isolatedColumns) + 1) * slotStepY;
     }
   }
+  topology.planned_services.forEach((service, index) => {
+    cy.getElementById(plannedGraphId(service.id)).position({
+      x: isolatedOrigin + (index % isolatedColumns) * slotStepX,
+      y: isolatedTop + Math.floor(index / isolatedColumns) * slotStepY,
+    });
+  });
 }
 
 function GraphVisualization({
@@ -757,9 +801,14 @@ function GraphVisualization({
       const kind = node.data('kind');
       if (
         typeof rawId === 'string' &&
-        (kind === 'container' || kind === 'network')
+        (kind === 'container' || kind === 'network' || kind === 'planned-service')
       ) {
-        onSelectRef.current({ kind, id: rawId });
+        if (kind === 'planned-service') {
+          const [project, service] = rawId.split(/:(.*)/s, 2);
+          onSelectRef.current({ kind, id: rawId, project, service });
+        } else {
+          onSelectRef.current({ kind, id: rawId });
+        }
       }
     });
 
@@ -864,7 +913,7 @@ function GraphVisualization({
   };
 
   const nodeCount = topology
-    ? topology.containers.length + topology.networks.length
+    ? topology.containers.length + topology.networks.length + topology.planned_services.length
     : 0;
   const showEmptyState = nodeCount === 0;
   const noMembershipCount = useMemo(() => {
