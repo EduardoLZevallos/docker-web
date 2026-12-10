@@ -13,7 +13,7 @@ import type {
   ThemeName,
   Topology,
 } from './types';
-import { filterTopology, formatTimestamp } from './utils/topology';
+import { containerIsMemberOfNetwork, filterTopology, formatTimestamp } from './utils/topology';
 import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
@@ -67,6 +67,7 @@ function App() {
   const [lastSuccess, setLastSuccess] = useState<LastSuccess | null>(null);
   const [query, setQuery] = useState('');
   const [networkId, setNetworkId] = useState('');
+  const [projectName, setProjectName] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
   const [selection, setSelection] = useState<NodeSelection | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(true);
@@ -174,14 +175,27 @@ function App() {
     document.documentElement.style.colorScheme = theme;
   }, [theme]);
 
+  const projects = useMemo(() => [...new Set(
+    (topology?.containers ?? []).map((container) => container.compose_project).filter((project): project is string => Boolean(project)),
+  )].sort((left, right) => left.localeCompare(right)), [topology]);
+
+  const networkOptions = useMemo(() => {
+    if (!topology || !projectName) return topology?.networks ?? [];
+    const projectContainers = topology.containers.filter((container) => container.compose_project === projectName);
+    return topology.networks.filter((network) => projectContainers.some((container) =>
+      containerIsMemberOfNetwork(topology, container.id, network.id),
+    ));
+  }, [topology, projectName]);
+
   useEffect(() => {
-    if (!networkId || !topology) {
-      return;
-    }
-    if (!topology.networks.some((network) => network.id === networkId)) {
+    if (networkId && !networkOptions.some((network) => network.id === networkId)) {
       setNetworkId('');
     }
-  }, [networkId, topology]);
+  }, [networkId, networkOptions]);
+
+  useEffect(() => {
+    if (projectName && !projects.includes(projectName)) setProjectName('');
+  }, [projectName, projects]);
 
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
@@ -191,11 +205,12 @@ function App() {
       topology
         ? filterTopology(topology, query, {
             networkId: networkId || null,
+            projectName: projectName || null,
             publishedOnly,
             pinnedNetworkId,
           })
         : null,
-    [topology, query, networkId, publishedOnly, pinnedNetworkId],
+    [topology, query, networkId, projectName, publishedOnly, pinnedNetworkId],
   );
 
   const publishedCount = useMemo(
@@ -203,10 +218,11 @@ function App() {
       topology
         ? filterTopology(topology, query, {
             networkId: networkId || null,
+            projectName: projectName || null,
             publishedOnly: true,
           }).visibleContainers
         : 0,
-    [topology, query, networkId],
+    [topology, query, networkId, projectName],
   );
 
   useEffect(() => {
@@ -257,6 +273,7 @@ function App() {
   const handleClearFilters = useCallback(() => {
     setQuery('');
     setNetworkId('');
+    setProjectName('');
     setPublishedOnly(false);
   }, []);
 
@@ -267,7 +284,7 @@ function App() {
   const visibleNetworks = display?.visibleNetworks ?? 0;
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
-  const hasAdvancedFilters = Boolean(networkId || publishedOnly);
+  const hasAdvancedFilters = Boolean(networkId || projectName || publishedOnly);
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -401,12 +418,15 @@ function App() {
         <div className="filter-toolbar" data-testid="filter-toolbar">
           <SearchBar value={query} onChange={setQuery} />
           <TopologyFilters
-            networks={topology?.networks ?? []}
+            networks={networkOptions}
             networkId={networkId}
+            projects={projects}
+            projectName={projectName}
             publishedOnly={publishedOnly}
             publishedCount={publishedCount}
             query={query}
             onChangeNetwork={setNetworkId}
+            onChangeProject={setProjectName}
             onChangePublishedOnly={setPublishedOnly}
             onReset={handleClearFilters}
           />
@@ -420,7 +440,7 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
+              layoutKey={`${query.trim().toLowerCase()}|${networkId}|${projectName}|${publishedOnly}`}
             />
           </div>
 
@@ -440,6 +460,7 @@ function App() {
               <DetailsPanel
                 topology={topology}
                 selection={selection}
+                projectName={projectName || null}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
               />
             )}

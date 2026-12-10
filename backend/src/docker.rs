@@ -87,6 +87,16 @@ impl DockerClient {
                 .trim_start_matches('/')
                 .to_string(),
             image: c.image.unwrap_or_default(),
+            compose_project: c
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("com.docker.compose.project").cloned())
+                .and_then(|value| normalize_optional_string(Some(value))),
+            compose_service: c
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("com.docker.compose.service").cloned())
+                .and_then(|value| normalize_optional_string(Some(value))),
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
             network_mode,
@@ -213,6 +223,10 @@ pub struct ContainerInfo {
     pub id: String,
     pub name: String,
     pub image: String,
+    /// Docker Compose project label, when the container belongs to a Compose project.
+    pub compose_project: Option<String>,
+    /// Docker Compose service label, when the container belongs to a Compose service.
+    pub compose_service: Option<String>,
     /// Human-readable Docker status string.
     pub status: String,
     /// Docker container state (for example `running`, `paused`, `exited`).

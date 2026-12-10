@@ -24,6 +24,7 @@ export interface DisplayTopology {
   active: boolean;
   query: string;
   networkId: string | null;
+  projectName: string | null;
   publishedOnly: boolean;
   hasMatches: boolean;
   totalContainers: number;

@@ -51,16 +51,26 @@ function TopologyList({
           </p>
         ) : (
           <ul className="node-list">
-            {sortedContainers.map((container) => {
+            {sortedContainers.map((container, index) => {
               const selected =
                 selection?.kind === 'container' &&
                 selection.id === container.id;
               const name = textOrDash(container.name || container.id);
               const duplicateName = (containerNameCounts.get(name) ?? 0) > 1;
-              const displayName = duplicateName ? `${name} (${container.id.slice(0, 8)})` : name;
+              const duplicateQualifier = container.compose_project
+                ? `${container.compose_project}${container.compose_service ? `/${container.compose_service}` : ''} · ${container.id.slice(0, 8)}`
+                : container.id.slice(0, 8);
+              const displayName = duplicateName ? `${name} (${duplicateQualifier})` : name;
+              const previousProject = sortedContainers[index - 1]?.compose_project ?? null;
+              const project = container.compose_project ?? null;
 
               return (
                 <li key={container.id}>
+                  {(index === 0 || project !== previousProject) && (
+                    <h4 className="project-group-heading">
+                      {project ? `Compose project: ${project}` : 'Containers without Compose project'}
+                    </h4>
+                  )}
                   <button
                     type="button"
                     className={`node-list-button ${selected ? 'is-selected' : ''}`}
@@ -68,12 +78,18 @@ function TopologyList({
                       onSelect({ kind: 'container', id: container.id })
                     }
                     aria-pressed={selected}
-                    aria-label={`Select container ${name}${duplicateName ? `, ID ${container.id}` : ''}`}
+                    aria-label={`Select container ${name}${container.compose_project ? `, project ${container.compose_project}` : ''}${container.compose_service ? `, service ${container.compose_service}` : ''}${duplicateName ? `, ID ${container.id}` : ''}`}
                     data-testid={`node-select-container-${container.id}`}
                     data-node-kind="container"
                     data-node-id={container.id}
                   >
                     <span className="node-list-name">{displayName}</span>
+                    {(container.compose_project || container.compose_service) && (
+                      <span className="node-list-meta" data-testid={`container-compose-${container.id}`}>
+                        {container.compose_project ? `Project: ${container.compose_project}` : 'Compose metadata'}
+                        {container.compose_service ? ` · Service: ${container.compose_service}` : ''}
+                      </span>
+                    )}
                     <span className="node-list-meta">
                       {textOrDash(container.state ?? container.status)}
                     </span>

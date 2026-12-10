@@ -261,6 +261,8 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             image: "alpine:3.20".to_string(),
+            compose_project: None,
+            compose_service: None,
             status: "Up 1 minute".to_string(),
             state: state.map(str::to_string),
             network_mode: None,

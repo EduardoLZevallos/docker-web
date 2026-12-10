@@ -15,6 +15,56 @@ import {
 } from './support/ui';
 
 test.describe('network membership and published-binding filters', () => {
+  test('compose_project_filter_scopes_shared_network_and_keeps_unlabelled_containers_unfiltered', async ({ page, docker }) => {
+    // GIVEN two Compose projects share one network, one project has a private network, and a plain container shares the public network
+    const shared = await docker.createNetwork('project-shared');
+    const foreignOnly = await docker.createNetwork('project-two-private');
+    const projectOne = await docker.createContainer('project-one-web', {
+      networks: [shared.name], composeProject: 'project-one', composeService: 'web', publishPort: 8080,
+    });
+    const projectTwo = await docker.createContainer('project-two-api', {
+      networks: [shared.name, foreignOnly.name], composeProject: 'project-two', composeService: 'api',
+    });
+    const unlabelled = await docker.createContainer('plain-worker', { networks: [shared.name] });
+    const expected = docker.expectedTopology();
+
+    // WHEN project, network, text, and published-port filters are combined
+    await openApp(page);
+    await page.getByTestId('project-filter').selectOption('project-one');
+    await page.getByTestId('network-filter').selectOption(shared.id);
+    await page.getByTestId('search-input').fill('project-two-private');
+    await page.getByTestId('search-input').fill('project-shared');
+    await page.getByTestId('published-filter').check();
+
+    // THEN only the selected project's published container and its shared network remain, with no foreign members or edges
+    await expect(page.getByTestId('network-filter').locator(`option[value="${foreignOnly.id}"]`)).toHaveCount(0);
+    await expect(listButton(page, 'container', projectOne.id)).toBeVisible();
+    await expect(listButton(page, 'container', projectTwo.id)).toHaveCount(0);
+    await expect(listButton(page, 'container', unlabelled.id)).toHaveCount(0);
+    await expect(listButton(page, 'network', shared.id)).toBeVisible();
+    await expect(listButton(page, 'network', foreignOnly.id)).toHaveCount(0);
+    await expectGraph(page, {
+      nodes: [`container:${projectOne.id}`, `network:${shared.id}`],
+      edges: [`${projectOne.id}->${shared.id}`],
+    });
+    await expect(page.getByTestId('topology-summary')).toHaveText(
+      `1 of ${expected.containers.length} containers · 1 of ${expected.networks.length} networks`,
+    );
+    await listButton(page, 'network', shared.id).click();
+    await expect(page.getByTestId('details-network-members')).not.toContainText('project-two-api');
+    await listButton(page, 'container', projectOne.id).click();
+    await expect(page.getByTestId('details-container-compose-project')).toHaveText('project-one');
+    await expect(page.getByTestId('details-container-compose-service')).toHaveText('web');
+
+    // WHEN filters are cleared
+    await page.getByTestId('filter-reset').click();
+
+    // THEN the unlabelled container and complete topology return
+    await expect(page.getByTestId('project-filter')).toHaveValue('');
+    await expect(listButton(page, 'container', unlabelled.id)).toBeVisible();
+    await expectGraph(page, expected);
+  });
+
   test('filters by stable network ID and keeps an empty selected network visible', async ({
     page,
     docker,

@@ -38,10 +38,11 @@ function configuredNamespaceParent(
 interface DetailsPanelProps {
   topology: Topology | null;
   selection: NodeSelection | null;
+  projectName: string | null;
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, selection, projectName, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'container') {
@@ -94,6 +95,14 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
           </div>
         </div>
         <dl className="details-grid" data-testid="details-container">
+          <div>
+            <dt>Compose project</dt>
+            <dd data-testid="details-container-compose-project">{textOrDash(container.compose_project)}</dd>
+          </div>
+          <div>
+            <dt>Compose service</dt>
+            <dd data-testid="details-container-compose-service">{textOrDash(container.compose_service)}</dd>
+          </div>
           <div>
             <dt>Full container ID</dt>
             <dd className="mono" data-testid="details-container-id">
@@ -274,7 +283,10 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
     );
   }
 
-  const members = getNetworkMembersWithAttachments(topology, network.id);
+  const allMembers = getNetworkMembersWithAttachments(topology, network.id);
+  const members = projectName
+    ? allMembers.filter(({ container }) => container.compose_project === projectName)
+    : allMembers;
   const ipamConfigs = getNetworkIpamConfigs(network);
   const overlapFindings = analyzeSubnetOverlaps(topology).findings.filter(
     (finding) =>
@@ -390,7 +402,9 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
           <dd data-testid="details-network-members">
             {members.length === 0 ? (
               <span data-testid="details-network-member-empty">
-                No member connections in the supplied topology.
+                {projectName && allMembers.length > 0
+                  ? 'No members in the selected Compose project.'
+                  : 'No member connections in the supplied topology.'}
               </span>
             ) : (
               <ul className="member-list">

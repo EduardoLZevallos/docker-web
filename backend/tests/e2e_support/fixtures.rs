@@ -90,6 +90,54 @@ pub async fn create_container(
     healthcheck: Option<HealthConfig>,
     category: &str,
 ) -> FixtureContainer {
+    create_container_with_labels(
+        h,
+        name,
+        command,
+        host_config,
+        exposed_ports,
+        healthcheck,
+        fixture_labels(h, category),
+    )
+    .await
+}
+
+/// Create a fixture container with additional Docker labels.
+pub async fn create_compose_container(
+    h: &E2eHarness,
+    name: &str,
+    network: &str,
+    project: &str,
+    service: &str,
+    category: &str,
+) -> FixtureContainer {
+    let mut labels = fixture_labels(h, category);
+    labels.insert("com.docker.compose.project".into(), project.into());
+    labels.insert("com.docker.compose.service".into(), service.into());
+    create_container_with_labels(
+        h,
+        name,
+        &["sh", "-c", "sleep 3600"],
+        HostConfig {
+            network_mode: Some(network.into()),
+            ..Default::default()
+        },
+        None,
+        None,
+        labels,
+    )
+    .await
+}
+
+async fn create_container_with_labels(
+    h: &E2eHarness,
+    name: &str,
+    command: &[&str],
+    host_config: HostConfig,
+    exposed_ports: Option<Vec<&str>>,
+    healthcheck: Option<HealthConfig>,
+    labels: HashMap<String, String>,
+) -> FixtureContainer {
     let exposed_ports = exposed_ports.map(|ports| {
         ports
             .into_iter()
@@ -107,7 +155,7 @@ pub async fn create_container(
                 image: Some(IMAGE.to_owned()),
                 cmd: Some(command.iter().map(|arg| (*arg).to_owned()).collect()),
                 exposed_ports,
-                labels: Some(fixture_labels(h, category)),
+                labels: Some(labels),
                 healthcheck,
                 host_config: Some(host_config),
                 ..Default::default()

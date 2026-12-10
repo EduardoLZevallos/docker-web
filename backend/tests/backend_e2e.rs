@@ -63,6 +63,112 @@ async fn playwright_frontend_e2e() {
     e2e_support::browser::run_playwright_frontend_e2e().await;
 }
 
+#[tokio::test]
+async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers() {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            // GIVEN two Compose-labelled containers and a regular container on one private network
+            fixtures::ensure_image(h).await;
+            let network = fixtures::create_network(
+                h,
+                &h.unique_name("compose-shared"),
+                "bridge",
+                false,
+                "compose",
+            )
+            .await;
+            let one = fixtures::create_compose_container(
+                h,
+                &h.unique_name("compose-one-web"),
+                &network.name,
+                "project-one",
+                "web",
+                "compose",
+            )
+            .await;
+            let two = fixtures::create_compose_container(
+                h,
+                &h.unique_name("compose-two-api"),
+                &network.name,
+                "project-two",
+                "api",
+                "compose",
+            )
+            .await;
+            let plain = fixtures::create_and_start_network_container(
+                h,
+                &h.unique_name("compose-plain"),
+                &network.name,
+                &DEMO_CONTAINER_COMMAND,
+                "compose",
+            )
+            .await;
+            let blank_labels = fixtures::create_compose_container(
+                h,
+                &h.unique_name("compose-blank-labels"),
+                &network.name,
+                "",
+                " ",
+                "compose",
+            )
+            .await;
+            fixtures::start_container(h, &one.id).await;
+            fixtures::start_container(h, &two.id).await;
+            fixtures::start_container(h, &blank_labels.id).await;
+
+            // WHEN the combined topology endpoint is requested
+            let (status, body) = h.get("/api/topology").await;
+
+            // THEN label metadata is returned without excluding containers that have no Compose labels
+            assert_eq!(status, reqwest::StatusCode::OK, "topology: {body}");
+            for (id, project, service) in [
+                (&one.id, "project-one", "web"),
+                (&two.id, "project-two", "api"),
+            ] {
+                let container = body["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["id"] == *id)
+                    .unwrap();
+                assert_eq!(container["compose_project"], project);
+                assert_eq!(container["compose_service"], service);
+            }
+            let unlabelled = body["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == plain.id)
+                .unwrap();
+            assert!(unlabelled["compose_project"].is_null());
+            assert!(unlabelled["compose_service"].is_null());
+            let blank = body["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == blank_labels.id)
+                .unwrap();
+            assert!(blank["compose_project"].is_null());
+            assert!(blank["compose_service"].is_null());
+            assert!(
+                body["edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|edge| edge["source"] == one.id && edge["target"] == network.id)
+            );
+            assert!(
+                body["edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|edge| edge["source"] == two.id && edge["target"] == network.id)
+            );
+        })
+    })
+    .await;
+}
+
 /// Seeds three networks with 2, 3, and 4 containers, prints the live API URL,
 /// and holds the isolated topology open for visual inspection.
 ///

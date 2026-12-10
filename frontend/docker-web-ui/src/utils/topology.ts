@@ -162,159 +162,104 @@ export function filterTopology(
   rawQuery: string,
   options: {
     networkId?: string | null;
+    projectName?: string | null;
     publishedOnly?: boolean;
     pinnedNetworkId?: string | null;
   } = {},
 ): DisplayTopology {
   const query = rawQuery.trim();
   const networkId = options.networkId ?? null;
+  const projectName = options.projectName ?? null;
   const publishedOnly = options.publishedOnly ?? false;
   const pinnedNetworkId = options.pinnedNetworkId ?? null;
   const totalContainers = topology.containers.length;
   const totalNetworks = topology.networks.length;
-  const active = Boolean(query || networkId || publishedOnly);
+  const active = Boolean(query || networkId || projectName || publishedOnly);
   const containerMatchReasons: Record<string, string[]> = {};
   const networkMatchReasons: Record<string, string[]> = {};
   const containerMatchBindings: Record<string, ContainerPort[]> = {};
 
   if (!active) {
     return {
-      topology,
-      active: false,
-      query: '',
-      networkId: null,
-      publishedOnly: false,
-      hasMatches: totalContainers > 0,
-      totalContainers,
-      totalNetworks,
-      visibleContainers: totalContainers,
-      visibleNetworks: totalNetworks,
-      containerMatchReasons,
-      networkMatchReasons,
+      topology, active: false, query: '', networkId: null, projectName: null,
+      publishedOnly: false, hasMatches: totalContainers > 0,
+      totalContainers, totalNetworks, visibleContainers: totalContainers,
+      visibleNetworks: totalNetworks, containerMatchReasons, networkMatchReasons,
       containerMatchBindings,
     };
   }
 
+  // Scope containers before text matching. This prevents a shared network name
+  // from reintroducing containers excluded by project/network/port filters.
+  const eligibleContainers = topology.containers.filter((container) =>
+    (!projectName || container.compose_project === projectName) &&
+    (!networkId || containerIsMemberOfNetwork(topology, container.id, networkId)) &&
+    (!publishedOnly || hasCurrentPublishedBinding(container)),
+  );
   const normalizedQuery = query.toLowerCase();
   const directNetworkIds = new Set<string>();
   if (normalizedQuery) {
     for (const network of topology.networks) {
-      if (
-        network.name.toLowerCase().includes(normalizedQuery) &&
-        (!networkId || network.id === networkId) &&
-        (!publishedOnly || topology.containers.some((container) =>
-          containerIsMemberOfNetwork(topology, container.id, network.id) &&
-          hasCurrentPublishedBinding(container),
-        ))
-      ) {
+      if (!network.name.toLowerCase().includes(normalizedQuery)) continue;
+      if (networkId && network.id !== networkId) continue;
+      const hasEligibleMember = eligibleContainers.some((container) =>
+        containerIsMemberOfNetwork(topology, container.id, network.id),
+      );
+      const unrestrictedEmptyNetwork = !projectName && !networkId && !publishedOnly;
+      if (hasEligibleMember || unrestrictedEmptyNetwork) {
         directNetworkIds.add(network.id);
         networkMatchReasons[network.id] = [`Network name: ${network.name}`];
       }
     }
   }
-  const matchedContainers = topology.containers.filter((container) => {
+
+  const matchedContainers = eligibleContainers.filter((container) => {
     const reasons: string[] = [];
     if (normalizedQuery) {
       if (container.name.toLowerCase().includes(normalizedQuery)) reasons.push(`Name: ${container.name}`);
       if (container.status.toLowerCase().includes(normalizedQuery)) reasons.push(`Status: ${container.status}`);
+      if (container.compose_project?.toLowerCase().includes(normalizedQuery)) reasons.push(`Project: ${container.compose_project}`);
+      if (container.compose_service?.toLowerCase().includes(normalizedQuery)) reasons.push(`Service: ${container.compose_service}`);
       const attachments = getContainerNetworkAttachments(topology, container);
       for (const attachment of attachments) {
         const addresses = [attachment.endpoint.ipv4_address, attachment.endpoint.ipv6_address, attachment.endpoint.ip_address]
           .filter((address): address is string => Boolean(address));
         for (const address of new Set(addresses)) {
-          if (
-            (normalizedQuery.includes('.') || normalizedQuery.includes(':')) &&
-            address.toLowerCase() === normalizedQuery
-          ) {
-            const networkName = attachment.network?.name ?? attachment.name;
-            reasons.push(`IP ${address} on ${networkName}`);
+          if ((normalizedQuery.includes('.') || normalizedQuery.includes(':')) && address.toLowerCase() === normalizedQuery) {
+            reasons.push(`IP ${address} on ${attachment.network?.name ?? attachment.name}`);
           }
         }
       }
       const numericPort = /^\d+$/.test(query) ? Number(query) : null;
-      const matchingBindings = numericPort === null
-        ? []
-        : currentPublishedBindings(container).filter((port) => port.public === numericPort);
+      const matchingBindings = numericPort === null ? [] : currentPublishedBindings(container).filter((port) => port.public === numericPort);
       containerMatchBindings[container.id] = matchingBindings;
-      if (matchingBindings.length > 0) {
-        reasons.push(`Host port ${numericPort}`);
-      }
-      containerMatchReasons[container.id] = reasons;
+      if (matchingBindings.length > 0) reasons.push(`Host port ${numericPort}`);
       const attachedToDirectNetwork = [...directNetworkIds].some((id) => containerIsMemberOfNetwork(topology, container.id, id));
+      containerMatchReasons[container.id] = reasons;
       if (reasons.length === 0 && !attachedToDirectNetwork) return false;
-    }
-    if (networkId && !containerIsMemberOfNetwork(topology, container.id, networkId)) {
-      return false;
-    }
-    if (publishedOnly && !hasCurrentPublishedBinding(container)) {
-      return false;
     }
     return true;
   });
-  const matchedContainerIds = new Set(
-    matchedContainers.map((container) => container.id),
-  );
-
+  const matchedContainerIds = new Set(matchedContainers.map((container) => container.id));
   const allNetworkIds = new Set(topology.networks.map((network) => network.id));
   const connectedNetworkIds = new Set<string>(directNetworkIds);
-
   for (const edge of topology.edges) {
     if (edge.kind === 'namespace_share') continue;
-    if (
-      matchedContainerIds.has(edge.source) &&
-      allNetworkIds.has(edge.target)
-    ) {
-      connectedNetworkIds.add(edge.target);
-    }
-    if (
-      matchedContainerIds.has(edge.target) &&
-      allNetworkIds.has(edge.source)
-    ) {
-      connectedNetworkIds.add(edge.source);
-    }
+    if (matchedContainerIds.has(edge.source) && allNetworkIds.has(edge.target)) connectedNetworkIds.add(edge.target);
+    if (matchedContainerIds.has(edge.target) && allNetworkIds.has(edge.source)) connectedNetworkIds.add(edge.source);
   }
+  if (networkId && allNetworkIds.has(networkId)) connectedNetworkIds.add(networkId);
+  if (pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)) connectedNetworkIds.add(pinnedNetworkId);
 
-  if (networkId && allNetworkIds.has(networkId)) {
-    connectedNetworkIds.add(networkId);
-  }
-  if (pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)) {
-    connectedNetworkIds.add(pinnedNetworkId);
-  }
-
-  const networks = topology.networks.filter((network) =>
-    connectedNetworkIds.has(network.id),
-  );
-  const includedIds = new Set<string>([
-    ...matchedContainerIds,
-    ...connectedNetworkIds,
-  ]);
-  const edges = topology.edges.filter(
-    (edge) => includedIds.has(edge.source) && includedIds.has(edge.target),
-  );
-
+  const networks = topology.networks.filter((network) => connectedNetworkIds.has(network.id));
+  const includedIds = new Set<string>([...matchedContainerIds, ...connectedNetworkIds]);
+  const edges = topology.edges.filter((edge) => includedIds.has(edge.source) && includedIds.has(edge.target));
   return {
-    topology: {
-      containers: matchedContainers,
-      networks,
-      edges,
-      timestamp: topology.timestamp,
-    },
-    active: true,
-    query,
-    networkId,
-    publishedOnly,
-    hasMatches:
-      matchedContainers.length > 0 ||
-      directNetworkIds.size > 0 ||
-      Boolean(networkId && allNetworkIds.has(networkId)) ||
-      Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
-    totalContainers,
-    totalNetworks,
-    visibleContainers: matchedContainers.length,
-    visibleNetworks: networks.length,
-      containerMatchReasons,
-      networkMatchReasons,
-      containerMatchBindings,
+    topology: { containers: matchedContainers, networks, edges, timestamp: topology.timestamp },
+    active, query, networkId, projectName, publishedOnly,
+    hasMatches: matchedContainers.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
+    totalContainers, totalNetworks, visibleContainers: matchedContainers.length, visibleNetworks: networks.length,
+    containerMatchReasons, networkMatchReasons, containerMatchBindings,
   };
 }
 
@@ -436,6 +381,7 @@ export function formatTimestamp(timestamp: string): string {
 export function sortContainers(containers: Container[]): Container[] {
   return [...containers].sort(
     (left, right) =>
+      (left.compose_project ?? '').localeCompare(right.compose_project ?? '') ||
       left.name.localeCompare(right.name) ||
       left.id.localeCompare(right.id),
   );
