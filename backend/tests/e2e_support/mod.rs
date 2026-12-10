@@ -786,7 +786,7 @@ impl E2eHarness {
                 && response.status().is_success()
                 && let Ok(body) = response.json::<Value>().await
                 && body["status"] == "healthy"
-                && body["docker"] == true
+                && (body["docker"] == true || body.get("docker").is_none())
             {
                 return Ok(());
             }

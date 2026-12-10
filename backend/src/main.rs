@@ -2,7 +2,12 @@ use std::{future::Future, io};
 
 use actix_cors::Cors;
 use actix_web::{App, HttpServer, http, middleware::Logger, web};
-use docker_web::{api, config::Config, docker::DockerClient};
+use docker_web::{
+    api,
+    auth::{self, Sessions},
+    config::Config,
+    docker::DockerClient,
+};
 use log::info;
 
 #[cfg(unix)]
@@ -63,6 +68,7 @@ async fn main() -> std::io::Result<()> {
     info!("Docker client initialized successfully");
 
     let bind_address = config.bind_address.clone();
+    let sessions = Sessions::default();
     info!("Starting server on {}", bind_address);
     let shutdown_signal = shutdown_signal()?;
     // This custom hook handles SIGTERM and SIGINT; SIGQUIT remains OS-default.
@@ -78,8 +84,20 @@ async fn main() -> std::io::Result<()> {
             .wrap(cors)
             .app_data(web::Data::new(docker_client.clone()))
             .app_data(web::Data::new(config.clone()))
+            .app_data(web::Data::new(sessions.clone()))
             .wrap(Logger::default())
-            .service(web::scope("/api").configure(api::configure_routes))
+            .service(
+                web::scope("/api")
+                    .route("/auth/status", web::get().to(auth::status))
+                    .service(
+                        web::resource("/auth/login")
+                            .app_data(web::JsonConfig::default().limit(1024))
+                            .route(web::post().to(auth::login)),
+                    )
+                    .route("/auth/logout", web::post().to(auth::logout))
+                    .wrap(actix_web::middleware::from_fn(auth::require_session))
+                    .configure(api::configure_routes),
+            )
     })
     .shutdown_signal(shutdown_signal)
     .bind(&bind_address)?

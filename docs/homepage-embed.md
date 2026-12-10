@@ -49,12 +49,57 @@ open directly. Browser requests for the page, static assets, and `/api/` all go
 to that address. The Docker Web container itself stays published on loopback by
 Compose; expose it through a reverse proxy that the browser can reach.
 
-## Authenticated HTTPS reverse proxy
+## Password authentication
 
-Docker Web has no built-in authentication. Keep the Compose web port bound to
-loopback and place an authenticated TLS reverse proxy in front of it. Protect
-both `/` and `/api/` with the same authentication policy. For example, an Nginx
-server with TLS configured for `docker.example.com` can use:
+Docker Web can authenticate directly at the backend. Set exactly one of
+`DOCKER_WEB_PASSWORD_FILE` (a mounted file containing the password) or
+`DOCKER_WEB_PASSWORD_HASH` (an Argon2id PHC hash) in the backend environment.
+Set `DOCKER_WEB_PUBLIC_ORIGIN` to the exact browser origin, including its port
+when nonstandard. For a local HTTP-only install, use
+`DOCKER_WEB_PUBLIC_ORIGIN=http://127.0.0.1:8080` and explicitly set
+`DOCKER_WEB_SECURE_COOKIE=false`; startup permits this only for loopback
+origins. HTTPS deployments should keep secure cookies enabled and set the
+public HTTPS origin explicitly, especially when TLS terminates at an outer
+proxy. Forwarded scheme headers are not trusted for origin checks. For
+example, keep the password file outside the repository and mount it read-only
+at `/run/secrets/docker-web-password`:
+
+```yaml
+services:
+  backend:
+    environment:
+      DOCKER_WEB_PASSWORD_FILE: /run/secrets/docker-web-password
+    volumes:
+      - /secure/path/docker-web-password:/run/secrets/docker-web-password:ro
+```
+
+The exact public origin is required while auth is enabled; the backend does not
+infer the browser's HTTPS scheme from forwarded headers. For an outer proxy,
+preserve the browser authority (including a nonstandard port) with
+`proxy_set_header Host $http_host;`.
+
+Sessions expire after eight hours by default. Set
+`DOCKER_WEB_SESSION_TTL_SECONDS` (60–2592000) to change that. Set
+`DOCKER_WEB_LOGIN_THROTTLE_SECONDS` (1–300, default 2) to tune the per-peer
+login attempt interval. Sessions use opaque in-memory tokens; restarting the
+backend revokes all sessions. Run one backend instance unless session sharing
+is added. Use HTTPS and set
+`DOCKER_WEB_SECURE_COOKIE=true`; `DOCKER_WEB_COOKIE_SAME_SITE` defaults to
+`strict`. To embed across sites, explicitly set it to `none` with secure
+cookies enabled and configure the exact Homepage HTTPS origin in
+`DOCKER_WEB_FRAME_ANCESTORS`. This allows the authenticated session in that
+iframe; embedding remains denied by default. Browsers may block third-party
+cookies even with `SameSite=None`; in that case, use Homepage and Docker Web on
+the same site or sign in again within the embedded frame if the browser allows
+it. The application reports expiry and rechecks protected API access, so server
+revocation is enforced on the next request.
+Login attempts are limited per backend peer IP. Requests sharing one reverse
+proxy are limited as a group; client-supplied forwarded-IP headers are ignored.
+
+Keep the Compose web port bound to loopback and use an authenticated TLS reverse
+proxy for external access. Protecting Docker Web's own backend routes means
+inventory stays private even when requests bypass the proxy. A TLS proxy for
+`docker.example.com` can use:
 
 ```nginx
 server {
@@ -66,27 +111,16 @@ server {
         auth_basic "Docker Web";
         auth_basic_user_file /etc/nginx/docker-web.htpasswd;
         proxy_pass http://127.0.0.1:8080;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto https;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 }
 ```
 
-This location protects both the UI and its `/api/` requests. If your proxy uses
-separate locations, apply the same authentication there and preserve the
-`/api/` path when proxying. Do not add an `X-Frame-Options` response header at
-the proxy; it conflicts with the configured CSP policy. A browser must be able
-to reach both Homepage and Docker Web over HTTPS, and the user's authenticated
-session for `docker.example.com` must be available to the iframe. The browser
-loads Docker Web directly; Homepage's server does not proxy its API calls.
-
-To reuse a direct login, serve Homepage and Docker Web from HTTPS subdomains of
-the same registrable domain, such as `home.example.com` and
-`docker.example.com`. Firefox and other browsers can cache HTTP authentication
-separately for each top-level site. A cross-site Homepage iframe can therefore
-receive `401 Unauthorized` after the user successfully signs in to Docker Web
-in its own tab.
+Do not add an `X-Frame-Options` response header at the proxy; it conflicts with
+the configured CSP policy. The browser loads Docker Web directly; Homepage's
+server does not proxy its API calls.
 
 ## Isolated demo and browser evidence
 
@@ -100,6 +134,13 @@ npm ci
 npx playwright install chromium
 cd ../..
 bash backend/tests/run_production_smoke.sh build --homepage
+```
+
+Add `--auth` to exercise the production nginx password flow and sign in from an
+allowed HTTPS Homepage iframe with `SameSite=None; Secure`:
+
+```sh
+bash backend/tests/run_production_smoke.sh build --auth --homepage
 ```
 
 The smoke seeds a disposable container and network, starts the pinned Homepage

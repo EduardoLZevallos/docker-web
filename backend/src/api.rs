@@ -112,21 +112,35 @@ fn docker_error_response() -> HttpResponse {
 ///
 /// Returns service status and Docker reachability. Docker connectivity is
 /// tested with a 5-second timeout to avoid blocking.
-pub async fn health(docker_client: web::Data<DockerClient>) -> ActixResult<HttpResponse> {
+pub async fn health(
+    docker_client: web::Data<DockerClient>,
+    config: web::Data<Config>,
+) -> ActixResult<HttpResponse> {
     let docker_reachable = tokio::time::timeout(Duration::from_secs(5), docker_client.ping())
         .await
         .map(|r| r.is_ok())
         .unwrap_or(false);
 
-    let health_resp = serde_json::json!({
-        "status": if docker_reachable { "healthy" } else { "degraded" },
-        "docker": docker_reachable,
-        "service": "docker-web-api",
-        "timestamp": timestamp_now(),
-        "version": env!("CARGO_PKG_VERSION")
-    });
+    let status = if docker_reachable {
+        "healthy"
+    } else {
+        "degraded"
+    };
+    let health_resp = if config.auth.is_some() {
+        serde_json::json!({"status": status})
+    } else {
+        serde_json::json!({
+            "status": status,
+            "docker": docker_reachable,
+            "service": "docker-web-api",
+            "timestamp": timestamp_now(),
+            "version": env!("CARGO_PKG_VERSION")
+        })
+    };
 
-    Ok(HttpResponse::Ok().json(health_resp))
+    Ok(HttpResponse::Ok()
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+        .json(health_resp))
 }
 
 /// List all Docker containers, including inactive ones.
@@ -220,7 +234,9 @@ pub async fn get_config(config: web::Data<Config>) -> ActixResult<HttpResponse> 
         "discovery_interval": config.discovery_interval,
     });
 
-    Ok(HttpResponse::Ok().json(config_resp))
+    Ok(HttpResponse::Ok()
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+        .json(config_resp))
 }
 
 /// Register all API routes under the given service config scope.
