@@ -141,6 +141,29 @@ fn load_with_invalid_bind_address_returns_validation_error() {
 }
 
 #[test_log::test]
+fn load_with_empty_socket_path_returns_validation_error() {
+    // GIVEN a config with an empty Docker socket path
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: ""
+        docker_timeout_seconds: 120
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+    "#;
+
+    let (_dir, config_path) = create_test_config(config_content);
+    // WHEN the config is loaded
+    let result = Config::load(config_path);
+
+    // THEN validation reports the socket path field
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected empty socket path validation to fail");
+    };
+    assert!(message.contains("docker_socket_path"), "{message}");
+    assert!(message.contains("Socket path cannot be empty"), "{message}");
+}
+
+#[test_log::test]
 fn load_with_legacy_logging_keys_ignores_unused_values() {
     // GIVEN a deployed config containing obsolete logging keys with unusable values
     let config_content = r#"

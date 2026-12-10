@@ -40,3 +40,6 @@ target/
 
 # Test coverage
 /tests/coverage/
+
+# Mutation testing
+/backend/mutants.out*/
