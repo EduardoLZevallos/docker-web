@@ -220,7 +220,7 @@ impl E2eHarness {
         overrides: &HarnessOverrides,
     ) -> Result<Self, String> {
         let run_id = unique_run_id();
-        let root = workspace_root();
+        let backend_root = backend_root();
         let dind_volume_name = format!("docker-web-e2e-dind-data-{run_id}");
         let backend_image_tag = suite_image_tag();
         let http = reqwest::Client::builder()
@@ -234,7 +234,7 @@ impl E2eHarness {
             tempfile::tempdir().map_err(|e| format!("create config directory: {e}"))?;
         let config_path = config_dir.path().join("config.yaml");
         std::fs::copy(
-            root.join("backend/tests/e2e_assets/config.yaml"),
+            backend_root.join("tests/e2e_assets/config.yaml"),
             &config_path,
         )
         .map_err(|e| format!("copy backend config: {e}"))?;
@@ -259,7 +259,7 @@ impl E2eHarness {
             .map_err(|e| format!("create DinD data volume {dind_volume_name}: {e}"))?;
         let mut startup_guard = StartupGuard::new(run_id.clone(), dind_volume_name.clone());
 
-        let dind_script = root.join("backend/tests/e2e_assets/dind_entrypoint.sh");
+        let dind_script = backend_root.join("tests/e2e_assets/dind_entrypoint.sh");
         let dind_image = GenericImage::new("docker", "26.1.4-dind")
             .with_entrypoint("/bin/sh")
             .with_mount(Mount::bind_mount(
@@ -334,8 +334,8 @@ impl E2eHarness {
             .await;
         }
         if fault == StartupFault::ImageBuildFailure {
-            let missing = root.join("backend/tests/e2e_assets/missing-Dockerfile");
-            let error = build_backend_image(&root, &harness.backend_image_tag, &missing)
+            let missing = backend_root.join("tests/e2e_assets/missing-Dockerfile");
+            let error = build_backend_image(&backend_root, &harness.backend_image_tag, &missing)
                 .await
                 .expect_err("missing Dockerfile must fail the image build");
             return Self::fail_startup(harness, error).await;
@@ -1314,22 +1314,26 @@ async fn wait_for_inner_docker(
     }
 }
 
-async fn build_backend_image(root: &Path, tag: &str, dockerfile: &Path) -> Result<(), String> {
+async fn build_backend_image(
+    backend_root: &Path,
+    tag: &str,
+    dockerfile: &Path,
+) -> Result<(), String> {
     let context = tempfile::tempdir().map_err(|e| format!("create backend build context: {e}"))?;
     let backend_dir = context.path().join("backend");
     std::fs::create_dir(&backend_dir)
         .map_err(|e| format!("create context backend directory: {e}"))?;
     std::fs::copy(
-        root.join("backend/Cargo.toml"),
+        backend_root.join("Cargo.toml"),
         backend_dir.join("Cargo.toml"),
     )
     .map_err(|e| format!("copy backend manifest into build context: {e}"))?;
     std::fs::copy(
-        root.join("backend/Cargo.lock"),
+        backend_root.join("Cargo.lock"),
         backend_dir.join("Cargo.lock"),
     )
     .map_err(|e| format!("copy backend lockfile into build context: {e}"))?;
-    copy_tree(&root.join("backend/src"), &backend_dir.join("src"))?;
+    copy_tree(&backend_root.join("src"), &backend_dir.join("src"))?;
     let output = tokio::time::timeout(Duration::from_secs(300), async {
         TokioCommand::new("docker")
             .kill_on_drop(true)
@@ -1433,11 +1437,8 @@ fn apply_config_overrides(path: &Path, overrides: &HarnessOverrides) -> Result<(
     Ok(())
 }
 
-fn workspace_root() -> PathBuf {
+fn backend_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("backend has workspace parent")
-        .to_path_buf()
 }
 
 fn unique_run_id() -> String {
