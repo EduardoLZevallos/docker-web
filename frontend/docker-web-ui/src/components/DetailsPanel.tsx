@@ -65,6 +65,7 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
     }
 
     const attachments = getContainerNetworkAttachments(topology, container);
+    const engine = topology.hosts.find((host) => host.id === container.host_id);
     const namespaceParent = configuredNamespaceParent(
       topology,
       container.id,
@@ -94,6 +95,12 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
           </div>
         </div>
         <dl className="details-grid" data-testid="details-container">
+          {container.host_id && (
+            <div>
+              <dt>Docker host</dt>
+              <dd data-testid="details-container-host">{engine?.name ?? container.host_id}</dd>
+            </div>
+          )}
           <div>
             <dt>Full container ID</dt>
             <dd className="mono" data-testid="details-container-id">
@@ -275,6 +282,7 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
   }
 
   const members = getNetworkMembersWithAttachments(topology, network.id);
+  const networkEngine = topology.hosts.find((host) => host.id === network.host_id);
   const ipamConfigs = getNetworkIpamConfigs(network);
   const overlapFindings = analyzeSubnetOverlaps(topology).findings.filter(
     (finding) =>
@@ -302,6 +310,12 @@ function DetailsPanel({ topology, selection, onSelectNetwork }: DetailsPanelProp
         </div>
       </div>
       <dl className="details-grid" data-testid="details-network">
+        {network.host_id && (
+          <div>
+            <dt>Docker host</dt>
+            <dd data-testid="details-network-host">{networkEngine?.name ?? network.host_id}</dd>
+          </div>
+        )}
         <div>
           <dt>Full network ID</dt>
           <dd className="mono" data-testid="details-network-id">

@@ -176,6 +176,7 @@ pub async fn get_network_topology(
         docker_client.list_containers(),
         docker_client.list_networks()
     );
+    let hosts = docker_client.engine_statuses().await;
 
     match (containers_result, networks_result) {
         (Ok(containers), Ok(networks)) => {
@@ -191,6 +192,7 @@ pub async fn get_network_topology(
                 "containers": containers,
                 "networks": networks,
                 "edges": edges,
+                "hosts": hosts,
                 "timestamp": timestamp_now()
             });
 
@@ -241,6 +243,7 @@ mod tests {
 
     fn network(id: &str, name: &str) -> NetworkInfo {
         NetworkInfo {
+            host_id: None,
             id: id.to_string(),
             name: name.to_string(),
             driver: "bridge".to_string(),
@@ -258,6 +261,7 @@ mod tests {
         attachments: &[(&str, Option<&str>)],
     ) -> ContainerInfo {
         ContainerInfo {
+            host_id: None,
             id: id.to_string(),
             name: id.to_string(),
             image: "alpine:3.20".to_string(),

@@ -32,6 +32,7 @@ use tokio::{process::Command as TokioCommand, time::Instant};
 pub mod browser;
 pub mod fixtures;
 pub mod lifecycle;
+pub mod multi_host;
 pub mod resilience;
 pub mod shutdown;
 pub mod topology;
@@ -98,6 +99,7 @@ impl StartupFault {
 #[derive(Clone, Debug, Default)]
 pub struct HarnessOverrides {
     config: Vec<(String, String)>,
+    engine_count: usize,
 }
 
 impl HarnessOverrides {
@@ -107,6 +109,12 @@ impl HarnessOverrides {
 
     pub fn config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.push((key.into(), value.into()));
+        self
+    }
+
+    /// Starts the requested number of isolated Testcontainers Docker engines.
+    pub fn with_engine_count(mut self, count: usize) -> Self {
+        self.engine_count = count.clamp(1, 3);
         self
     }
 }
@@ -120,6 +128,8 @@ pub struct CleanupProof {
 
 pub struct E2eHarness {
     pub docker: Docker,
+    pub second_docker: Option<Docker>,
+    pub third_docker: Option<Docker>,
     pub http: reqwest::Client,
     pub base_url: String,
     pub run_id: String,
@@ -127,6 +137,8 @@ pub struct E2eHarness {
     socket_dir: TempDir,
     _config_dir: TempDir,
     dind: Option<ContainerAsync<GenericImage>>,
+    second_dind: Option<ContainerAsync<GenericImage>>,
+    third_dind: Option<ContainerAsync<GenericImage>>,
     backend: Option<ContainerAsync<GenericImage>>,
     outer_docker: Docker,
     backend_image_tag: String,
@@ -238,7 +250,6 @@ impl E2eHarness {
             &config_path,
         )
         .map_err(|e| format!("copy backend config: {e}"))?;
-        apply_config_overrides(&config_path, overrides)?;
 
         let outer_docker = Docker::connect_with_socket_defaults()
             .map_err(|e| format!("connect to outer Docker: {e}"))?;
@@ -308,8 +319,96 @@ impl E2eHarness {
             }
         };
 
+        let (second_dind, second_docker) = if overrides.engine_count >= 2 {
+            let second = GenericImage::new("docker", "26.1.4-dind")
+                .with_entrypoint("/bin/sh")
+                .with_mount(Mount::bind_mount(
+                    dind_script.to_string_lossy().into_owned(),
+                    "/e2e-entrypoint.sh",
+                ))
+                .with_container_name(format!("docker-web-e2e-dind-second-{run_id}"))
+                .with_privileged(true)
+                .with_labels(fixture_labels.clone())
+                .with_env_var(SOCKET_OWNER_ENV, container_user.clone())
+                .with_env_var("E2E_SOCKET_NAME", "docker-second.sock")
+                .with_mount(Mount::bind_mount(
+                    socket_dir.path().to_string_lossy().into_owned(),
+                    "/e2e",
+                ))
+                .with_cmd(["/e2e-entrypoint.sh"])
+                .start()
+                .await
+                .map_err(|error| format!("start second DinD fixture: {error}"))?;
+            let second_socket = socket_dir.path().join("docker-second.sock");
+            let second_client = wait_for_inner_docker(
+                &second_socket,
+                (uid, gid),
+                STARTUP_TIMEOUT,
+                &outer_docker,
+                second.id(),
+            )
+            .await?;
+            (Some(second), Some(second_client))
+        } else {
+            apply_config_overrides(&config_path, overrides)?;
+            (None, None)
+        };
+
+        let (third_dind, third_docker) = if overrides.engine_count >= 3 {
+            let third = GenericImage::new("docker", "26.1.4-dind")
+                .with_entrypoint("/bin/sh")
+                .with_mount(Mount::bind_mount(
+                    dind_script.to_string_lossy().into_owned(),
+                    "/e2e-entrypoint.sh",
+                ))
+                .with_container_name(format!("docker-web-e2e-dind-third-{run_id}"))
+                .with_privileged(true)
+                .with_labels(fixture_labels.clone())
+                .with_env_var(SOCKET_OWNER_ENV, container_user.clone())
+                .with_env_var("E2E_SOCKET_NAME", "docker-third.sock")
+                .with_mount(Mount::bind_mount(
+                    socket_dir.path().to_string_lossy().into_owned(),
+                    "/e2e",
+                ))
+                .with_cmd(["/e2e-entrypoint.sh"])
+                .start()
+                .await
+                .map_err(|error| format!("start third DinD fixture: {error}"))?;
+            let third_socket = socket_dir.path().join("docker-third.sock");
+            let third_client = wait_for_inner_docker(
+                &third_socket,
+                (uid, gid),
+                STARTUP_TIMEOUT,
+                &outer_docker,
+                third.id(),
+            )
+            .await?;
+            (Some(third), Some(third_client))
+        } else {
+            (None, None)
+        };
+
+        if overrides.engine_count >= 2 {
+            let mut hosts = vec![
+                "- id: alpha\n  name: Alpha\n  endpoint: unix:///e2e/docker.sock".to_owned(),
+                "- id: beta\n  name: Beta\n  endpoint: unix:///e2e/docker-second.sock\n  lan_address: 192.0.2.11\n  lan_subnets: [192.0.2.0/24]".to_owned(),
+            ];
+            if overrides.engine_count >= 3 {
+                hosts.push("- id: gamma\n  name: Gamma\n  endpoint: unix:///e2e/docker-third.sock\n  lan_address: 192.0.2.12\n  lan_subnets: [192.0.2.0/24]".to_owned());
+            }
+            apply_config_overrides(
+                &config_path,
+                &HarnessOverrides {
+                    config: vec![("docker_hosts".into(), hosts.join("\n"))],
+                    engine_count: overrides.engine_count,
+                },
+            )?;
+        }
+
         let mut harness = Self {
             docker,
+            second_docker,
+            third_docker,
             http,
             base_url: String::new(),
             run_id,
@@ -317,6 +416,8 @@ impl E2eHarness {
             socket_dir,
             _config_dir: config_dir,
             dind: Some(dind),
+            second_dind,
+            third_dind,
             backend: None,
             outer_docker,
             backend_image_tag,
@@ -751,10 +852,48 @@ impl E2eHarness {
                 .backend
                 .iter()
                 .chain(self.dind.iter())
+                .chain(self.second_dind.iter())
+                .chain(self.third_dind.iter())
                 .map(|container| container.id().to_owned())
                 .collect(),
             image_tag: self.backend_image_tag.clone(),
             volume_name: self.dind_volume_name.clone(),
+        }
+    }
+
+    pub async fn pause_second_dind(&self) {
+        let dind = self
+            .second_dind
+            .as_ref()
+            .expect("second DinD fixture exists");
+        self.outer_docker
+            .pause_container(dind.id())
+            .await
+            .expect("pause second DinD");
+    }
+
+    pub async fn unpause_second_dind(&self) {
+        let dind = self
+            .second_dind
+            .as_ref()
+            .expect("second DinD fixture exists");
+        self.outer_docker
+            .unpause_container(dind.id())
+            .await
+            .expect("unpause second DinD");
+        let deadline = Instant::now() + RECOVERY_TIMEOUT;
+        loop {
+            if let Some(docker) = &self.second_docker
+                && docker.ping().await.is_ok()
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.print_dind_failure("second DinD did not recover after unpause", dind.id())
+                    .await;
+                panic!("second Docker engine did not recover within {RECOVERY_TIMEOUT:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -912,6 +1051,14 @@ impl E2eHarness {
             .dind
             .as_ref()
             .map(|container| container.id().to_owned());
+        let second_dind_id = self
+            .second_dind
+            .as_ref()
+            .map(|container| container.id().to_owned());
+        let third_dind_id = self
+            .third_dind
+            .as_ref()
+            .map(|container| container.id().to_owned());
         if std::env::var_os("DOCKER_WEB_E2E_COVERAGE_DIR").is_some()
             && let Some(backend) = &self.backend
             && let Ok(info) = self
@@ -942,7 +1089,28 @@ impl E2eHarness {
                 panic_message(payload.as_ref())
             ));
         }
-        for (label, id) in [("backend", backend_id), ("DinD", dind_id)] {
+        if let Some(dind) = self.second_dind.take()
+            && let Err(payload) = AssertUnwindSafe(dind.rm()).catch_unwind().await
+        {
+            errors.push(format!(
+                "remove second DinD fixture container: panicked: {}",
+                panic_message(payload.as_ref())
+            ));
+        }
+        if let Some(dind) = self.third_dind.take()
+            && let Err(payload) = AssertUnwindSafe(dind.rm()).catch_unwind().await
+        {
+            errors.push(format!(
+                "remove third DinD fixture container: panicked: {}",
+                panic_message(payload.as_ref())
+            ));
+        }
+        for (label, id) in [
+            ("backend", backend_id),
+            ("DinD", dind_id),
+            ("second DinD", second_dind_id),
+            ("third DinD", third_dind_id),
+        ] {
             if let Some(id) = id
                 && self
                     .outer_docker
