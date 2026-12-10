@@ -116,30 +116,24 @@ isolated E2E suite, which are outside this mutation run.
 
 ## Current fast-profile result
 
-The fast profile with `cargo-mutants 27.1.0` finds 52 mutants: 22 caught, 4
-missed, and 26 unviable. The remaining missed mutants are a triage backlog, not a
-reason to remove tests:
+The fast profile with `cargo-mutants 27.1.0` finds 52 mutants: 26 caught, 0
+missed, and 26 unviable. All viable mutants are caught. The unviable mutants are
+mostly Actix return-type replacements that do not compile, so they are not
+evidence about test quality.
 
-- `timestamp_now` returning a fixed string: the API regression test only checks
-  that the timestamp is non-empty.
-- `configure_routes` becoming a no-op: route wiring is exercised by E2E.
-- `DockerClient::ping` and `DockerClient::list_containers` returning success or
-  an empty list: Docker integration is exercised by E2E.
-
-Add a focused test for the timestamp gap if it becomes important. The
-route-wiring and Docker client gaps should stay covered by the isolated E2E
-suite unless a fast, non-flaky test can exercise the same behavior.
+Keep this result green when adding backend behavior. The full E2E profile is
+still useful for behavior that unit and regression tests cannot reach.
 
 ## Full-profile baseline
 
-The first unit + E2E run, before the empty-socket test was added, took 78
-minutes: 25 caught, 1 missed, 26 unviable, and 1 timeout. The only missed mutant
-was `validate_socket_path`; the new empty-path config test now catches it in the
-fast profile.
+The first unit + E2E run, before the fast-test additions, took 78 minutes: 25
+caught, 1 missed, 26 unviable, and 1 timeout. The fast profile now catches all
+four gaps found in that run: the empty socket path, the fixed timestamp, the
+missing route registration assertion, and the Docker client ping/list errors.
 
-`configure_routes` timed out because an empty router makes every E2E health wait
-expire, so it is excluded from `mutants-all.toml` instead of consuming the full
-mutation timeout. The route wiring is already covered by the E2E suite.
+`configure_routes` is excluded from `mutants-all.toml` because an empty router
+makes every E2E health wait expire. The fast API regression test now catches
+that mutation, so excluding it from the slow profile does not hide a gap.
 
 Treat full-profile results as advisory. A focused validation run reported
 `validate_socket_path` as caught only because
