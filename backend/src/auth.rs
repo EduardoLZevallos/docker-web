@@ -204,7 +204,7 @@ pub async fn require_session(
     Ok(response)
 }
 
-fn session_valid(request: &HttpRequest, sessions: &Sessions) -> bool {
+pub fn session_valid(request: &HttpRequest, sessions: &Sessions) -> bool {
     let Some(cookie) = request
         .cookie(COOKIE_NAME)
         .filter(|cookie| canonical_token(cookie.value()))

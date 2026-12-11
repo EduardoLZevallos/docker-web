@@ -5,7 +5,7 @@ import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
-import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, signIn, signOut } from './services/api';
+import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
 import type { AuthStatus } from './services/api';
 import type {
   LastSuccess,
@@ -84,6 +84,7 @@ function App() {
   const timerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
+  const trailingInvalidationRef = useRef(false);
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
@@ -129,8 +130,14 @@ function App() {
   }, []);
 
   const runRefreshCycle = useCallback(async () => {
-    if (refreshInFlightRef.current || !mountedRef.current) {
+    if (!mountedRef.current || !authenticatedRef.current) {
       return;
+    }
+    if (refreshInFlightRef.current) { trailingInvalidationRef.current = true; return; }
+
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
 
     refreshInFlightRef.current = true;
@@ -192,7 +199,16 @@ function App() {
         setIsInitialLoad(false);
         setIsRefreshing(false);
         intervalRef.current = nextInterval;
+      }
 
+      if (trailingInvalidationRef.current && mountedRef.current && authenticatedRef.current) {
+        trailingInvalidationRef.current = false;
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+        timerRef.current = window.setTimeout(() => { timerRef.current = null; void runRefreshCycle(); }, 0);
+        return;
+      }
+
+      if (mountedRef.current && !controller.signal.aborted && authenticatedRef.current) {
         if (timerRef.current !== null) {
           window.clearTimeout(timerRef.current);
         }
@@ -203,6 +219,14 @@ function App() {
       }
     }
   }, []);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    return openTopologyEventStream(() => {
+      trailingInvalidationRef.current = false;
+      void runRefreshCycle();
+    });
+  }, [authStatus?.authenticated, runRefreshCycle]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -343,6 +367,7 @@ function App() {
 
   const handleRefresh = useCallback(() => {
     if (refreshInFlightRef.current) {
+      trailingInvalidationRef.current = true;
       return;
     }
     if (timerRef.current !== null) {

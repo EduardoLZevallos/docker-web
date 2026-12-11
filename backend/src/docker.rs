@@ -3,13 +3,19 @@ use std::collections::HashMap;
 use bollard::models::{ContainerSummary, PortTypeEnum};
 use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOptions};
 use bollard::{ClientVersion, Docker};
+use serde::Serialize;
+use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::broadcast;
 
 use crate::config::Config;
 
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
 pub enum DockerError {
+    /// The Docker event transport could not be initialized.
+    #[error("Failed to initialize Docker event transport: {0}")]
+    EventTransport(#[from] reqwest::Error),
     /// The Docker daemon is unreachable or the connection was lost.
     #[error("Failed to connect to Docker daemon: {0}")]
     ConnectionError(#[from] bollard::errors::Error),
@@ -19,10 +25,71 @@ pub enum DockerError {
 #[derive(Clone)]
 pub struct DockerClient {
     client: Docker,
+    events: Arc<broadcast::Sender<TopologyEvent>>,
+    events_http: Option<reqwest::Client>,
+}
+
+/// Sanitized topology invalidation emitted from the Docker engine.
+#[derive(Debug, Clone, Serialize)]
+pub struct TopologyEvent {
+    pub engine_id: String,
+    pub kind: &'static str,
+    pub resource_id: Option<String>,
+    pub reconcile: bool,
 }
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
+}
+
+fn sanitized_event(message: bollard::models::EventMessage) -> Option<TopologyEvent> {
+    let action = message.action.as_deref()?;
+    let (kind, allowed) = match message.typ? {
+        bollard::models::EventMessageTypeEnum::CONTAINER => (
+            "container",
+            matches!(
+                action,
+                "create"
+                    | "destroy"
+                    | "start"
+                    | "die"
+                    | "stop"
+                    | "kill"
+                    | "restart"
+                    | "pause"
+                    | "unpause"
+                    | "rename"
+            ),
+        ),
+        bollard::models::EventMessageTypeEnum::NETWORK => (
+            "network",
+            matches!(
+                action,
+                "create" | "destroy" | "remove" | "connect" | "disconnect"
+            ),
+        ),
+        _ => return None,
+    };
+    let health = kind == "container" && action.starts_with("health_status:");
+    if !allowed && !health {
+        return None;
+    }
+    let id = message.actor.and_then(|actor| actor.id).filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    });
+    if health && id.is_none() {
+        return None;
+    }
+    Some(TopologyEvent {
+        engine_id: "default".into(),
+        kind: if health { "health_status" } else { kind },
+        resource_id: id,
+        reconcile: false,
+    })
 }
 
 impl DockerClient {
@@ -47,7 +114,135 @@ impl DockerClient {
                 minor_version: 44,
             },
         )?;
-        Ok(DockerClient { client })
+        let (events, _) = broadcast::channel(32);
+        #[cfg(unix)]
+        let events_http = Some(
+            reqwest::Client::builder()
+                .unix_socket(
+                    config
+                        .docker_socket_path
+                        .strip_prefix("unix://")
+                        .unwrap_or(&config.docker_socket_path),
+                )
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+        );
+        #[cfg(windows)]
+        let events_http = {
+            let pipe = config
+                .docker_socket_path
+                .strip_prefix("npipe://")
+                .unwrap_or(&config.docker_socket_path)
+                .replace('/', "\\");
+            Some(
+                reqwest::Client::builder()
+                    .windows_named_pipe(pipe)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()?,
+            )
+        };
+        #[cfg(not(any(unix, windows)))]
+        let events_http = None;
+        Ok(DockerClient {
+            client,
+            events: Arc::new(events),
+            events_http,
+        })
+    }
+
+    /// Subscribe to sanitized topology invalidations.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<TopologyEvent> {
+        self.events.subscribe()
+    }
+
+    /// Run the event watcher until the service shutdown signal is raised.
+    pub fn start_event_watcher_with_shutdown(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let Some(http) = self.events_http.clone() else {
+            return;
+        };
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let mut backoff = std::time::Duration::from_secs(1);
+            let filters = r#"{"type":["container","network"]}"#;
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let request = http
+                    .get("http://localhost/v1.44/events")
+                    .query(&[("filters", filters)])
+                    .send();
+                let response = tokio::select! {
+                    _ = shutdown.changed() => { if *shutdown.borrow() { return; } continue; },
+                    response = tokio::time::timeout(std::time::Duration::from_secs(5), request) => match response {
+                        Ok(Ok(response)) if response.status().is_success() => Some(response),
+                        Ok(Ok(response)) => { log::warn!("Docker event endpoint returned {}", response.status()); None },
+                        Ok(Err(error)) => { log::warn!("Docker event stream failed: {error}"); None },
+                        Err(_) => { log::warn!("Docker event stream handshake timed out"); None },
+                    }
+                };
+                let Some(response) = response else {
+                    tokio::select! { _ = shutdown.changed() => { if *shutdown.borrow() { return; } }, _ = tokio::time::sleep(backoff) => {} }
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+                    continue;
+                };
+                let _ = events.send(TopologyEvent {
+                    engine_id: "default".into(),
+                    kind: "reconcile",
+                    resource_id: None,
+                    reconcile: true,
+                });
+                let mut body = response.bytes_stream();
+                let mut line = Vec::new();
+                let mut pending = std::collections::HashMap::new();
+                let mut deadline = None;
+                let mut overflow = false;
+                let mut disconnected = false;
+                let connected_at = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = shutdown.changed() => { if *shutdown.borrow() { return; } }
+                        _ = tokio::time::sleep_until(deadline.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if deadline.is_some() => {
+                            for (_, event) in pending.drain() { let _ = events.send(event); }
+                            if overflow { let _ = events.send(TopologyEvent { engine_id: "default".into(), kind: "reconcile", resource_id: None, reconcile: true }); }
+                            overflow = false;
+                            deadline = None;
+                        }
+                        chunk = futures_util::StreamExt::next(&mut body) => match chunk {
+                            Some(Ok(bytes)) => {
+                                for byte in bytes {
+                                    if byte == b'\n' {
+                                        if let Ok(message) = serde_json::from_slice::<bollard::models::EventMessage>(&line)
+                                            && let Some(event) = sanitized_event(message) {
+                                            if pending.len() < 32 || pending.contains_key(&(event.kind, event.resource_id.clone())) {
+                                                pending.insert((event.kind, event.resource_id.clone()), event);
+                                            } else {
+                                                overflow = true;
+                                            }
+                                            deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(200));
+                                        }
+                                        line.clear();
+                                    } else if line.len() < 65_536 { line.push(byte); } else { disconnected = true; break; }
+                                }
+                                if disconnected { break; }
+                            }
+                            Some(Err(error)) => { log::warn!("Docker event stream body failed: {error}"); disconnected = true; break; }
+                            None => { disconnected = true; break; }
+                        }
+                    }
+                }
+                if disconnected {
+                    if connected_at.elapsed() >= std::time::Duration::from_secs(10) {
+                        backoff = std::time::Duration::from_secs(1);
+                    }
+                    tokio::select! { _ = shutdown.changed() => { if *shutdown.borrow() { return; } }, _ = tokio::time::sleep(backoff) => {} }
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+                }
+            }
+        });
     }
 
     /// Ping the Docker daemon to verify connectivity.
@@ -535,6 +730,42 @@ mod tests {
         let json = serde_json::to_value(&info).expect("network info serializes");
         assert!(json["ipam_configs"][0]["subnet"].is_null());
         assert!(json["ipam_configs"][0]["gateway"].is_null());
+    }
+
+    #[test]
+    fn sanitized_event_health_signal_keeps_only_bounded_resource_key() {
+        // GIVEN a Docker health event with a valid resource ID and private actor attributes
+        let message = serde_json::from_value(serde_json::json!({
+            "Type": "container",
+            "Action": "health_status: unhealthy",
+            "Actor": { "ID": "a".repeat(64), "Attributes": { "name": "secret-name" } }
+        }))
+        .unwrap();
+        // WHEN the event is sanitized for browser invalidation
+        let event = sanitized_event(message).unwrap();
+        let json = serde_json::to_value(event).unwrap();
+        // THEN only the bounded resource key survives
+        assert_eq!(json["kind"], "health_status");
+        assert_eq!(json["resource_id"], "a".repeat(64));
+        assert!(json.get("Actor").is_none());
+    }
+
+    #[test]
+    fn sanitized_event_health_signal_rejects_missing_or_unbounded_resource_key() {
+        // GIVEN health events with no actor ID or a key outside the allowlist
+        for id in [None, Some("../private/name")] {
+            let actor = id
+                .map(|id| serde_json::json!({ "ID": id }))
+                .unwrap_or_default();
+            let message = serde_json::from_value(serde_json::json!({
+                "Type": "container", "Action": "health_status: healthy", "Actor": actor
+            }))
+            .unwrap();
+            // WHEN each event is sanitized
+            let event = sanitized_event(message);
+            // THEN neither unsafe nor unkeyed signals are forwarded
+            assert!(event.is_none());
+        }
     }
 }
 

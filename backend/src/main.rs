@@ -66,11 +66,18 @@ async fn main() -> std::io::Result<()> {
         std::io::Error::other(e.to_string())
     })?;
     info!("Docker client initialized successfully");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    docker_client.start_event_watcher_with_shutdown(shutdown_rx.clone());
 
     let bind_address = config.bind_address.clone();
     let sessions = Sessions::default();
     info!("Starting server on {}", bind_address);
     let shutdown_signal = shutdown_signal()?;
+    let shutdown_tx = shutdown_tx.clone();
+    let shutdown_with_events = async move {
+        shutdown_signal.await;
+        let _ = shutdown_tx.send(true);
+    };
     // This custom hook handles SIGTERM and SIGINT; SIGQUIT remains OS-default.
     let server = HttpServer::new(move || {
         let cors = Cors::default()
@@ -85,6 +92,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(docker_client.clone()))
             .app_data(web::Data::new(config.clone()))
             .app_data(web::Data::new(sessions.clone()))
+            .app_data(web::Data::new(shutdown_rx.clone()))
             .wrap(Logger::default())
             .service(
                 web::scope("/api")
@@ -99,7 +107,7 @@ async fn main() -> std::io::Result<()> {
                     .configure(api::configure_routes),
             )
     })
-    .shutdown_signal(shutdown_signal)
+    .shutdown_signal(shutdown_with_events)
     .bind(&bind_address)?
     .run();
 

@@ -11,6 +11,7 @@ The application exposes these read-only endpoints.
 - `GET /api/containers`
 - `GET /api/networks`
 - `GET /api/topology`
+- `GET /api/topology/events` (authenticated when password protection is enabled)
 - `GET /api/config`
 - `GET /api/health`
 
@@ -27,6 +28,7 @@ the topology payload.
 | --- | --- | --- |
 | `DockerClient::list_containers()` | `GET /containers/json?all=true&size=false` | all containers, including inactive ones |
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
+| Docker event watcher | `GET /events?filters=...` | bounded invalidation hints only |
 
 The production topology path calls the all-state container list and the network
 list concurrently. It does not call `/containers/{id}/json`,
@@ -52,10 +54,36 @@ Network data comes from the network list response:
 not populate network-side membership. Topology edges are derived from the
 container-side attachments instead.
 
+Events never supply inventory data; each event causes the UI to request an
+authoritative snapshot.
+
+## Event invalidation and refresh timing
+
+The watcher accepts only container and network events. It forwards lifecycle
+and attachment changes, container renames, network removal, and
+`health_status` changes. Health invalidations include only a bounded Docker
+resource ID; actor attributes and other raw event payload are discarded. A
+fixed 200 ms debounce window batches up to 32 distinct invalidations, then
+requests a topology snapshot. Overflow emits an engine-wide reconciliation
+invalidation. Each browser stream gets an immediate reconciliation event and
+reconciles again after every stream reconnect. Docker stream handshake failures
+retry with exponential backoff capped at 30 seconds; the next successful
+handshake emits reconciliation. Browser EventSource uses native network retry
+and bounded retries for terminal HTTP failures. The one-second authenticated
+heartbeat closes revoked or expired sessions.
+
+Periodic polling remains enabled using `discovery_interval` from `/api/config`
+(default 30 seconds, configured in `config/config.yaml`) and manual refresh is
+available. The 200 ms debounce, one-second auth check, and five-second
+handshake deadline are nominal local bounds. Snapshot completion also depends
+on Docker availability and the runtime-config/topology HTTP request deadlines;
+the polling cadence is not a hard end-to-end freshness guarantee during an
+outage.
+
 ## Docker socket proxy
 
 The deployment proxy permits only `GET` requests to the versioned and
-unversioned ping, container-list, and network-list paths. Ping and network-list
+unversioned ping, container-list, network-list, and exact filtered event paths. Ping and network-list
 requests accept no query parameters. Container-list requests accept no query or
 exactly `all=true&size=false` or `all=false&size=false`. Unknown paths return
 403, other methods return 405, and invalid query parameters return 400. A shared
