@@ -21,19 +21,23 @@ and `/api/topology.networks`.
 
 ## Docker data source and packaging boundary
 
-Discovery is list-only. No container, network, or volume inspect requests are needed for
-the topology payload.
+Discovery uses list endpoints for container, network, and volume topology. A
+bounded container inspect path supplies sanitized health state only.
 
 | Backend method | Docker API path | Used for |
 | --- | --- | --- |
 | `DockerClient::list_containers()` | `GET /containers/json?all=true&size=false` | all containers, including inactive ones |
+| Health enrichment | `GET /containers/{64-char-lowercase-hex-id}/json` | health check presence and runtime health/lifecycle status only |
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
 | `DockerClient::list_volumes()` | `GET /volumes` | named volume metadata only |
 | Docker event watcher | `GET /events?filters=...` | bounded invalidation hints only |
 
 The production topology path calls the all-state container, network, and volume
-list endpoints concurrently. It does not call `/containers/{id}/json`,
-`/networks/{id}`, stats, logs, or events. Packaging therefore only needs
+list endpoints concurrently, plus at most two health inspections per engine per
+second. The allowlist rejects other inspect paths, query strings, and non-GET
+methods. Health response parsing projects only `Config.Healthcheck.Test`,
+`State.Status`, and `State.Health.Status`; the command itself is never returned
+or logged. It does not call `/networks/{id}`, stats, or logs. Packaging needs
 read-only access to the Docker socket/API and the application HTTP port.
 
 Container data comes from the list response:
@@ -107,6 +111,7 @@ server logs.
   "compose_service": "web",
   "status": "Up 3 minutes",
   "state": "running",
+  "health": "healthy",
   "network_mode": "bridge",
   "created": 1764200000,
   "ports": [
@@ -143,6 +148,20 @@ Docker state becomes `null`.
 
 `status` remains the existing human-readable Docker status string. Clients must
 use `state` for machine decisions and must not infer state from `status`.
+
+### `health`
+
+`health` is a separate, sanitized Docker health-check state: `starting`,
+`healthy`, `unhealthy`, `no_check` (no configured check), `none` (explicit
+`Test: ["NONE"]`), `configured_missing` (check configured but runtime health
+state omitted), `unknown` (inspection unavailable or outside the bounded
+collection budget), or `stopped`. It never includes the health-check command,
+environment, health output, or raw inspect errors. Stopped lifecycle state
+overrides cached health. `/api/topology` includes `health_inventory_degraded`
+when a running container's state is unknown. The backend inspects at most two
+containers per engine per second, limits each inspect to 600 ms and 64 KiB, and
+caches results for up to 120 seconds with five-second refresh eligibility.
+Sanitized health and lifecycle events invalidate relevant cache entries.
 
 | Docker `state` | Container node | Topology edges |
 | --- | --- | --- |
@@ -372,7 +391,7 @@ continue to work.
 
 ## Named volumes and mounts
 
-`GET /api/topology` also returns `volumes`, `volume_inventory_degraded`, and typed `mount` edges. The backend uses only `GET /containers/json?all=true&size=false` and `GET /volumes`; it does not inspect containers or volumes. A volume node is emitted only when the volume list confirms its ID. Docker positively marked anonymous volumes are omitted from the named-volume collection. Mount edges connect a container ID to a volume ID and include `destination` and nullable `read_only`; multiple mount destinations produce separate edges. Bind, tmpfs, and other mounts remain in `container.mounts` for details and never become volume nodes. Host source paths, volume mountpoints, labels, and driver options are omitted.
+`GET /api/topology` also returns `volumes`, `volume_inventory_degraded`, `health_inventory_degraded`, and typed `mount` edges. The backend uses the all-state container, network, and volume list endpoints. It additionally permits exact full lowercase hexadecimal container inspect GETs solely to select health configuration presence and runtime state; all other inspect data is discarded. A volume node is emitted only when the volume list confirms its ID. Docker positively marked anonymous volumes are omitted from the named-volume collection. Mount edges connect a container ID to a volume ID and include `destination` and nullable `read_only`; multiple mount destinations produce separate edges. Bind, tmpfs, and other mounts remain in `container.mounts` for details and never become volume nodes. Host source paths, volume mountpoints, labels, and driver options are omitted.
 
 Container-list mount data is retained for stopped containers as saved configuration. The UI calls a mount current only when the Docker state is running or paused; restarting and other states are presented as configured because list-only data does not prove activity. Docker list responses may not include legacy tmpfs configuration on all Engine versions. Missing or warning-bearing volume inventory sets `volume_inventory_degraded`; the network and container inventory remains available and incomplete mount edges are omitted.
 

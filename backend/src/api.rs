@@ -363,6 +363,10 @@ pub async fn get_network_topology(
                 "networks": networks,
                 "volumes": volumes,
                 "volume_inventory_degraded": volume_warning,
+                "health_inventory_degraded": containers.iter().any(|container| {
+                    matches!(container.state.as_deref(), Some("running" | "paused" | "restarting"))
+                        && matches!(container.health, Some(crate::docker::ContainerHealth::Unknown))
+                }),
                 "edges": edges,
                 "planned_services": planned_services,
                 "compose_diagnostics": compose_diagnostics,
@@ -444,6 +448,7 @@ mod tests {
             compose_service: None,
             status: "Up 1 minute".to_string(),
             state: state.map(str::to_string),
+            health: None,
             network_mode: None,
             created: 1_700_000_000,
             ports: Vec::<PortInfo>::new(),

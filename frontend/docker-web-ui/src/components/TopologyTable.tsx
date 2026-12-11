@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { Container, Network, NodeSelection } from "../types";
 import {
   formatHostAddress,
+  containerHealthLabel,
   getNetworkIpamConfigs,
   isCurrentBindingState,
   textOrDash,
@@ -12,6 +13,7 @@ import "./TopologyTable.css";
 type SortKey =
   | "name"
   | "state"
+  | "health"
   | "project"
   | "addresses"
   | "ports"
@@ -143,6 +145,8 @@ function TopologyTable({
               return container.name || container.id;
             case "state":
               return container.state || container.status || null;
+            case "health":
+              return container.health;
             case "project":
               return container.compose_project;
             case "addresses":
@@ -252,6 +256,7 @@ function TopologyTable({
             <tr>
               {header("name", "Name", "container")}
               {header("state", "State", "container")}
+              {header("health", "Health", "container")}
               {header("project", "Project", "container")}
               {header("addresses", "IP addresses", "container")}
               {header("ports", "Published bindings", "container")}
@@ -284,6 +289,7 @@ function TopologyTable({
                   </button>
                 </th>
                 <td>{textOrDash(container.state || container.status)}</td>
+                <td className={container.health === "unhealthy" ? "health-unhealthy" : undefined} data-testid="container-health">{containerHealthLabel(container.health)}</td>
                 <td>{textOrDash(container.compose_project)}</td>
                 <td>
                   {Object.entries(container.networks)

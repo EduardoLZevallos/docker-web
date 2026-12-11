@@ -1,5 +1,5 @@
 import type { Container, ContainerPort, Network, NodeSelection, Topology } from '../types';
-import { formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
+import { containerHealthLabel, formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyList.css';
 
 interface TopologyListProps {
@@ -116,6 +116,9 @@ function TopologyList({
                     )}
                     <span className="node-list-meta">
                       {textOrDash(container.state ?? container.status)}
+                    </span>
+                    <span className={`node-list-meta${container.health === 'unhealthy' ? ' health-unhealthy' : ''}`} data-testid={`container-health-${container.id}`}>
+                      {containerHealthLabel(container.health)}
                     </span>
                     {(containerMatchReasons[container.id] ?? []).map((reason, index) => (
                       <span className="node-list-meta match-evidence" key={`${reason}-${index}`} data-testid={`match-reason-${container.id}`}>

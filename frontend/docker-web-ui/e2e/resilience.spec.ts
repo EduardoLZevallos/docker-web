@@ -222,13 +222,16 @@ test.describe('real Docker outage and recovery', () => {
     test.setTimeout(120_000);
 
     const network = await docker.createNetwork('backend-outage');
-    await docker.createContainer('before-backend-outage', {
+    const monitored = await docker.createContainer('before-backend-outage', {
       networks: [network.name],
+      healthCheck: { command: 'test -f /tmp/healthy', interval: '1s', retries: 1 },
     });
     const initial = docker.expectedTopology();
 
     await openApp(page);
     await expectGraph(page, initial);
+    await listButton(page, 'container', monitored.id).click();
+    await expect(page.getByTestId('details-container-health')).toHaveText('Unhealthy', { timeout: 30_000 });
     const staleTimestamp = await page
       .getByTestId('last-success-timestamp')
       .locator('time')
@@ -251,6 +254,7 @@ test.describe('real Docker outage and recovery', () => {
       await expect(error).toContainText(
         'The last successful topology remains visible.',
       );
+      await expect(page.getByTestId('details-container-health')).toHaveText('Health status unknown');
       await expectGraph(page, initial);
       await expect(
         page.getByTestId('last-success-timestamp').locator('time'),
