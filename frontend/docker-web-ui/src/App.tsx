@@ -5,6 +5,7 @@ import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
+import TopologyTable from './components/TopologyTable';
 import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
 import type { AuthStatus } from './services/api';
 import type {
@@ -72,6 +73,7 @@ function App() {
   const [publishedOnly, setPublishedOnly] = useState(false);
   const [profileStateFilter, setProfileStateFilter] = useState<'all' | 'default' | 'active' | 'inactive'>('all');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
+  const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
   const [selectionNotice, setSelectionNotice] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
@@ -309,6 +311,15 @@ function App() {
     () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
     [display],
   );
+  const visibleNetworkMemberCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const edge of display?.topology.edges ?? []) {
+      if (edge.kind !== undefined && edge.kind !== 'membership') continue;
+      const networkId = display?.topology.networks.some((network) => network.id === edge.source) ? edge.source : display?.topology.networks.some((network) => network.id === edge.target) ? edge.target : null;
+      if (networkId) counts[networkId] = (counts[networkId] ?? 0) + 1;
+    }
+    return counts;
+  }, [display]);
 
   const publishedCount = useMemo(
     () =>
@@ -630,14 +641,26 @@ function App() {
 
         <div className="workspace">
           <div className="graph-panel">
-            <GraphVisualization
+            <div className="view-switch" role="group" aria-label="Topology view">
+              <button type="button" aria-pressed={topologyView === 'graph'} onClick={() => setTopologyView('graph')}>Graph</button>
+              <button type="button" aria-pressed={topologyView === 'table'} onClick={() => setTopologyView('table')}>Table</button>
+            </div>
+            {topologyView === 'graph' ? <GraphVisualization
               topology={display?.topology ?? null}
               theme={theme}
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
               layoutKey={`${query.trim().toLowerCase()}|${networkId}|${projectName}|${publishedOnly}`}
-            />
+            /> : <TopologyTable
+              containers={display?.topology.containers ?? []}
+              networks={display?.topology.networks ?? []}
+              selection={selection}
+              onSelect={handleSelect}
+              emptyContainerMessage={emptyContainerMessage}
+              emptyNetworkMessage={emptyNetworkMessage}
+              networkMemberCounts={visibleNetworkMemberCounts}
+            />}
           </div>
 
           <aside className="sidebar" aria-label="Topology browser">

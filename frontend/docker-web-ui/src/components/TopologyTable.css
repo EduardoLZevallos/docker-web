@@ -1,0 +1,15 @@
+.view-switch { display: flex; justify-content: flex-end; gap: 6px; margin-bottom: 10px; }
+.view-switch button, .topology-table th button { color: var(--text); background: var(--panel-bg); border: 1px solid var(--border); border-radius: 5px; padding: 6px 10px; cursor: pointer; }
+.view-switch button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.topology-table { min-width: 0; color: var(--text); }
+.topology-table h2 { margin: 16px 0 8px; font-size: 1rem; }
+.topology-table-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--border); border-radius: 7px; }
+.topology-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.topology-table th, .topology-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.topology-table thead th { white-space: nowrap; }
+.topology-table th button { border: 0; padding: 2px; background: transparent; font: inherit; font-weight: 650; }
+.topology-table tbody tr.is-selected { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.table-row-action { color: var(--accent); border: 0; padding: 0; background: transparent; font: inherit; cursor: pointer; text-align: left; }
+.table-binding { display: block; white-space: nowrap; font-family: 'SFMono-Regular', Consolas, monospace; }
+.table-row-action:focus-visible, .view-switch button:focus-visible, .topology-table th button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.topology-table-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
