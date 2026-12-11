@@ -8,11 +8,12 @@ export type {
   ThemeName,
   Topology,
   TopologyEdge,
+  Volume,
 } from './apiSchemas';
 
 import type { ContainerPort, PlannedService, Topology } from './apiSchemas';
 
-export type NodeKind = 'container' | 'network' | 'planned-service';
+export type NodeKind = 'container' | 'network' | 'planned-service' | 'volume';
 
 export interface NodeSelection {
   kind: NodeKind;

@@ -1,6 +1,7 @@
 import * as v from 'valibot';
 
 const nullableString = v.nullable(v.string());
+const optionalNullableBoolean = v.optional(v.nullable(v.boolean()));
 const optionalNullableString = v.optional(nullableString, null);
 const RECORD_KEY_PREFIX = 'docker-network-key:';
 
@@ -57,7 +58,10 @@ const containerSchema = v.object({
   created: v.pipe(v.number(), v.finite()),
   ports: v.array(containerPortSchema),
   networks: containerNetworksSchema,
+  mounts: v.optional(v.array(v.object({ kind: v.string(), name: optionalNullableString, destination: v.string(), read_only: optionalNullableBoolean })), []),
 });
+
+const volumeSchema = v.object({ id: v.string(), name: v.string(), driver: v.string(), scope: optionalNullableString });
 
 const ipamConfigSchema = v.object({
   subnet: optionalNullableString,
@@ -91,7 +95,9 @@ export const topologySchema = v.object({
   compose_diagnostics: v.optional(v.array(v.object({ project: v.string(), source: v.string(), error: v.string() })), []),
   compose_dependencies: v.optional(v.array(v.object({ project: v.string(), source: v.string(), source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())) })), []),
   networks: v.array(networkSchema),
-  edges: v.array(topologyEdgeSchema),
+  volumes: v.optional(v.array(volumeSchema), []),
+  volume_inventory_degraded: v.optional(v.boolean(), false),
+  edges: v.array(v.object({ source: v.string(), target: v.string(), kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency', 'mount'])), condition: v.optional(v.nullable(v.string())), destination: v.optional(v.string()), read_only: optionalNullableBoolean })),
   timestamp: v.string(),
 });
 
@@ -123,6 +129,7 @@ export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;
 export type IpamConfig = v.InferOutput<typeof ipamConfigSchema>;
 export type Network = v.InferOutput<typeof networkSchema>;
+export type Volume = v.InferOutput<typeof volumeSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;
 export type PlannedService = Topology['planned_services'][number];

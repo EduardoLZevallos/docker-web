@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bollard::models::{ContainerSummary, PortTypeEnum};
-use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOptions};
+use bollard::query_parameters::{
+    ListContainersOptionsBuilder, ListNetworksOptions, ListVolumesOptions,
+};
 use bollard::{ClientVersion, Docker};
 use serde::Serialize;
 use std::sync::Arc;
@@ -68,6 +70,9 @@ fn sanitized_event(message: bollard::models::EventMessage) -> Option<TopologyEve
                 "create" | "destroy" | "remove" | "connect" | "disconnect"
             ),
         ),
+        bollard::models::EventMessageTypeEnum::VOLUME => {
+            ("volume", matches!(action, "create" | "destroy"))
+        }
         _ => return None,
     };
     let health = kind == "container" && action.starts_with("health_status:");
@@ -166,7 +171,7 @@ impl DockerClient {
         let events = self.events.clone();
         tokio::spawn(async move {
             let mut backoff = std::time::Duration::from_secs(1);
-            let filters = r#"{"type":["container","network"]}"#;
+            let filters = r#"{"type":["container","network","volume"]}"#;
             loop {
                 if *shutdown.borrow() {
                     break;
@@ -334,6 +339,21 @@ impl DockerClient {
                     })
                     .collect()
             },
+            mounts: c
+                .mounts
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|mount| {
+                    let kind = mount.typ.map(|kind| kind.to_string())?;
+                    let destination = normalize_optional_string(mount.destination)?;
+                    Some(MountInfo {
+                        kind,
+                        name: normalize_optional_string(mount.name),
+                        destination,
+                        read_only: mount.rw.map(|rw| !rw),
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -347,6 +367,31 @@ impl DockerClient {
             .into_iter()
             .map(Self::network_info_from_response)
             .collect())
+    }
+
+    /// List Docker named volumes without inspecting volume details.
+    pub async fn list_volumes(&self) -> Result<(Vec<VolumeInfo>, bool), DockerError> {
+        let response = self.client.list_volumes(None::<ListVolumesOptions>).await?;
+        let degraded = response.volumes.is_none()
+            || response
+                .warnings
+                .as_ref()
+                .is_some_and(|warnings| !warnings.is_empty());
+        let mut seen = HashSet::new();
+        let volumes = response
+            .volumes
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|volume| !volume.labels.contains_key("com.docker.volume.anonymous"))
+            .filter(|volume| !volume.name.trim().is_empty() && seen.insert(volume.name.clone()))
+            .map(|volume| VolumeInfo {
+                id: volume.name.clone(),
+                name: volume.name,
+                driver: volume.driver,
+                scope: volume.scope.map(|scope| scope.to_string()),
+            })
+            .collect();
+        Ok((volumes, degraded))
     }
 
     fn network_info_from_response(n: bollard::models::Network) -> NetworkInfo {
@@ -435,6 +480,26 @@ pub struct ContainerInfo {
     pub ports: Vec<PortInfo>,
     /// Map of network name to attachment details.
     pub networks: HashMap<String, ContainerNetworkInfo>,
+    /// Mounts from Docker's list endpoint; host source paths are omitted.
+    pub mounts: Vec<MountInfo>,
+}
+
+/// Safe mount metadata returned by Docker's container list endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MountInfo {
+    pub kind: String,
+    pub name: Option<String>,
+    pub destination: String,
+    pub read_only: Option<bool>,
+}
+
+/// Named volume metadata from Docker's volume list endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VolumeInfo {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: Option<String>,
 }
 
 impl ContainerInfo {

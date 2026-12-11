@@ -120,6 +120,7 @@ export interface FixtureContainerOptions {
   exposePorts?: number[];
   bindings?: FixturePortBinding[];
   waitForState?: string;
+  mounts?: string[];
   composeProject?: string;
   composeService?: string;
 }
@@ -555,6 +556,7 @@ export class DockerFixture {
   private readonly caseTag: string;
   private readonly containers: FixtureContainer[] = [];
   private readonly networks: FixtureNetwork[] = [];
+  private readonly volumes: string[] = [];
   private swarmNetworkBaseline: Set<string> | null = null;
   private sequence = 0;
 
@@ -642,6 +644,13 @@ export class DockerFixture {
     return network;
   }
 
+  async createVolume(stem: string): Promise<string> {
+    const name = this.resourceName(stem);
+    innerDocker(this.env, ['volume', 'create', ...this.labelArgs(), name]);
+    this.volumes.push(name);
+    return name;
+  }
+
   async createContainer(
     stem: string,
     options: FixtureContainerOptions = {},
@@ -682,6 +691,7 @@ export class DockerFixture {
         `${hostIp}:${hostPort}:${binding.containerPort}/${binding.protocol ?? 'tcp'}`,
       );
     }
+    for (const mount of options.mounts ?? []) args.push('--mount', mount);
     for (const port of options.exposePorts ?? []) {
       args.push('--expose', `${port}/tcp`);
     }
@@ -808,6 +818,9 @@ export class DockerFixture {
           error instanceof Error ? error.message : String(error),
         );
       }
+    }
+    for (const volume of [...this.volumes].reverse()) {
+      try { innerDocker(this.env, ['volume', 'rm', volume]); } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
     }
     for (const network of [...this.networks].reverse()) {
       try {

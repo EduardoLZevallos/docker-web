@@ -282,9 +282,10 @@ pub async fn get_network_topology(
     docker_client: web::Data<DockerClient>,
     config: web::Data<Config>,
 ) -> ActixResult<HttpResponse> {
-    let (containers_result, networks_result) = tokio::join!(
+    let (containers_result, networks_result, volumes_result) = tokio::join!(
         docker_client.list_containers(),
-        docker_client.list_networks()
+        docker_client.list_networks(),
+        docker_client.list_volumes()
     );
 
     match (containers_result, networks_result) {
@@ -295,7 +296,6 @@ pub async fn get_network_topology(
                 networks.len()
             );
 
-            let edges = topology_edges(&containers, &networks);
             let loaded = if config.compose_sources.is_empty() {
                 Ok((Vec::new(), Vec::new(), Vec::new()))
             } else {
@@ -337,9 +337,32 @@ pub async fn get_network_topology(
                 }
             };
 
+            let (volumes, volume_warning) = match volumes_result {
+                Ok((volumes, warnings)) => (volumes, warnings),
+                Err(error) => {
+                    log::warn!("Volume inventory is unavailable: {error}");
+                    (Vec::new(), true)
+                }
+            };
+            let mut edges: Vec<serde_json::Value> = topology_edges(&containers, &networks)
+                .into_iter().map(|edge| serde_json::json!({"source":edge.source,"target":edge.target,"kind":edge.kind})).collect();
+            for container in &containers {
+                for mount in &container.mounts {
+                    if mount.kind == "volume"
+                        && let Some(name) = mount
+                            .name
+                            .as_deref()
+                            .filter(|name| volumes.iter().any(|volume| volume.name == *name))
+                    {
+                        edges.push(serde_json::json!({ "source": container.id, "target": name.to_string(), "kind": "mount", "destination": mount.destination, "read_only": mount.read_only }));
+                    }
+                }
+            }
             let topology = serde_json::json!({
                 "containers": containers,
                 "networks": networks,
+                "volumes": volumes,
+                "volume_inventory_degraded": volume_warning,
                 "edges": edges,
                 "planned_services": planned_services,
                 "compose_diagnostics": compose_diagnostics,
@@ -439,6 +462,7 @@ mod tests {
                     )
                 })
                 .collect::<HashMap<_, _>>(),
+            mounts: Vec::new(),
         }
     }
 

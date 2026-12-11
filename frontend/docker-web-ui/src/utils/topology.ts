@@ -291,21 +291,29 @@ export function filterTopology(
   if (pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)) connectedNetworkIds.add(pinnedNetworkId);
 
   const networks = topology.networks.filter((network) => connectedNetworkIds.has(network.id));
-  const includedIds = new Set<string>([
-    ...matchedContainerIds,
-    ...connectedNetworkIds,
-    ...plannedServices.map((service) => service.id),
-  ]);
+  const connectedVolumeIds = new Set(topology.edges.filter((edge) => edge.kind === 'mount' && matchedContainerIds.has(edge.source)).map((edge) => edge.target));
+  const attachedVolumeIds = new Set(topology.edges.filter((edge) => edge.kind === 'mount').map((edge) => edge.target));
+  const volumes = topology.volumes.filter((volume) => connectedVolumeIds.has(volume.id) || (!networkId && !projectName && !publishedOnly && profileStateFilter === 'all' && (!normalizedQuery || volume.name.toLowerCase().includes(normalizedQuery)) && !attachedVolumeIds.has(volume.id)));
+  const visibleNetworkIds = new Set(networks.map((network) => network.id));
+  const visibleVolumeIds = new Set(volumes.map((volume) => volume.id));
   const edges = [
-    ...topology.edges.filter((edge) => edge.kind !== 'compose_dependency' && includedIds.has(edge.source) && includedIds.has(edge.target)),
+    ...topology.edges.filter((edge) => {
+      if (edge.kind === 'compose_dependency') return false;
+      if (edge.kind === 'mount') return matchedContainerIds.has(edge.source) && visibleVolumeIds.has(edge.target);
+      if (edge.kind === 'namespace_share') return matchedContainerIds.has(edge.source) && matchedContainerIds.has(edge.target);
+      return edge.kind === undefined || edge.kind === 'membership'
+        ? ((matchedContainerIds.has(edge.source) && visibleNetworkIds.has(edge.target)) || (visibleNetworkIds.has(edge.source) && matchedContainerIds.has(edge.target)))
+        : false;
+    }),
     ...composeDependencyEdges(topology, matchedContainers, plannedServices),
   ];
   return {
     topology: { containers: matchedContainers, networks, edges, timestamp: topology.timestamp,
+      volumes, volume_inventory_degraded: topology.volume_inventory_degraded,
       planned_services: plannedServices, compose_diagnostics: topology.compose_diagnostics,
       compose_dependencies: topology.compose_dependencies },
     active, query, networkId, projectName, publishedOnly,
-    hasMatches: matchedContainers.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
+    hasMatches: matchedContainers.length > 0 || volumes.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
     totalContainers, totalNetworks, visibleContainers: matchedContainers.length, visibleNetworks: networks.length,
     containerMatchReasons, networkMatchReasons, containerMatchBindings, plannedServices,
     visiblePlannedServices: plannedServices.length,

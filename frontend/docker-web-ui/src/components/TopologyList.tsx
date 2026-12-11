@@ -6,6 +6,8 @@ interface TopologyListProps {
   containers: Container[];
   plannedServices: Topology['planned_services'];
   networks: Network[];
+  volumes: Topology['volumes'];
+  volumesUnavailable?: boolean;
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection) => void;
   emptyContainerMessage: string;
@@ -19,6 +21,8 @@ function TopologyList({
   containers,
   plannedServices,
   networks,
+  volumes,
+  volumesUnavailable = false,
   selection,
   onSelect,
   emptyContainerMessage,
@@ -179,6 +183,13 @@ function TopologyList({
             })}
           </ul>
         )}
+      </div>
+      <div className="topology-list-group" data-testid="topology-list-volumes">
+        <h3>Volumes</h3>
+        {volumes.length === 0 ? <p className="list-empty">{volumesUnavailable ? 'Named volume inventory unavailable.' : 'No named volumes.'}</p> : <ul className="node-list">{volumes.map((volume) => {
+          const selected = selection?.kind === 'volume' && selection.id === volume.id;
+          return <li key={volume.id}><button type="button" className={`node-list-button ${selected ? 'is-selected' : ''}`} onClick={() => onSelect({ kind: 'volume', id: volume.id })} aria-pressed={selected} aria-label={`Select volume ${volume.name}`} data-testid={`node-select-volume-${volume.id}`} data-node-kind="volume" data-node-id={volume.id}><span className="node-list-name">{volume.name}</span><span className="node-list-meta">{volume.driver}{volume.scope ? ` · ${volume.scope}` : ''}</span></button></li>;
+        })}</ul>}
       </div>
     </section>
   );
