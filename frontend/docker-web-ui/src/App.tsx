@@ -766,6 +766,7 @@ function App() {
                 visibleContainerIds={visibleContainerIds}
                 selection={selection}
                 projectName={projectName || null}
+                metricsEnabled={!topologyError}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
               />
             )}

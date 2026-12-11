@@ -102,8 +102,22 @@ export const alertsSchema = v.object({
   observed_at: nullableString,
 });
 
+export const containerMetricsSchema = v.object({
+  engine_id: v.string(),
+  container_id: v.string(),
+  status: v.picklist(['available', 'stopped', 'unavailable', 'stale']),
+  sampled_at: nullableString,
+  age_ms: v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0), v.finite())),
+  cpu_percent: v.optional(v.nullable(v.pipe(v.number(), v.minValue(0), v.finite())), null),
+  memory_used_bytes: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0), v.finite())), null),
+  memory_limit_bytes: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0), v.finite())), null),
+  network_rx_bytes: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0), v.finite())), null),
+  network_tx_bytes: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0), v.finite())), null),
+});
+
 export type AlertItem = v.InferOutput<typeof alertSchema>;
 export type AlertsSnapshot = v.InferOutput<typeof alertsSchema>;
+export type ContainerMetrics = v.InferOutput<typeof containerMetricsSchema>;
 
 const topologyEdgeSchema = v.object({
   source: v.string(),

@@ -164,3 +164,24 @@
   outline: 2px solid currentColor;
   outline-offset: 2px;
 }
+
+.container-metrics {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.container-metrics h3 {
+  margin: 0 0 8px;
+  font-size: 0.9rem;
+}
+
+.container-metrics > [role='status'] {
+  margin: 0 0 8px;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.metrics-grid {
+  gap: 10px;
+}

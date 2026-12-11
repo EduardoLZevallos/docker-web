@@ -413,11 +413,43 @@ pub async fn get_alerts(store: web::Data<AlertStore>) -> ActixResult<HttpRespons
         .json(store.snapshot().await))
 }
 
+/// Return one bounded stats sample for a selected container on the default engine.
+pub async fn get_container_metrics(
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+    docker_client: web::Data<DockerClient>,
+) -> ActixResult<HttpResponse> {
+    let (engine_id, container_id) = path.into_inner();
+    if !request.query_string().is_empty() {
+        return Ok(HttpResponse::BadRequest()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .finish());
+    }
+    if engine_id != "default"
+        || container_id.len() != 64
+        || !container_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Ok(HttpResponse::NotFound()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .finish());
+    }
+    let metrics = docker_client.container_metrics(&container_id).await;
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(metrics))
+}
+
 /// Register all API routes under the given service config scope.
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.route("/health", web::get().to(health))
         .route("/alerts", web::get().to(get_alerts))
         .route("/config", web::get().to(get_config))
+        .route(
+            "/engines/{engine_id}/containers/{id}/metrics",
+            web::get().to(get_container_metrics),
+        )
         .route("/containers", web::get().to(get_containers))
         .route("/networks", web::get().to(get_networks))
         .route("/topology", web::get().to(get_network_topology))
