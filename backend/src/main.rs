@@ -3,6 +3,7 @@ use std::{future::Future, io};
 use actix_cors::Cors;
 use actix_web::{App, HttpServer, http, middleware::Logger, web};
 use docker_web::{
+    alerts::{self, AlertStore},
     api,
     auth::{self, Sessions},
     config::Config,
@@ -68,6 +69,12 @@ async fn main() -> std::io::Result<()> {
     info!("Docker client initialized successfully");
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     docker_client.start_event_watcher_with_shutdown(shutdown_rx.clone());
+    let alert_store = AlertStore::default();
+    alerts::start_reconciler(
+        docker_client.clone(),
+        alert_store.clone(),
+        shutdown_rx.clone(),
+    );
 
     let bind_address = config.bind_address.clone();
     let sessions = Sessions::default();
@@ -90,6 +97,7 @@ async fn main() -> std::io::Result<()> {
         App::new()
             .wrap(cors)
             .app_data(web::Data::new(docker_client.clone()))
+            .app_data(web::Data::new(alert_store.clone()))
             .app_data(web::Data::new(config.clone()))
             .app_data(web::Data::new(sessions.clone()))
             .app_data(web::Data::new(shutdown_rx.clone()))
