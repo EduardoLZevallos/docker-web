@@ -321,11 +321,7 @@ export function filterTopology(
     ...composeDependencyEdges(topology, matchedContainers, plannedServices),
   ];
   return {
-    topology: { containers: matchedContainers, networks, edges, timestamp: topology.timestamp,
-      volumes, volume_inventory_degraded: topology.volume_inventory_degraded,
-      health_inventory_degraded: topology.health_inventory_degraded,
-      planned_services: plannedServices, compose_diagnostics: topology.compose_diagnostics,
-      compose_dependencies: topology.compose_dependencies },
+    topology: { ...topology, containers: matchedContainers, networks, edges, volumes, planned_services: plannedServices },
     active, query, networkId, projectName, publishedOnly,
     hasMatches: matchedContainers.length > 0 || volumes.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
     totalContainers, totalNetworks, visibleContainers: matchedContainers.length, visibleNetworks: networks.length,

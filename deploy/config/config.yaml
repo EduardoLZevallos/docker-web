@@ -4,3 +4,5 @@ docker_timeout_seconds: 30
 bind_address: "0.0.0.0:3000"
 frontend_theme: "light"
 demo_mode: false
+proxy_route_sources: []
+proxy_route_visibility: []

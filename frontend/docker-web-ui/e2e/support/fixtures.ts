@@ -123,6 +123,7 @@ export interface FixtureContainerOptions {
   mounts?: string[];
   composeProject?: string;
   composeService?: string;
+  labels?: Readonly<Record<string, string>>;
   healthCheck?: { command: string; interval?: string; retries?: number };
 }
 
@@ -668,6 +669,7 @@ export class DockerFixture {
 
     const name = this.resourceName(stem);
     const args = ['create', '--name', name, ...this.labelArgs()];
+    for (const [key, value] of Object.entries(options.labels ?? {})) args.push('--label', `${key}=${value}`);
     if (options.composeProject) args.push('--label', `com.docker.compose.project=${options.composeProject}`);
     if (options.composeService) args.push('--label', `com.docker.compose.service=${options.composeService}`);
     if (networks.length > 0) {

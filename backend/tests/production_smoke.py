@@ -517,6 +517,18 @@ def verify_inventory(inner, curl, run_id, auth=False):
 
     topology = inventory["topology"]
     require(isinstance(topology, dict), "topology response is not an object")
+    if auth:
+        # GIVEN a private route export mounted read-only into the authenticated service
+        # WHEN the same topology is requested with and without a session
+        denied = curl("-o", "/dev/null", "-w", "%{http_code}", f"{WEB_URL}/api/topology",
+                      check=False).stdout
+        # THEN route data is only present in the authenticated response
+        require(denied == b"401", f"configured topology was accessible without a session: {denied!r}")
+        require(any(route.get("provider") == "nginx_proxy_manager"
+                    and route.get("proxy_id") == "npm-production-smoke"
+                    and route.get("hostnames") == ["private-route.example.test"]
+                    for route in topology.get("proxy_routes", [])),
+                "authenticated topology omitted the mounted proxy route")
     for key, expected in (("containers", container_id), ("networks", network_id)):
         for response in (inventory[key], topology.get(key)):
             require(
@@ -577,6 +589,29 @@ def smoke(mode, bundle, compose_file, homepage=False, auth=False):
             "      DOCKER_WEB_PUBLIC_ORIGIN: http://127.0.0.1:8080\n      DOCKER_WEB_SECURE_COOKIE: 'false'\n"
             "    volumes:\n      - /fixtures/password:/run/secrets/docker-web-password:ro\n", encoding="utf-8")
         compose_args.extend(("-f", "/fixtures/auth-compose.yaml"))
+        route_dir = fixture_dir / "proxy-routes"
+        route_dir.mkdir(mode=0o755)
+        (route_dir / "route-export.json").write_text(json.dumps({
+            "schema_version": 1,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "proxy_hosts": [{
+                "id": "smoke",
+                "enabled": False,
+                "domain_names": ["private-route.example.test"],
+                "forward_scheme": "http",
+                "forward_host": "198.51.100.23",
+                "forward_port": 8080,
+            }],
+        }), encoding="utf-8")
+        (fixture_dir / "routes-compose.yaml").write_text(
+            "services:\n  backend:\n    environment:\n"
+            "      DOCKER_WEB_PROXY_ROUTE_SOURCES: >-\n"
+            '        [{"provider":"nginx_proxy_manager","proxy_id":"npm-production-smoke",'
+            '"path":"/run/docker-web/proxy-routes/route-export.json","network":"bridge"}]\n'
+            "    volumes:\n      - /fixtures/proxy-routes:/run/docker-web/proxy-routes:ro\n",
+            encoding="utf-8",
+        )
+        compose_args.extend(("-f", "/fixtures/routes-compose.yaml"))
     compose = partial(
         docker, "exec", "-e", "DOCKER_HOST_SOCKET_PATH=/var/run/docker.sock",
         "-e", "DOCKER_WEB_FRAME_ANCESTORS=",
@@ -624,6 +659,11 @@ def smoke(mode, bundle, compose_file, homepage=False, auth=False):
         for service in SERVICES:
             container = container_id(compose, service)
             services[service] = verify_service(service, container, inner)
+        if auth:
+            require(any(mount["Type"] == "bind" and not mount["RW"]
+                        and mount["Destination"] == "/run/docker-web/proxy-routes"
+                        for mount in services["backend"]["Mounts"]),
+                    "proxy route export directory is not mounted read-only")
         verify_proxy(inner, container_id(compose, "docker-socket-proxy"))
         wait_for(
             lambda: (curl(f"{WEB_URL}/api/auth/status", check=False).returncode == 0 if auth else curl(f"{WEB_URL}/api/topology", check=False).returncode == 0),

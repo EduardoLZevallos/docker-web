@@ -7,6 +7,8 @@ export type {
   ContainerPort,
   IpamConfig,
   Network,
+  ProxyRoute,
+  ProxyRouteSource,
   RuntimeConfig,
   ThemeName,
   Topology,

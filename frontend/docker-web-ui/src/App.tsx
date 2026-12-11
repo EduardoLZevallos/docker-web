@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DetailsPanel from './components/DetailsPanel';
 import AlertsPanel from './components/AlertsPanel';
 import GraphVisualization from './components/GraphVisualization';
+import ProxyRoutesPanel from './components/ProxyRoutesPanel';
 import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
@@ -14,6 +15,7 @@ import type {
   AlertsSnapshot,
   LastSuccess,
   NodeSelection,
+  ProxyRoute,
   RuntimeConfig,
   ThemeName,
   Topology,
@@ -140,6 +142,15 @@ function App() {
     setProfileStateFilter('all');
     setSelection({ kind: 'container', id: alert.resource_id });
     setSelectionNotice(`Showing ${alert.resource_name || 'container'} from alert ${alert.id}.`);
+  }, []);
+
+  const showRouteBackend = useCallback((route: ProxyRoute) => {
+    if (!route.container_id) return;
+    setQuery('');
+    setPublishedOnly(false);
+    setProfileStateFilter('all');
+    setSelection({ kind: 'container', id: route.container_id });
+    setSelectionNotice(`Showing ${route.container_name ?? 'container'} from the reverse proxy route.`);
   }, []);
 
   const invalidateSession = useCallback(() => {
@@ -616,6 +627,18 @@ function App() {
             currentContainerIds={currentContainerIds}
             onSelect={showAlertResource}
           />
+
+          {topology && (topology.proxy_routes.length > 0 || topology.proxy_route_sources.length > 0) && (
+            <ProxyRoutesPanel
+              routes={topology.proxy_routes}
+              sources={topology.proxy_route_sources}
+              containers={topology.containers}
+              projectName={projectName}
+              networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
+              inventoryAvailable={!topologyError}
+              onSelect={showRouteBackend}
+            />
+          )}
 
           {selectionNotice && <div className="notice notice-info" role="status" data-testid="selection-reconciled-notice">{selectionNotice}</div>}
           {topology?.volume_inventory_degraded && (

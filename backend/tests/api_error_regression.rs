@@ -43,6 +43,8 @@ async fn list_networks_broken_socket_returns_generic_service_unavailable() {
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -116,6 +118,8 @@ async fn topology_inspect_failures_preserve_inventory_and_respect_first_collecti
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -234,6 +238,8 @@ async fn container_metrics_exact_request_times_out_without_stalling_topology() {
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");

@@ -448,3 +448,99 @@ continue to work.
 Container-list mount data is retained for stopped containers as saved configuration. The UI calls a mount current only when the Docker state is running or paused; restarting and other states are presented as configured because list-only data does not prove activity. Docker list responses may not include legacy tmpfs configuration on all Engine versions. Missing or warning-bearing volume inventory sets `volume_inventory_degraded`; the network and container inventory remains available and incomplete mount edges are omitted.
 
 When filters are clear, unmounted named volumes remain visible. With filters active, attached volumes follow the visibility of their containers; unmounted volumes appear only for a text search matching the volume name, and are excluded by network, project, published-port, and profile filters. Mount edges are retained only when both typed endpoints are visible. They are independent of network membership edges. The inventory table remains scoped to containers and networks.
+
+## Reverse-proxy routes
+
+Reverse-proxy discovery is opt-in through `proxy_route_sources` (or the
+`DOCKER_WEB_PROXY_ROUTE_SOURCES` JSON environment override). In the supplied
+Compose deployment, edit `deploy/config/config.yaml`; `config/config.yaml` is
+the standalone/local example. Each source is bound to the default Docker
+engine. Traefik uses only allowlisted Docker labels needed for router/service
+association and permits one Traefik label source per engine; configure a stable
+`proxy_id` (required). `exposed_by_default` (default `true`) must match the Docker provider's
+`providers.docker.exposedByDefault` setting. Configure Docker provider
+constraints to include the same containers represented by its labels. This
+source reads Docker labels only; file/Kubernetes providers and the Traefik
+dashboard are not inspected. It assumes `providers.docker.useBindPortIP=false`,
+since host-bound published addresses are not used as container target evidence.
+Set `traefik.docker.network` when a proxy container joins several networks. TCP
+routes require one backtick-quoted literal argument to `HostSNI()` and router
+`tls=true`; HTTP routes require one backtick-quoted literal argument to
+`Host()`. Multiple NPM domain names remain supported.
+
+Nginx Proxy Manager uses an explicitly mounted, read-only JSON export and an
+explicit Docker `network` name in its source setting. The NPM export is limited
+to 1 MiB and has this version 1 shape:
+
+For example, these entries can be placed in `deploy/config/config.yaml`:
+
+```yaml
+proxy_route_sources:
+  - provider: traefik
+    proxy_id: traefik-main
+    exposed_by_default: false
+  - provider: nginx_proxy_manager
+    proxy_id: npm-main
+    path: /run/docker-web/proxy-exports/npm-export.json
+    network: frontend
+proxy_route_visibility: []
+```
+
+For Compose, set the NPM source path to
+`/run/docker-web/proxy-exports/npm-export.json` in
+`deploy/config/config.yaml`, then add this read-only directory mount under the
+backend service in a Compose override file:
+
+```yaml
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./proxy-exports
+        target: /run/docker-web/proxy-exports
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Create `proxy-exports/` and place `npm-export.json` inside it before starting
+Compose. Mounting the directory allows the producer to atomically replace the
+export file without the container continuing to read a pinned old inode. The
+base deployment does not mount proxy exports or forward proxy-source
+environment overrides.
+
+```json
+{"schema_version":1,"generated_at":"2026-12-11T12:00:00Z","proxy_hosts":[{"id":12,"enabled":true,"domain_names":["app.example.test"],"forward_scheme":"http","forward_host":"172.20.0.4","forward_port":8080}]}
+```
+
+Rows may also include a simple path, which is not returned. Credentials,
+queries, fragments, non-root URL paths, unknown schema fields, unsupported
+versions, and oversized exports are rejected. Exports older than 15 minutes are
+retained as stale; timestamps over five minutes in the future are rejected.
+Source status is reported in `proxy_route_sources` as fresh, empty, stale,
+unavailable, or invalid; a source failure does not fail or erase Docker
+topology. File loading uses a bounded descriptor read and request budget.
+
+Each `proxy_routes` row contains provider and proxy identity, route ID,
+hostnames, a sanitized upstream scheme/host/port, source and freshness,
+enabled state, and resolution (`resolved`, `external`, `unresolved`, or
+`ambiguous`). Matching requires an explicit Docker network, an exact Docker
+interface IP, a running container and a matching TCP container port. Hostnames,
+container names, and similar values are never matching evidence. Shared
+addresses, duplicate route IDs, and multiple matching containers remain
+ambiguous. DNS upstreams remain unresolved because DNS is never queried and a
+hostname could be a Docker network alias. A numeric address inside a known
+Docker subnet without a unique running/port match is unresolved; an address
+outside the configured network's known subnets is external. Unsupported Traefik
+expressions receive a fixed diagnostic and are not interpreted. Routes are
+details only; they do not add Docker graph edges or change published-port data.
+The UI follows project and network filters through the resolved container.
+HTTP and TCP routes that reuse the same proxy and route ID are treated as
+ambiguous, so visibility intent cannot accidentally attach to either one.
+
+`proxy_route_visibility` is an explicit handoff for exposure reporting. Entries
+are keyed by `engine_id`, `provider`, `proxy_id`, and `route_id`, with
+`visibility` set to `lan_only` or `public`. Hostnames never imply visibility.
+The same values may be supplied as a JSON array in
+`DOCKER_WEB_PROXY_ROUTE_VISIBILITY`. Route/source payloads contain no provider
+credentials, and existing API authentication protects these fields.

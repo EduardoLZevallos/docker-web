@@ -46,6 +46,9 @@ const SUITE_LABEL: &str = "com.docker-web.e2e.suite";
 const SUITE_ID_ENV: &str = "DOCKER_WEB_E2E_SUITE_ID";
 const SOCKET_OWNER_ENV: &str = "E2E_SOCKET_OWNER";
 const SOCKET_PATH: &str = "/e2e/docker.sock";
+pub const PROXY_ROUTE_EXPORT_PATH: &str = "/app/proxy-routes-fixture/routes.json";
+const PROXY_ROUTE_EXPORT_DIR: &str = "/app/proxy-routes-fixture";
+const PROXY_ROUTE_EXPORT_FILE: &str = "routes.json";
 const INNER_READINESS_TIMEOUT_SECONDS: u64 = 2;
 // Streaming image pulls can pause between progress chunks; a short per-connection
 // timeout makes the fixture pull flaky even though the daemon is healthy.
@@ -100,6 +103,7 @@ impl StartupFault {
 pub struct HarnessOverrides {
     config: Vec<(String, String)>,
     compose_sources: Vec<(String, String, Vec<String>)>,
+    proxy_route_export: Option<String>,
 }
 
 impl HarnessOverrides {
@@ -109,6 +113,11 @@ impl HarnessOverrides {
 
     pub fn config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn proxy_route_export(mut self, contents: impl Into<String>) -> Self {
+        self.proxy_route_export = Some(contents.into());
         self
     }
 
@@ -162,6 +171,7 @@ pub struct E2eHarness {
     dind_volume_name: String,
     socket_dir: TempDir,
     _config_dir: TempDir,
+    proxy_export_dir: Option<TempDir>,
     dind: Option<ContainerAsync<GenericImage>>,
     backend: Option<ContainerAsync<GenericImage>>,
     outer_docker: Docker,
@@ -303,6 +313,16 @@ impl E2eHarness {
             None
         };
         apply_config_overrides(&config_path, overrides)?;
+        let proxy_export_dir = if let Some(contents) = &overrides.proxy_route_export {
+            let dir = tempfile::tempdir()
+                .map_err(|error| format!("create proxy fixture directory: {error}"))?;
+            let path = dir.path().join(PROXY_ROUTE_EXPORT_FILE);
+            std::fs::write(&path, contents)
+                .map_err(|error| format!("write private proxy route export: {error}"))?;
+            Some(dir)
+        } else {
+            None
+        };
 
         let outer_docker = Docker::connect_with_socket_defaults()
             .map_err(|e| format!("connect to outer Docker: {e}"))?;
@@ -380,6 +400,7 @@ impl E2eHarness {
             dind_volume_name,
             socket_dir,
             _config_dir: config_dir,
+            proxy_export_dir,
             dind: Some(dind),
             backend: None,
             outer_docker,
@@ -451,6 +472,15 @@ impl E2eHarness {
                     .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
                 );
             }
+        }
+        if let Some(dir) = &harness.proxy_export_dir {
+            backend = backend.with_mount(
+                Mount::bind_mount(
+                    dir.path().to_string_lossy().into_owned(),
+                    PROXY_ROUTE_EXPORT_DIR,
+                )
+                .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
+            );
         }
         if let Some(coverage_dir) = std::env::var_os("DOCKER_WEB_E2E_COVERAGE_DIR") {
             let coverage_dir = std::path::PathBuf::from(coverage_dir);
@@ -588,6 +618,12 @@ impl E2eHarness {
 
     pub fn unique_name(&self, stem: &str) -> String {
         format!("e2e-{}-{stem}", self.run_id)
+    }
+
+    fn proxy_export_path(&self) -> Option<PathBuf> {
+        self.proxy_export_dir
+            .as_ref()
+            .map(|dir| dir.path().join(PROXY_ROUTE_EXPORT_FILE))
     }
 
     pub fn inner_socket_path(&self) -> PathBuf {

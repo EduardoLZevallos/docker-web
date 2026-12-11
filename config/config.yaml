@@ -13,3 +13,10 @@ bind_address: "0.0.0.0:3000"
 # Frontend settings
 frontend_theme: "light"
 demo_mode: false
+
+# Optional read-only proxy route sources. Traefik reads allowlisted Docker labels;
+# NPM uses a mounted v1 JSON export. Keep export mounts read-only.
+proxy_route_sources: []
+
+# Optional explicit visibility intent for issue #68. Hostnames do not imply visibility.
+proxy_route_visibility: []
