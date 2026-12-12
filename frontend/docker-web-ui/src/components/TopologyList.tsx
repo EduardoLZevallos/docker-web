@@ -4,6 +4,7 @@ import './TopologyList.css';
 
 interface TopologyListProps {
   containers: Container[];
+  exposures: Topology['exposures'];
   plannedServices: Topology['planned_services'];
   networks: Network[];
   volumes: Topology['volumes'];
@@ -19,6 +20,7 @@ interface TopologyListProps {
 
 function TopologyList({
   containers,
+  exposures,
   plannedServices,
   networks,
   volumes,
@@ -35,6 +37,9 @@ function TopologyList({
   const sortedNetworks = sortNetworks(networks);
   const containerNameCounts = countNames(containers.map((container) => textOrDash(container.name || container.id)));
   const networkNameCounts = countNames(networks.map((network) => textOrDash(network.name || network.id)));
+  const containerExposure = (containerId: string): string[] => [...new Set(exposures
+    .filter((row) => row.container_id === containerId)
+    .map((row) => row.classification))];
 
   return (
     <section
@@ -120,6 +125,12 @@ function TopologyList({
                     <span className={`node-list-meta${container.health === 'unhealthy' ? ' health-unhealthy' : ''}`} data-testid={`container-health-${container.id}`}>
                       {containerHealthLabel(container.health)}
                     </span>
+                    {(() => {
+                      const exposures = containerExposure(container.id);
+                      return exposures.length > 0 ? <span className="node-list-meta" data-testid={`container-exposure-${container.id}`}>
+                        Exposure: {exposures.join(', ')}
+                      </span> : null;
+                    })()}
                     {(containerMatchReasons[container.id] ?? []).map((reason, index) => (
                       <span className="node-list-meta match-evidence" key={`${reason}-${index}`} data-testid={`match-reason-${container.id}`}>
                         {reason}
@@ -138,6 +149,22 @@ function TopologyList({
         )}
       </div>
 
+      {exposures.some((row) => row.container_id === null) && (
+        <div className="topology-list-group" data-testid="unattached-exposures">
+          <h3>Unattached ingress evidence</h3>
+          <ul className="node-list">
+            {exposures.filter((row) => row.container_id === null).map((row) => (
+              <li key={row.id} data-testid={`unattached-exposure-${row.id}`}>
+                <div className="node-list-button">
+                  <span className="node-list-name">{row.classification}</span>
+                  <span className="node-list-meta">{row.evidence}</span>
+                  <span className="node-list-meta">{row.source} · {row.freshness}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className="topology-list-group" data-testid="topology-list-networks">
         <h3>
           Networks

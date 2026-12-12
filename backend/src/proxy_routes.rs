@@ -104,6 +104,24 @@ pub fn collect(
     networks: &[NetworkInfo],
     visibility: &[ProxyRouteVisibility],
 ) -> (Vec<ProxyRoute>, Vec<ProxyRouteSourceStatus>) {
+    let mut source_id_counts = HashMap::<(String, String), usize>::new();
+    for source in sources {
+        let proxy_id = source
+            .proxy_id
+            .as_deref()
+            .unwrap_or(match source.provider.as_str() {
+                "traefik" => "traefik",
+                "nginx_proxy_manager" => "nginx-proxy-manager",
+                _ => "",
+            });
+        *source_id_counts
+            .entry((source.provider.clone(), proxy_id.to_owned()))
+            .or_default() += 1;
+    }
+    let ambiguous_source_ids: HashSet<(String, String)> = source_id_counts
+        .into_iter()
+        .filter_map(|(identity, count)| (count > 1).then_some(identity))
+        .collect();
     let mut routes = Vec::new();
     let mut statuses = Vec::new();
     let mut overflowed = false;
@@ -111,6 +129,7 @@ pub fn collect(
         match source.provider.as_str() {
             "traefik" => {
                 let proxy_id = source.proxy_id.as_deref().unwrap_or("traefik");
+                let previous_route_count = routes.len();
                 let found = collect_traefik(
                     proxy_id,
                     source.exposed_by_default,
@@ -123,7 +142,14 @@ pub fn collect(
                 statuses.push(ProxyRouteSourceStatus {
                     provider: source.provider.clone(),
                     source: format!("Docker labels ({proxy_id})"),
-                    state: if found { "fresh" } else { "empty" }.into(),
+                    state: if found {
+                        "fresh"
+                    } else if routes.len() > previous_route_count {
+                        "stale"
+                    } else {
+                        "empty"
+                    }
+                    .into(),
                     observed_at: None,
                     diagnostic: None,
                 });
@@ -158,25 +184,34 @@ pub fn collect(
         }
         return (routes, statuses);
     }
+    for route in &mut routes {
+        if ambiguous_source_ids.contains(&(route.provider.clone(), route.proxy_id.clone())) {
+            route.visibility = None;
+            route.diagnostic = Some("Multiple configured sources share this proxy identity; visibility intent is ambiguous.".into());
+        }
+    }
     let counts: HashMap<(String, String, String), usize> =
         routes.iter().fold(HashMap::new(), |mut counts, route| {
-            *counts
-                .entry((
+            if route.freshness == "fresh" {
+                *counts
+                    .entry((
+                        route.provider.clone(),
+                        route.proxy_id.clone(),
+                        route.id.clone(),
+                    ))
+                    .or_default() += 1;
+            }
+            counts
+        });
+    for route in &mut routes {
+        if route.freshness == "fresh"
+            && counts
+                .get(&(
                     route.provider.clone(),
                     route.proxy_id.clone(),
                     route.id.clone(),
                 ))
-                .or_default() += 1;
-            counts
-        });
-    for route in &mut routes {
-        if counts
-            .get(&(
-                route.provider.clone(),
-                route.proxy_id.clone(),
-                route.id.clone(),
-            ))
-            .is_some_and(|count| *count > 1)
+                .is_some_and(|count| *count > 1)
         {
             route.resolution = "ambiguous".into();
             route.container_id = None;
@@ -328,6 +363,8 @@ fn collect_npm(
             ("unresolved".into(), None, None, network.map(str::to_owned))
         };
         let duplicate_id = id_counts.get(&id).is_some_and(|count| *count > 1);
+        let visibility_conflict =
+            visibility_conflicts(visibility, "nginx_proxy_manager", proxy_id, &id);
         if duplicate_id {
             resolution = "ambiguous".into();
             container_id = None;
@@ -350,7 +387,9 @@ fn collect_npm(
             container_id,
             container_name,
             network_name,
-            diagnostic: duplicate_id
+            diagnostic: if visibility_conflict {
+                Some("Conflicting configured visibility intent; route classification remains unknown.".into())
+            } else { duplicate_id
                 .then(|| "Duplicate route identifier in source export.".into())
                 .or_else(|| {
                     host.path
@@ -361,8 +400,8 @@ fn collect_npm(
                             .into()
                     })
                         })
-                }),
-            visibility: (!duplicate_id)
+                }) },
+            visibility: (!duplicate_id && !visibility_conflict)
                 .then(|| visibility_value(visibility, "nginx_proxy_manager", proxy_id, &id))
                 .flatten(),
         });
@@ -398,6 +437,7 @@ fn collect_traefik(
 ) -> bool {
     let mut any = false;
     for container in containers {
+        let owner_current = matches!(container.state.as_deref(), Some("running" | "paused"));
         let labels: BTreeMap<String, String> = container
             .proxy_labels
             .iter()
@@ -453,6 +493,9 @@ fn collect_traefik(
             let service_owner_count = containers
                 .iter()
                 .filter(|candidate| {
+                    if !matches!(candidate.state.as_deref(), Some("running" | "paused")) {
+                        return false;
+                    }
                     let candidate_labels: BTreeMap<_, _> = candidate
                         .proxy_labels
                         .iter()
@@ -553,8 +596,9 @@ fn collect_traefik(
                         ),
                     }
                 };
-            any = true;
+            any |= owner_current;
             let id = router.clone();
+            let visibility_conflict = visibility_conflicts(visibility, "traefik", proxy_id, &id);
             let enabled = traefik_container_enabled(&labels, exposed_by_default)
                 && (protocol != "tcp"
                     || labels
@@ -563,6 +607,12 @@ fn collect_traefik(
             if !enabled || hosts.is_empty() {
                 resolution = "unresolved".into();
                 matched = None;
+            }
+            if !owner_current {
+                resolution = "unresolved".into();
+                matched = None;
+                up_host.clear();
+                up_port = 0;
             }
             if service_owner_count > 1 {
                 resolution = "ambiguous".into();
@@ -587,13 +637,17 @@ fn collect_traefik(
                     port: up_port,
                 },
                 source: format!("Docker labels ({})", container.name),
-                freshness: "fresh".into(),
+                freshness: if owner_current { "fresh" } else { "stale" }.into(),
                 enabled,
                 resolution,
                 container_id,
                 container_name,
                 network_name: matched_network,
-                diagnostic: if service_owner_count > 1 {
+                diagnostic: if visibility_conflict {
+                    Some("Conflicting configured visibility intent; route classification remains unknown.".into())
+                } else if !owner_current {
+                    Some("Traefik labels belong to an inactive container; route is retained as metadata.".into())
+                } else if service_owner_count > 1 {
                     Some("Multiple eligible containers declare this Traefik service.".into())
                 } else if protocol == "tcp"
                     && !labels
@@ -609,7 +663,7 @@ fn collect_traefik(
                 } else {
                     None
                 },
-                visibility: visibility_value(visibility, "traefik", proxy_id, &id),
+                visibility: if visibility_conflict { None } else { visibility_value(visibility, "traefik", proxy_id, &id) },
             });
         }
     }
@@ -820,15 +874,35 @@ fn visibility_value(
     proxy_id: &str,
     route_id: &str,
 ) -> Option<String> {
-    config
+    let mut matches = config.iter().filter(|entry| {
+        entry.engine_id == "default"
+            && entry.provider == provider
+            && entry.proxy_id == proxy_id
+            && entry.route_id == route_id
+    });
+    let first = matches.next()?.visibility.clone();
+    matches
+        .all(|entry| entry.visibility == first)
+        .then_some(first)
+}
+
+fn visibility_conflicts(
+    config: &[ProxyRouteVisibility],
+    provider: &str,
+    proxy_id: &str,
+    route_id: &str,
+) -> bool {
+    let values: HashSet<&str> = config
         .iter()
-        .find(|entry| {
+        .filter(|entry| {
             entry.engine_id == "default"
                 && entry.provider == provider
                 && entry.proxy_id == proxy_id
                 && entry.route_id == route_id
         })
-        .map(|entry| entry.visibility.clone())
+        .map(|entry| entry.visibility.as_str())
+        .collect();
+    values.len() > 1
 }
 
 fn safe_id(value: &serde_json::Value) -> Option<String> {

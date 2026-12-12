@@ -45,6 +45,7 @@ async fn list_networks_broken_socket_returns_generic_service_unavailable() {
         compose_sources: Vec::new(),
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
+        exposure_lan_networks: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -120,6 +121,7 @@ async fn topology_inspect_failures_preserve_inventory_and_respect_first_collecti
         compose_sources: Vec::new(),
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
+        exposure_lan_networks: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -240,6 +242,7 @@ async fn container_metrics_exact_request_times_out_without_stalling_topology() {
         compose_sources: Vec::new(),
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
+        exposure_lan_networks: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");

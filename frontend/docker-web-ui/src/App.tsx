@@ -77,6 +77,7 @@ function App() {
   const [networkId, setNetworkId] = useState('');
   const [projectName, setProjectName] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
+  const [exposureFilter, setExposureFilter] = useState<'all' | 'loopback' | 'lan' | 'public' | 'unknown'>('all');
   const [profileStateFilter, setProfileStateFilter] = useState<'all' | 'default' | 'active' | 'inactive'>('all');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
   const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
@@ -139,6 +140,7 @@ function App() {
     setNetworkId('');
     setProjectName('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setProfileStateFilter('all');
     setSelection({ kind: 'container', id: alert.resource_id });
     setSelectionNotice(`Showing ${alert.resource_name || 'container'} from alert ${alert.id}.`);
@@ -148,6 +150,7 @@ function App() {
     if (!route.container_id) return;
     setQuery('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setProfileStateFilter('all');
     setSelection({ kind: 'container', id: route.container_id });
     setSelectionNotice(`Showing ${route.container_name ?? 'container'} from the reverse proxy route.`);
@@ -173,6 +176,7 @@ function App() {
     setQuery('');
     setNetworkId('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
   }, []);
 
@@ -362,7 +366,11 @@ function App() {
 
   const visibleHealthTopology = useMemo(() => {
     if (!topology || !topologyError) return topology;
-    return { ...topology, containers: topology.containers.map((container) => ({ ...container, health: 'unknown' as const })) };
+    return {
+      ...topology,
+      containers: topology.containers.map((container) => ({ ...container, health: 'unknown' as const })),
+      exposures: topology.exposures.map((row) => ({ ...row, classification: 'unknown' as const, freshness: 'unknown' as const })),
+    };
   }, [topology, topologyError]);
 
   const display = useMemo(
@@ -372,11 +380,12 @@ function App() {
             networkId: networkId || null,
             projectName: projectName || null,
             publishedOnly,
+            exposure: exposureFilter,
             profileState: profileStateFilter,
             pinnedNetworkId,
           })
         : null,
-    [visibleHealthTopology, query, networkId, projectName, publishedOnly, profileStateFilter, pinnedNetworkId],
+    [visibleHealthTopology, query, networkId, projectName, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
   );
   const visibleContainerIds = useMemo(
     () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
@@ -403,6 +412,7 @@ function App() {
         : 0,
     [topology, query, networkId, projectName],
   );
+  const exposureCount = display?.topology.exposures.filter((row) => exposureFilter === 'all' || row.classification === exposureFilter).length ?? 0;
 
   useEffect(() => {
     if (!selection) {
@@ -479,6 +489,7 @@ function App() {
     setNetworkId('');
     setProjectName('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setProfileStateFilter('all');
   }, []);
 
@@ -733,12 +744,15 @@ function App() {
             projects={projects}
             projectName={projectName}
             publishedOnly={publishedOnly}
+            exposureFilter={exposureFilter}
+            exposureCount={exposureCount}
             profileStateFilter={profileStateFilter}
             publishedCount={publishedCount}
             query={query}
             onChangeNetwork={setNetworkId}
             onChangeProject={setProjectName}
             onChangePublishedOnly={setPublishedOnly}
+            onChangeExposure={setExposureFilter}
             onChangeProfileState={setProfileStateFilter}
             onReset={handleClearFilters}
           />
@@ -759,6 +773,7 @@ function App() {
               layoutKey={`${query.trim().toLowerCase()}|${networkId}|${projectName}|${publishedOnly}`}
             /> : <TopologyTable
               containers={display?.topology.containers ?? []}
+              exposures={display?.topology.exposures ?? []}
               networks={display?.topology.networks ?? []}
               selection={selection}
               onSelect={handleSelect}
@@ -771,6 +786,7 @@ function App() {
           <aside className="sidebar" aria-label="Topology browser">
             <TopologyList
               containers={display?.topology.containers ?? []}
+              exposures={display?.topology.exposures ?? []}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
               volumes={display?.topology.volumes ?? []}
@@ -786,6 +802,7 @@ function App() {
             {selection && (
               <DetailsPanel
                 topology={visibleHealthTopology}
+                exposureRows={display?.topology.exposures.filter((row) => row.container_id === selection.id)}
                 visibleContainerIds={visibleContainerIds}
                 selection={selection}
                 projectName={projectName || null}

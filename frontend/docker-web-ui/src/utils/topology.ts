@@ -207,6 +207,7 @@ export function filterTopology(
     networkId?: string | null;
     projectName?: string | null;
     publishedOnly?: boolean;
+    exposure?: 'all' | 'loopback' | 'lan' | 'public' | 'unknown';
     pinnedNetworkId?: string | null;
     profileState?: 'all' | 'default' | 'active' | 'inactive';
   } = {},
@@ -215,16 +216,23 @@ export function filterTopology(
   const networkId = options.networkId ?? null;
   const projectName = options.projectName ?? null;
   const publishedOnly = options.publishedOnly ?? false;
+  const exposureFilter = options.exposure ?? 'all';
   const pinnedNetworkId = options.pinnedNetworkId ?? null;
   const profileStateFilter = options.profileState ?? 'all';
   const totalContainers = topology.containers.length;
   const totalNetworks = topology.networks.length;
+  const selectedNetworkName = topology.networks.find((network) => network.id === networkId)?.name;
+  const scopedExposures = topology.exposures.filter((row) =>
+    (!networkId || (row.kind === 'binding' ? row.container_id !== null : row.network_name === selectedNetworkName)) &&
+    (row.container_id !== null || (!projectName && !publishedOnly &&
+      (!normalizedSearch(query) || `${row.evidence} ${row.source}`.toLowerCase().includes(normalizedSearch(query))))),
+  );
   const plannedServices = topology.planned_services.filter((service) =>
-    (!projectName || service.project === projectName) && !networkId && !publishedOnly &&
+    (!projectName || service.project === projectName) && !networkId && !publishedOnly && exposureFilter === 'all' &&
     (profileStateFilter === 'all' || service.profile_state === profileStateFilter) &&
     (!normalizedSearch(rawQuery) || `${service.project} ${service.service} ${service.profiles.join(' ')}`.toLowerCase().includes(normalizedSearch(rawQuery))),
   );
-  const active = Boolean(query || networkId || projectName || publishedOnly || profileStateFilter !== 'all');
+  const active = Boolean(query || networkId || projectName || publishedOnly || exposureFilter !== 'all' || profileStateFilter !== 'all');
   const containerMatchReasons: Record<string, string[]> = {};
   const networkMatchReasons: Record<string, string[]> = {};
   const containerMatchBindings: Record<string, ContainerPort[]> = {};
@@ -232,7 +240,7 @@ export function filterTopology(
   if (!active) {
     return {
       topology: { ...topology, edges: [...topology.edges, ...composeDependencyEdges(topology, topology.containers, topology.planned_services)] }, active: false, query: '', networkId: null, projectName: null,
-      publishedOnly: false, hasMatches: totalContainers > 0,
+      publishedOnly: false, exposureFilter: 'all', hasMatches: totalContainers > 0,
       totalContainers, totalNetworks, visibleContainers: totalContainers,
       visibleNetworks: totalNetworks, containerMatchReasons, networkMatchReasons,
       containerMatchBindings, plannedServices: topology.planned_services,
@@ -246,7 +254,8 @@ export function filterTopology(
   const eligibleContainers = topology.containers.filter((container) =>
     (!projectName || container.compose_project === projectName) &&
     (!networkId || containerIsMemberOfNetwork(topology, container.id, networkId)) &&
-    (!publishedOnly || hasCurrentPublishedBinding(container)),
+    (!publishedOnly || hasCurrentPublishedBinding(container)) &&
+    (exposureFilter === 'all' || scopedExposures.some((row) => row.container_id === container.id && row.classification === exposureFilter)),
   );
   const normalizedQuery = query.toLowerCase();
   const directNetworkIds = new Set<string>();
@@ -257,7 +266,7 @@ export function filterTopology(
       const hasEligibleMember = eligibleContainers.some((container) =>
         containerIsMemberOfNetwork(topology, container.id, network.id),
       );
-      const unrestrictedEmptyNetwork = !projectName && !networkId && !publishedOnly;
+      const unrestrictedEmptyNetwork = !projectName && !networkId && !publishedOnly && exposureFilter === 'all';
       if (hasEligibleMember || unrestrictedEmptyNetwork) {
         directNetworkIds.add(network.id);
         networkMatchReasons[network.id] = [`Network name: ${network.name}`];
@@ -293,6 +302,8 @@ export function filterTopology(
     return true;
   });
   const matchedContainerIds = new Set(matchedContainers.map((container) => container.id));
+  const visibleDetachedExposures = scopedExposures.filter((row) => row.container_id === null &&
+    (exposureFilter === 'all' || row.classification === exposureFilter));
   const allNetworkIds = new Set(topology.networks.map((network) => network.id));
   const connectedNetworkIds = new Set<string>(directNetworkIds);
   for (const edge of topology.edges) {
@@ -306,7 +317,7 @@ export function filterTopology(
   const networks = topology.networks.filter((network) => connectedNetworkIds.has(network.id));
   const connectedVolumeIds = new Set(topology.edges.filter((edge) => edge.kind === 'mount' && matchedContainerIds.has(edge.source)).map((edge) => edge.target));
   const attachedVolumeIds = new Set(topology.edges.filter((edge) => edge.kind === 'mount').map((edge) => edge.target));
-  const volumes = topology.volumes.filter((volume) => connectedVolumeIds.has(volume.id) || (!networkId && !projectName && !publishedOnly && profileStateFilter === 'all' && (!normalizedQuery || volume.name.toLowerCase().includes(normalizedQuery)) && !attachedVolumeIds.has(volume.id)));
+  const volumes = topology.volumes.filter((volume) => connectedVolumeIds.has(volume.id) || (!networkId && !projectName && !publishedOnly && exposureFilter === 'all' && profileStateFilter === 'all' && (!normalizedQuery || volume.name.toLowerCase().includes(normalizedQuery)) && !attachedVolumeIds.has(volume.id)));
   const visibleNetworkIds = new Set(networks.map((network) => network.id));
   const visibleVolumeIds = new Set(volumes.map((volume) => volume.id));
   const edges = [
@@ -321,9 +332,14 @@ export function filterTopology(
     ...composeDependencyEdges(topology, matchedContainers, plannedServices),
   ];
   return {
-    topology: { ...topology, containers: matchedContainers, networks, edges, volumes, planned_services: plannedServices },
+    topology: { ...topology, containers: matchedContainers, networks, edges, volumes, planned_services: plannedServices,
+      exposures: [
+        ...scopedExposures.filter((row) => row.container_id !== null && matchedContainerIds.has(row.container_id)),
+        ...visibleDetachedExposures,
+      ] },
     active, query, networkId, projectName, publishedOnly,
-    hasMatches: matchedContainers.length > 0 || volumes.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
+    exposureFilter,
+    hasMatches: matchedContainers.length > 0 || visibleDetachedExposures.length > 0 || volumes.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
     totalContainers, totalNetworks, visibleContainers: matchedContainers.length, visibleNetworks: networks.length,
     containerMatchReasons, networkMatchReasons, containerMatchBindings, plannedServices,
     visiblePlannedServices: plannedServices.length,

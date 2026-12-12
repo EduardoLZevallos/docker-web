@@ -51,11 +51,21 @@ pub async fn run_playwright_frontend_e2e() {
         .config("demo_mode", "false")
         .config("proxy_route_sources", proxy_sources.to_string())
         .config(
+            "exposure_lan_networks",
+            serde_json::json!([{"engine_id": "default", "cidr": "198.18.48.0/24"}]).to_string(),
+        )
+        .config(
             "proxy_route_visibility",
-            serde_json::json!([{
-                "engine_id": "default", "provider": "nginx_proxy_manager",
-                "proxy_id": "npm-fixture", "route_id": "43", "visibility": "lan_only",
-            }])
+            serde_json::json!([
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "43", "visibility": "lan_only"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "68", "visibility": "public"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "69", "visibility": "lan_only"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "70", "visibility": "public"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "72", "visibility": "public"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "73", "visibility": "public"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "73", "visibility": "lan_only"},
+                {"engine_id": "default", "provider": "traefik", "proxy_id": "traefik-fixture", "route_id": "inactive-source", "visibility": "public"},
+            ])
             .to_string(),
         )
         .proxy_route_export(

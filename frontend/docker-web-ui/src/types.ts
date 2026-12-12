@@ -34,6 +34,7 @@ export interface DisplayTopology {
   networkId: string | null;
   projectName: string | null;
   publishedOnly: boolean;
+  exposureFilter: 'all' | 'loopback' | 'lan' | 'public' | 'unknown';
   hasMatches: boolean;
   totalContainers: number;
   totalNetworks: number;
