@@ -6,3 +6,6 @@ frontend_theme: "light"
 demo_mode: false
 proxy_route_sources: []
 proxy_route_visibility: []
+host_listener_sources: []
+host_listener_hints: []
+host_listener_estimates_enabled: false

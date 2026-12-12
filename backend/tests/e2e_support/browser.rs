@@ -18,12 +18,15 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use super::{E2eHarness, HarnessOverrides, PROXY_ROUTE_EXPORT_PATH, fixtures};
+use super::{
+    E2eHarness, HOST_LISTENER_SNAPSHOT_PATH, HarnessOverrides, PROXY_ROUTE_EXPORT_PATH, fixtures,
+};
 
 const DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS: u64 = 1800;
 const GROUP_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const PREVIEW_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const RUN_LABEL: &str = "com.docker-web.e2e.run";
+const HOST_LISTENER_HINT_NAME: &str = "host-listeners-fixture-hinted";
 const NODE_PATH_HINTS: [&str; 2] = [
     ".local/bin",
     ".local/share/node/node-v26.13.1-linux-x64/bin",
@@ -50,6 +53,30 @@ pub async fn run_playwright_frontend_e2e() {
         .config("frontend_theme", theme.clone())
         .config("demo_mode", "false")
         .config("proxy_route_sources", proxy_sources.to_string())
+        .config(
+            "host_listener_sources",
+            serde_json::json!([{ "engine_id": "default", "path": HOST_LISTENER_SNAPSHOT_PATH }])
+                .to_string(),
+        )
+        .config(
+            "host_listener_hints",
+            serde_json::json!([{
+                "engine_id": "default", "container_name": HOST_LISTENER_HINT_NAME,
+                "protocol": "tcp", "address": "127.0.0.1", "port": 26001,
+            }])
+            .to_string(),
+        )
+        .config(
+            "host_listener_estimates_enabled",
+            env::var("E2E_HOST_LISTENER_ESTIMATES_ENABLED").is_ok_and(|value| value == "true").to_string(),
+        )
+        .host_listener_snapshot(
+            serde_json::json!({
+                "schema_version": 1, "engine_id": "default", "generated_at": generated_at,
+                "status": "available", "listeners": [],
+            })
+            .to_string(),
+        )
         .config(
             "exposure_lan_networks",
             serde_json::json!([{"engine_id": "default", "cidr": "198.18.48.0/24"}]).to_string(),
@@ -228,6 +255,12 @@ async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str
             h.proxy_export_path()
                 .expect("browser export fixture exists"),
         )
+        .env(
+            "E2E_HOST_LISTENER_SNAPSHOT_FILE",
+            h.host_listener_snapshot_path()
+                .expect("browser host listener fixture exists"),
+        )
+        .env("E2E_HOST_LISTENER_HINT_NAME", HOST_LISTENER_HINT_NAME)
         .env("VITE_E2E", "true")
         .env("PLAYWRIGHT_HTML_OPEN", "never")
         .stdin(Stdio::null())

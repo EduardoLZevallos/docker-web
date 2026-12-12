@@ -594,3 +594,93 @@ A wildcard bind alone does not establish LAN or public access. Multiple binding
 and ingress rows remain separate so one route cannot promote a separate Docker
 binding. When filtering by network, Docker bindings follow their container's
 network membership; ingress evidence follows only its configured proxy network.
+
+## Host network listener evidence
+
+`GET /api/topology` returns `host_listener_sources` and `host_listeners` separately
+from `containers[].ports` and `exposures`. The feature is opt-in. Configure at
+most one observer snapshot for the current `default` engine with
+`host_listener_sources: [{ engine_id: "default", path: "/run/docker-web/listeners.json" }]`.
+The default Compose deployment does not require this directory. To opt in,
+create a user-owned Compose override and a directory for observer output:
+
+```yaml
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./host-listeners
+        target: /run/docker-web
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Then configure the source path above in `deploy/config/config.yaml` and start
+Compose with both files. Do not mount `/proc` or give the backend extra Docker
+or host privileges. The equivalent
+environment override is `DOCKER_WEB_HOST_LISTENER_SOURCES`, a JSON array.
+
+Snapshots are atomically replaced JSON documents with schema version 1 and the
+shape `{schema_version, engine_id, generated_at, status, listeners}`. `status`
+is `available` or `unavailable`. Each listener record contains
+`container_id`, `container_started_at`, `pid`, `process_started_at`,
+`namespace_id`, `protocol`, `address`, `address_family`, `port`, and
+`socket_state` (`tcp_listen` or `udp_bound`). A producer should set both
+container fields to null when ownership cannot be resolved uniquely and must
+verify process start identity around socket ownership collection. TCP LISTEN
+and UDP bound sockets are distinct states. The backend accepts files up to
+256 KiB and 1024 rows, requires an RFC3339 timestamp no more than 120 seconds
+old or 30 seconds in the future, and reads only regular files through a bounded
+loader. Missing, stale, malformed, oversized, FIFO, or wrong-engine snapshots
+are reported as `unavailable`; one invalid row makes the snapshot unavailable.
+
+Source states are `unavailable`, `unknown`, and `observed`. `observed` with an
+empty `host_listeners` array means the observer successfully reported no
+listeners. A valid record with no unique owner, ambiguous ownership, no current
+container, or failed lifecycle corroboration is retained as a detached row and
+sets source state to `unknown`. The API exposes an observer container ID only
+when it exactly matches a current host-network container and its
+`container_started_at` exactly matches the narrow Docker inspect `State.StartedAt`
+projection. The inspect uses the shared two-per-second health collection
+budget/cache; unavailable lifecycle evidence never attributes a row. Process
+start time must not be later than the snapshot sample time. If it predates the
+container `StartedAt` by more than one second, the row is detached as unknown;
+this allowance covers process clock/tick rounding only. Duplicate observer
+bind tuples are detached as unknown. These checks prevent stale records from
+being carried across a quick container replacement.
+
+Every row includes engine, nullable container ID/name, protocol, bind address,
+address family, port, provenance (`observed`, `configured`, or `estimated`),
+attribution (`attributed` or `unknown`), optional socket state, sample time, and
+description. A bind address describes the socket only; it does not imply that
+the address is externally reachable. Unknown attribution is never guessed.
+
+Explicit hints are configured with `host_listener_hints`, for example:
+
+```yaml
+host_listener_hints:
+  - engine_id: default
+    container_name: media-server
+    protocol: tcp
+    address: 127.0.0.1
+    port: 8123
+    description: Operator supplied hint
+```
+
+Each hint requires exactly one selector, either a full lowercase container ID
+or an exact stable container name. Name hints remain configured across
+container replacement. A hint only gains a container association when exactly
+one current host-network container matches; otherwise its row remains unknown.
+Set `DOCKER_WEB_HOST_LISTENER_HINTS` to supply the same array through the
+environment.
+
+Docker exposed-port metadata may be included as `estimated` rows only when
+`host_listener_estimates_enabled: true` (or
+`DOCKER_WEB_HOST_LISTENER_ESTIMATES_ENABLED=true`). Estimates are disabled by
+default, have a null bind address, and never count as published mappings or
+observed listeners. The UI clears observer rows when the 120-second sample
+window expires, even when topology polling is configured less frequently.
+Project and network filters follow known container attribution; detached rows
+are omitted while a project, network, search, or published-only filter is
+active.

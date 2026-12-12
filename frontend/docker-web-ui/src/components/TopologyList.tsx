@@ -1,10 +1,12 @@
-import type { Container, ContainerPort, Network, NodeSelection, Topology } from '../types';
+import type { Container, ContainerPort, HostListener, Network, NodeSelection, Topology } from '../types';
 import { containerHealthLabel, formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyList.css';
 
 interface TopologyListProps {
   containers: Container[];
   exposures: Topology['exposures'];
+  hostListeners: HostListener[];
+  hostListenerSources: Topology['host_listener_sources'];
   plannedServices: Topology['planned_services'];
   networks: Network[];
   volumes: Topology['volumes'];
@@ -21,6 +23,8 @@ interface TopologyListProps {
 function TopologyList({
   containers,
   exposures,
+  hostListeners,
+  hostListenerSources,
   plannedServices,
   networks,
   volumes,
@@ -125,6 +129,7 @@ function TopologyList({
                     <span className={`node-list-meta${container.health === 'unhealthy' ? ' health-unhealthy' : ''}`} data-testid={`container-health-${container.id}`}>
                       {containerHealthLabel(container.health)}
                     </span>
+                    {container.network_mode === 'host' && hostListeners.filter((listener) => listener.container_id === container.id).length > 0 && <span className="node-list-meta" data-testid={`container-host-listeners-${container.id}`}>Host listeners: {hostListeners.filter((listener) => listener.container_id === container.id).map((listener) => `${listener.provenance} ${listener.address ?? 'bind unknown'}:${listener.port}/${listener.protocol}`).join(', ')}</span>}
                     {(() => {
                       const exposures = containerExposure(container.id);
                       return exposures.length > 0 ? <span className="node-list-meta" data-testid={`container-exposure-${container.id}`}>
@@ -148,6 +153,12 @@ function TopologyList({
           </ul>
         )}
       </div>
+
+      {(hostListeners.length > 0 || hostListenerSources.length > 0) && <div className="topology-list-group" data-testid="host-listener-exposure-view">
+        <h3>Host network listeners</h3>
+        {hostListenerSources.map((source) => <p className="list-empty" key={source.engine_id} data-testid={`host-listener-source-${source.engine_id}`}>{source.engine_id} observer: {source.state}{source.sampled_at ? ` · sampled ${source.sampled_at}` : ''}</p>)}
+        {hostListeners.length === 0 ? <p className="list-empty">No listener rows are available for the current scope.</p> : <ul className="node-list">{hostListeners.map((listener, index) => <li key={`${listener.engine_id}:${listener.port}:${listener.protocol}:${index}`} data-testid={`host-listener-row-${index}`}><span className="node-list-name">{listener.container_name ?? listener.container_id ?? 'Unknown container'}</span><span className="node-list-meta">{listener.provenance} · {listener.address ?? 'bind unknown'}:{listener.port}/{listener.protocol} · {listener.socket_state ?? listener.attribution}{listener.description ? ` · ${listener.description}` : ''}</span></li>)}</ul>}
+      </div>}
 
       {exposures.some((row) => row.container_id === null) && (
         <div className="topology-list-group" data-testid="unattached-exposures">

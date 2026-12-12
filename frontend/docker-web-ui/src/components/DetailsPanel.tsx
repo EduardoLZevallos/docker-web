@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ApiError, fetchContainerMetrics } from '../services/api';
 import type { ContainerMetrics } from '../apiSchemas';
-import type { NodeSelection, Topology } from '../types';
+import type { HostListener, NodeSelection, Topology } from '../types';
 import { analyzeSubnetOverlaps, formatCidr } from '../utils/subnetOverlap';
 import {
   classifyHostBinding,
@@ -138,6 +138,8 @@ function composeDependencies(topology: Topology, project?: string | null, servic
 interface DetailsPanelProps {
   topology: Topology | null;
   exposureRows?: Topology['exposures'];
+  hostListeners: HostListener[];
+  hostListenerSources: Topology['host_listener_sources'];
   visibleContainerIds: Set<string>;
   selection: NodeSelection | null;
   projectName: string | null;
@@ -145,7 +147,7 @@ interface DetailsPanelProps {
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, exposureRows, visibleContainerIds, selection, projectName, metricsEnabled, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSources, visibleContainerIds, selection, projectName, metricsEnabled, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'planned-service') {
@@ -380,6 +382,16 @@ function DetailsPanel({ topology, exposureRows, visibleContainerIds, selection, 
               <p className="details-note">These categories describe Docker bindings or explicit ingress configuration. Firewalls, routing, listening state, and external reachability are not probed.</p>
             </dd>
           </div>
+          {container.network_mode === 'host' && <div className="details-grid-wide">
+            <dt>Host network listeners</dt>
+            <dd data-testid="details-host-listeners">
+              {hostListenerSources.map((source) => <span className="listener-source-state" key={source.engine_id} data-testid={`host-listener-source-${source.engine_id}`}>{source.engine_id}: {source.state}{source.sampled_at ? ` · sampled ${source.sampled_at}` : ''}</span>)}
+              {hostListeners.length === 0 ? <p>No host listener records for this container.</p> : <ul className="compact-list">{hostListeners.map((listener, index) => <li key={`${listener.engine_id}:${listener.port}:${listener.protocol}:${index}`} data-testid={`details-host-listener-${listener.provenance}-${index}`}>
+                <strong>{listener.provenance}</strong> · {listener.address ?? 'bind address unknown'}:{listener.port}/{listener.protocol}{listener.socket_state ? ` · ${listener.socket_state === 'tcp_listen' ? 'TCP LISTEN' : 'UDP bound'}` : ''} · attribution {listener.attribution}{listener.description ? ` · ${listener.description}` : ''}
+              </li>)}</ul>}
+              <p className="details-note">Host listeners are separate from Docker published port mappings. A bind address does not prove public reachability.</p>
+            </dd>
+          </div>}
           <div className="details-grid-wide">
             <dt>Docker network attachments</dt>
             <dd data-testid="details-container-networks">

@@ -111,13 +111,14 @@ export interface FixturePortBinding {
 }
 
 export interface FixtureContainerOptions {
+  name?: string;
   networks?: string[];
   command?: string[];
   image?: string;
   start?: boolean;
   pause?: boolean;
   publishPort?: number;
-  exposePorts?: number[];
+  exposePorts?: (number | `${number}/${'tcp' | 'udp' | 'sctp'}`)[];
   bindings?: FixturePortBinding[];
   waitForState?: string;
   mounts?: string[];
@@ -667,7 +668,7 @@ export class DockerFixture {
       );
     }
 
-    const name = this.resourceName(stem);
+    const name = options.name ?? this.resourceName(stem);
     const args = ['create', '--name', name, ...this.labelArgs()];
     for (const [key, value] of Object.entries(options.labels ?? {})) args.push('--label', `${key}=${value}`);
     if (options.composeProject) args.push('--label', `com.docker.compose.project=${options.composeProject}`);
@@ -702,7 +703,7 @@ export class DockerFixture {
       args.push('--health-retries', String(options.healthCheck.retries ?? 1));
     }
     for (const port of options.exposePorts ?? []) {
-      args.push('--expose', `${port}/tcp`);
+      args.push('--expose', typeof port === 'number' ? `${port}/tcp` : port);
     }
     args.push(options.image ?? E2E_IMAGE);
     args.push(
