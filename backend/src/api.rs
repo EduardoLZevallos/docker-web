@@ -172,14 +172,8 @@ pub async fn get_networks(docker_client: web::Data<DockerClient>) -> ActixResult
 pub async fn get_network_topology(
     docker_client: web::Data<DockerClient>,
 ) -> ActixResult<HttpResponse> {
-    let (containers_result, networks_result) = tokio::join!(
-        docker_client.list_containers(),
-        docker_client.list_networks()
-    );
-    let hosts = docker_client.engine_statuses().await;
-
-    match (containers_result, networks_result) {
-        (Ok(containers), Ok(networks)) => {
+    match docker_client.refresh_topology().await {
+        Ok((containers, networks, hosts)) => {
             log::info!(
                 "Successfully retrieved {} containers and {} networks",
                 containers.len(),
@@ -200,12 +194,8 @@ pub async fn get_network_topology(
                 .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
                 .json(topology))
         }
-        (Err(container_err), _) => {
-            log::error!("Failed to retrieve containers: {}", container_err);
-            Ok(docker_error_response())
-        }
-        (_, Err(network_err)) => {
-            log::error!("Failed to retrieve networks: {}", network_err);
+        Err(error) => {
+            log::error!("Failed to retrieve complete Docker topology: {}", error);
             Ok(docker_error_response())
         }
     }
