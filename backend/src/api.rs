@@ -24,15 +24,18 @@ fn timestamp_now() -> String {
 /// Builds container-to-network edges from Docker list data.
 ///
 /// The attachment's full Docker network ID is preferred. A network name is
-/// used only when the attachment has no ID, and only when that name maps to a
-/// single listed network. An attachment with a stale or unknown ID never falls
-/// back to name matching, so it cannot produce a dangling or incorrect edge.
+/// used only when the attachment has no ID, and only when it identifies one
+/// network on the container's host. An attachment with a stale or unknown ID
+/// never falls back to name matching.
 fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec<Edge> {
-    let network_ids: HashSet<&str> = networks.iter().map(|network| network.id.as_str()).collect();
-    let mut unique_name_ids: HashMap<&str, Option<&str>> = HashMap::new();
+    let network_ids: HashSet<(Option<&str>, &str)> = networks
+        .iter()
+        .map(|network| (network.host_id.as_deref(), network.id.as_str()))
+        .collect();
+    let mut unique_name_ids: HashMap<(Option<&str>, &str), Option<&str>> = HashMap::new();
     for network in networks {
         unique_name_ids
-            .entry(network.name.as_str())
+            .entry((network.host_id.as_deref(), network.name.as_str()))
             .and_modify(|id| *id = None)
             .or_insert(Some(network.id.as_str()));
     }
@@ -56,10 +59,12 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
                 .as_deref()
                 .filter(|network_id| !network_id.trim().is_empty());
             let target = if let Some(network_id) = attachment_id {
-                network_ids.contains(network_id).then_some(network_id)
+                network_ids
+                    .contains(&(container.host_id.as_deref(), network_id))
+                    .then_some(network_id)
             } else {
                 unique_name_ids
-                    .get(name.as_str())
+                    .get(&(container.host_id.as_deref(), name.as_str()))
                     .and_then(|network_id| *network_id)
             };
             let Some(target) = target else {
@@ -346,6 +351,64 @@ mod tests {
         )];
 
         assert!(topology_edges(&containers, &networks).is_empty());
+    }
+
+    #[test]
+    fn missing_attachment_id_matches_same_named_network_on_each_host() {
+        let mut alpha_network = network("alpha:shared-id", "shared");
+        alpha_network.host_id = Some("alpha".into());
+        let mut beta_network = network("beta:shared-id", "shared");
+        beta_network.host_id = Some("beta".into());
+        let networks = vec![alpha_network, beta_network];
+        let mut alpha_container =
+            container("alpha:container", Some("running"), &[("shared", None)]);
+        alpha_container.host_id = Some("alpha".into());
+        let mut beta_container = container("beta:container", Some("running"), &[("shared", None)]);
+        beta_container.host_id = Some("beta".into());
+
+        assert_eq!(
+            edge_set(topology_edges(
+                &[alpha_container, beta_container],
+                &networks
+            )),
+            HashSet::from([
+                ("alpha:container".into(), "alpha:shared-id".into()),
+                ("beta:container".into(), "beta:shared-id".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn missing_attachment_id_does_not_match_network_from_only_peer_host() {
+        let mut beta_network = network("beta:shared-id", "shared");
+        beta_network.host_id = Some("beta".into());
+        let mut alpha_container =
+            container("alpha:container", Some("running"), &[("shared", None)]);
+        alpha_container.host_id = Some("alpha".into());
+
+        assert!(topology_edges(&[alpha_container], &[beta_network]).is_empty());
+    }
+
+    #[test]
+    fn explicit_network_id_is_resolved_within_container_host_when_ids_repeat() {
+        let mut alpha_network = network("shared-id", "shared");
+        alpha_network.host_id = Some("alpha".into());
+        let mut beta_network = network("shared-id", "shared");
+        beta_network.host_id = Some("beta".into());
+        let mut alpha_container = container(
+            "alpha:container",
+            Some("running"),
+            &[("other-name", Some("shared-id"))],
+        );
+        alpha_container.host_id = Some("alpha".into());
+
+        assert_eq!(
+            edge_set(topology_edges(
+                &[alpha_container],
+                &[alpha_network, beta_network]
+            )),
+            HashSet::from([("alpha:container".into(), "shared-id".into())])
+        );
     }
 
     #[test]

@@ -30,6 +30,22 @@ export interface ContainerNetworkAttachment {
   isMember: boolean;
 }
 
+function resolveAttachmentNetwork(
+  topology: Topology,
+  container: Container,
+  name: string,
+  endpoint: ContainerNetworkEndpoint,
+): Network | null {
+  const explicitId = endpoint.network_id?.trim() || null;
+  const hostId = container.host_id ?? null;
+  const matchingNetworks = topology.networks.filter(
+    (network) =>
+      (network.host_id ?? null) === hostId &&
+      (explicitId === null ? network.name === name : network.id === explicitId),
+  );
+  return matchingNetworks.length === 1 ? matchingNetworks[0] : null;
+}
+
 export function isCurrentBindingState(state: string | null | undefined): boolean {
   return state === 'running' || state === 'paused';
 }
@@ -322,9 +338,6 @@ export function getNetworkMembersWithAttachments(
   topology: Topology,
   networkId: string,
 ): NetworkMember[] {
-  const network = topology.networks.find(
-    (candidate) => candidate.id === networkId,
-  );
   const containersById = new Map(
     topology.containers.map((container) => [container.id, container]),
   );
@@ -357,8 +370,7 @@ export function getNetworkMembersWithAttachments(
     .map((container) => {
       const endpointEntry = Object.entries(container.networks).find(
         ([name, endpoint]) =>
-          (endpoint.network_id !== null && endpoint.network_id === networkId) ||
-          (network !== undefined && name === network.name),
+          resolveAttachmentNetwork(topology, container, name, endpoint)?.id === networkId,
       );
       return {
         container,
@@ -374,19 +386,7 @@ export function getContainerNetworkAttachments(
   return Object.entries(container.networks)
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, endpoint]) => {
-      const matchingNetworks = topology.networks.filter(
-        (network) =>
-          (endpoint.network_id !== null &&
-            network.id === endpoint.network_id) ||
-          network.name === name,
-      );
-      const network =
-        matchingNetworks.find(
-          (candidate) =>
-            endpoint.network_id !== null &&
-            candidate.id === endpoint.network_id,
-        ) ??
-        (matchingNetworks.length === 1 ? matchingNetworks[0] : null);
+      const network = resolveAttachmentNetwork(topology, container, name, endpoint);
       return {
         name,
         endpoint,
