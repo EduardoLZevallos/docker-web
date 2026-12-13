@@ -54,7 +54,7 @@ async fn record(h: &E2eHarness, id: &str, wanted: &str) -> Value {
             wanted,
             "independent Docker inspect precondition"
         );
-        let (status, body) = h.get("/api/containers").await;
+        let (status, body) = fixtures::get_primary(h, "/api/containers").await;
         assert_eq!(status, reqwest::StatusCode::OK, "{body}");
         if let Some(row) = body
             .as_array()
@@ -83,13 +83,14 @@ async fn restarting_observations(h: &E2eHarness, id: &str, net_id: &str) -> Valu
     let mut saw_topology = false;
     loop {
         if fixtures::state_name(&fixtures::inspect(h, id).await) == "restarting" {
-            let (container_status, containers_body) = h.get("/api/containers").await;
+            let (container_status, containers_body) =
+                fixtures::get_primary(h, "/api/containers").await;
             assert_eq!(
                 container_status,
                 reqwest::StatusCode::OK,
                 "{containers_body}"
             );
-            let (topology_status, topology_body) = h.get("/api/topology").await;
+            let (topology_status, topology_body) = fixtures::get_primary(h, "/api/topology").await;
             assert_eq!(topology_status, reqwest::StatusCode::OK, "{topology_body}");
             let after = fixtures::inspect(h, id).await;
             if fixtures::state_name(&after) == "restarting" {
@@ -156,7 +157,7 @@ async fn assert_inactive_visible(
         wanted,
         "independent Docker inspect precondition"
     );
-    let (cs, containers) = h.get("/api/containers").await;
+    let (cs, containers) = fixtures::get_primary(h, "/api/containers").await;
     assert_eq!(cs, reqwest::StatusCode::OK, "{containers}");
     let row = containers
         .as_array()
@@ -164,7 +165,7 @@ async fn assert_inactive_visible(
         .iter()
         .find(|r| r["id"] == id);
     let string_status = row.and_then(|r| r["status"].as_str());
-    let (ts, t) = h.get("/api/topology").await;
+    let (ts, t) = fixtures::get_primary(h, "/api/topology").await;
     assert_eq!(ts, reqwest::StatusCode::OK, "{t}");
     let topology_row = t["containers"]
         .as_array()
@@ -322,7 +323,7 @@ async fn given_mixed_lifecycle_states_when_topology_read_then_only_active_member
 
             let expected_nodes =
                 BTreeSet::from([running.clone(), paused.clone(), created.clone(), exited.clone()]);
-            let (cs, c) = h.get("/api/containers").await;
+            let (cs, c) = fixtures::get_primary(h, "/api/containers").await;
             assert_eq!(cs, reqwest::StatusCode::OK, "{c}");
             let container_rows = c.as_array().unwrap();
             let container_ids: BTreeSet<_> = container_rows
@@ -339,7 +340,7 @@ async fn given_mixed_lifecycle_states_when_topology_read_then_only_active_member
                 "exact lifecycle nodes visible from /containers: {c}"
             );
 
-            let (ts, t) = h.get("/api/topology").await;
+            let (ts, t) = fixtures::get_primary(h, "/api/topology").await;
             assert_eq!(ts, reqwest::StatusCode::OK, "{t}");
             let topology_rows = t["containers"].as_array().unwrap();
             let topology_ids: BTreeSet<_> = topology_rows
@@ -666,7 +667,7 @@ async fn given_removed_container_when_both_apis_read_then_it_is_absent_without_s
                 )
                 .await
                 .unwrap();
-            let (s, b) = h.get("/api/containers").await;
+            let (s, b) = fixtures::get_primary(h, "/api/containers").await;
             assert_eq!(s, reqwest::StatusCode::OK, "{b}");
             assert!(!b.as_array().unwrap().iter().any(|r| r["id"] == id));
             let t = fixtures::topology(h).await;

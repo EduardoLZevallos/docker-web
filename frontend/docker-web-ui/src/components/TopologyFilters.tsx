@@ -1,24 +1,30 @@
-import type { Network } from '../types';
+import type { EngineStatus, Network } from '../types';
 import { sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyFilters.css';
 
 interface TopologyFiltersProps {
+  hosts: EngineStatus[];
   networks: Network[];
+  hostId: string;
   networkId: string;
   publishedOnly: boolean;
   publishedCount: number;
   query: string;
+  onChangeHost: (hostId: string) => void;
   onChangeNetwork: (networkId: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
   onReset: () => void;
 }
 
 function TopologyFilters({
+  hosts,
   networks,
+  hostId,
   networkId,
   publishedOnly,
   publishedCount,
   query,
+  onChangeHost,
   onChangeNetwork,
   onChangePublishedOnly,
   onReset,
@@ -29,7 +35,7 @@ function TopologyFilters({
     const name = network.name.trim();
     if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
   }
-  const hasActiveFilters = Boolean(query.trim() || networkId || publishedOnly);
+  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || publishedOnly);
 
   return (
     <div
@@ -38,6 +44,25 @@ function TopologyFilters({
       aria-label="Topology filters"
       data-testid="topology-filters"
     >
+      {hosts.length > 1 && (
+        <label className="host-filter">
+          Docker host
+          <select
+            aria-label="Filter by Docker host"
+            value={hostId}
+            onChange={(event) => onChangeHost(event.target.value)}
+            data-testid="host-filter"
+          >
+            <option value="">All hosts</option>
+            {hosts.map((host) => (
+              <option key={host.id} value={host.id}>
+                {host.name}{host.online ? '' : ' (offline)'}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
       <label className="filter-field" htmlFor="network-filter">
         <span className="filter-label">Network membership</span>
         <span className="filter-control">

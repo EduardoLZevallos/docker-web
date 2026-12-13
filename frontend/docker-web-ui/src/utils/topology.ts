@@ -30,6 +30,22 @@ export interface ContainerNetworkAttachment {
   isMember: boolean;
 }
 
+function resolveAttachmentNetwork(
+  topology: Topology,
+  container: Container,
+  name: string,
+  endpoint: ContainerNetworkEndpoint,
+): Network | null {
+  const explicitId = endpoint.network_id?.trim() || null;
+  const hostId = container.host_id ?? null;
+  const matchingNetworks = topology.networks.filter(
+    (network) =>
+      (network.host_id ?? null) === hostId &&
+      (explicitId === null ? network.name === name : network.id === explicitId),
+  );
+  return matchingNetworks.length === 1 ? matchingNetworks[0] : null;
+}
+
 export function isCurrentBindingState(state: string | null | undefined): boolean {
   return state === 'running' || state === 'paused';
 }
@@ -161,30 +177,46 @@ export function filterTopology(
   topology: Topology,
   rawQuery: string,
   options: {
+    hostId?: string | null;
     networkId?: string | null;
     publishedOnly?: boolean;
     pinnedNetworkId?: string | null;
   } = {},
 ): DisplayTopology {
   const query = rawQuery.trim();
+  const hostId = options.hostId ?? null;
   const networkId = options.networkId ?? null;
   const publishedOnly = options.publishedOnly ?? false;
   const pinnedNetworkId = options.pinnedNetworkId ?? null;
-  const totalContainers = topology.containers.length;
-  const totalNetworks = topology.networks.length;
-  const active = Boolean(query || networkId || publishedOnly);
+  const scopedTopology = hostId
+    ? (() => {
+        const containers = topology.containers.filter((item) => item.host_id === hostId);
+        const networks = topology.networks.filter((item) => item.host_id === hostId);
+        const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id)]);
+        return {
+          ...topology,
+          containers,
+          networks,
+          edges: topology.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)),
+        };
+      })()
+    : topology;
+  const totalContainers = scopedTopology.containers.length;
+  const totalNetworks = scopedTopology.networks.length;
+  const active = Boolean(query || hostId || networkId || publishedOnly);
   const containerMatchReasons: Record<string, string[]> = {};
   const networkMatchReasons: Record<string, string[]> = {};
   const containerMatchBindings: Record<string, ContainerPort[]> = {};
 
-  if (!active) {
+  if (!query && !networkId && !publishedOnly) {
     return {
-      topology,
-      active: false,
+      topology: scopedTopology,
+      active,
       query: '',
+      hostId,
       networkId: null,
       publishedOnly: false,
-      hasMatches: totalContainers > 0,
+      hasMatches: totalContainers > 0 || (Boolean(hostId) && totalNetworks > 0),
       totalContainers,
       totalNetworks,
       visibleContainers: totalContainers,
@@ -194,6 +226,8 @@ export function filterTopology(
       containerMatchBindings,
     };
   }
+
+  topology = scopedTopology;
 
   const normalizedQuery = query.toLowerCase();
   const directNetworkIds = new Set<string>();
@@ -294,13 +328,14 @@ export function filterTopology(
 
   return {
     topology: {
+      ...topology,
       containers: matchedContainers,
       networks,
       edges,
-      timestamp: topology.timestamp,
     },
     active: true,
     query,
+    hostId,
     networkId,
     publishedOnly,
     hasMatches:
@@ -322,9 +357,6 @@ export function getNetworkMembersWithAttachments(
   topology: Topology,
   networkId: string,
 ): NetworkMember[] {
-  const network = topology.networks.find(
-    (candidate) => candidate.id === networkId,
-  );
   const containersById = new Map(
     topology.containers.map((container) => [container.id, container]),
   );
@@ -357,8 +389,7 @@ export function getNetworkMembersWithAttachments(
     .map((container) => {
       const endpointEntry = Object.entries(container.networks).find(
         ([name, endpoint]) =>
-          (endpoint.network_id !== null && endpoint.network_id === networkId) ||
-          (network !== undefined && name === network.name),
+          resolveAttachmentNetwork(topology, container, name, endpoint)?.id === networkId,
       );
       return {
         container,
@@ -374,19 +405,7 @@ export function getContainerNetworkAttachments(
   return Object.entries(container.networks)
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, endpoint]) => {
-      const matchingNetworks = topology.networks.filter(
-        (network) =>
-          (endpoint.network_id !== null &&
-            network.id === endpoint.network_id) ||
-          network.name === name,
-      );
-      const network =
-        matchingNetworks.find(
-          (candidate) =>
-            endpoint.network_id !== null &&
-            candidate.id === endpoint.network_id,
-        ) ??
-        (matchingNetworks.length === 1 ? matchingNetworks[0] : null);
+      const network = resolveAttachmentNetwork(topology, container, name, endpoint);
       return {
         name,
         endpoint,

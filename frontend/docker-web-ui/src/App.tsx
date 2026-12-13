@@ -69,6 +69,7 @@ function App() {
   const [query, setQuery] = useState('');
   const [networkId, setNetworkId] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
+  const [hostId, setHostId] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
@@ -249,30 +250,41 @@ function App() {
     }
   }, [networkId, topology]);
 
+  useEffect(() => {
+    if (hostId && topology && !topology.hosts.some((host) => host.id === hostId)) {
+      setHostId('');
+      setNetworkId('');
+    }
+  }, [hostId, topology]);
+
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
 
+  const hostTopology = useMemo(
+    () => topology ? filterTopology(topology, '', { hostId }).topology : null,
+    [topology, hostId],
+  );
+
   const display = useMemo(
-    () =>
-      topology
-        ? filterTopology(topology, query, {
-            networkId: networkId || null,
-            publishedOnly,
-            pinnedNetworkId,
-          })
-        : null,
-    [topology, query, networkId, publishedOnly, pinnedNetworkId],
+    () => topology ? filterTopology(topology, query, {
+      hostId,
+      networkId: networkId || null,
+      publishedOnly,
+      pinnedNetworkId,
+    }) : null,
+    [topology, hostId, query, networkId, publishedOnly, pinnedNetworkId],
   );
 
   const publishedCount = useMemo(
     () =>
       topology
         ? filterTopology(topology, query, {
+            hostId,
             networkId: networkId || null,
             publishedOnly: true,
           }).visibleContainers
         : 0,
-    [topology, query, networkId],
+    [topology, hostId, query, networkId],
   );
 
   useEffect(() => {
@@ -286,7 +298,7 @@ function App() {
             (container) => container.id === selection.id,
           )
         : Boolean(
-            topology?.networks.some((network) => network.id === selection.id),
+            display.topology.networks.some((network) => network.id === selection.id),
           )
       : false;
 
@@ -324,6 +336,7 @@ function App() {
     setQuery('');
     setNetworkId('');
     setPublishedOnly(false);
+    setHostId('');
   }, []);
 
   const handleSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -383,7 +396,7 @@ function App() {
   const visibleNetworks = display?.visibleNetworks ?? 0;
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
-  const hasAdvancedFilters = Boolean(networkId || publishedOnly);
+  const hasAdvancedFilters = Boolean(hostId || networkId || publishedOnly);
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -519,16 +532,34 @@ function App() {
         <div className="filter-toolbar" data-testid="filter-toolbar">
           <SearchBar value={query} onChange={setQuery} />
           <TopologyFilters
-            networks={topology?.networks ?? []}
+            hosts={topology?.hosts ?? []}
+            networks={hostTopology?.networks ?? []}
+            hostId={hostId}
             networkId={networkId}
             publishedOnly={publishedOnly}
             publishedCount={publishedCount}
             query={query}
+            onChangeHost={(nextHostId) => { setHostId(nextHostId); setNetworkId(''); }}
             onChangeNetwork={setNetworkId}
             onChangePublishedOnly={setPublishedOnly}
             onReset={handleClearFilters}
           />
         </div>
+
+        {topology && topology.hosts.length > 0 && (
+          <section className="engine-statuses" aria-label="Docker engine status" data-testid="engine-statuses">
+            {topology.hosts.map((host) => (
+              <div key={host.id} className="engine-status" data-testid={`engine-status-${host.id}`}>
+                <strong>{host.name}</strong>
+                <span>{host.online ? 'Online' : 'Offline'}</span>
+                {host.lan_address && <span>LAN address: {host.lan_address}</span>}
+                {host.lan_subnets.length > 0 && <span>LAN subnets: {host.lan_subnets.join(', ')}</span>}
+                {host.last_successful_refresh && <time dateTime={host.last_successful_refresh}>Last successful refresh: {formatTimestamp(host.last_successful_refresh)}</time>}
+                {!host.online && <span>Published ports are Docker metadata; reachability depends on routing and firewall rules.</span>}
+              </div>
+            ))}
+          </section>
+        )}
 
         <div className="workspace">
           <div className="graph-panel">
@@ -538,7 +569,7 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
+              layoutKey={`${hostId}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
             />
           </div>
 

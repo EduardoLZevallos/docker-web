@@ -13,6 +13,17 @@ fn create_test_config(content: &str) -> (tempfile::TempDir, PathBuf) {
     (dir, file_path)
 }
 
+fn config_with_host(endpoint: &str, include_tls: bool) -> String {
+    let tls = if include_tls {
+        "    tls:\n      ca_cert: /certs/ca.pem\n      client_cert: /certs/client.pem\n      client_key: /certs/client-key.pem\n"
+    } else {
+        ""
+    };
+    format!(
+        "discovery_interval: 30\ndocker_socket_path: /var/run/docker.sock\ndocker_timeout_seconds: 120\nbind_address: 127.0.0.1:8080\nfrontend_theme: light\ndocker_hosts:\n  - id: remote\n    name: Remote\n    endpoint: '{endpoint}'\n{tls}"
+    )
+}
+
 #[test_log::test]
 fn load_with_valid_config_file_returns_config_object() {
     // GIVEN a valid YAML config with active application settings
@@ -34,6 +45,79 @@ fn load_with_valid_config_file_returns_config_object() {
     assert_eq!(config.frontend_theme, "light");
     assert!(config.auth.is_none());
     assert!(!config.demo_mode);
+}
+
+#[test_log::test]
+fn load_with_supported_unix_https_and_tcp_endpoints_accepts_explicit_transports() {
+    // GIVEN named hosts using an absolute Unix socket and mutual TLS HTTPS/TCP authorities
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 120
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        docker_hosts:
+          - id: local
+            name: Local
+            endpoint: unix:///var/run/docker.sock
+          - id: https
+            name: HTTPS
+            endpoint: https://docker.example.net:2376
+            tls:
+              ca_cert: /certs/ca.pem
+              client_cert: /certs/client.pem
+              client_key: /certs/client-key.pem
+          - id: tcp
+            name: TCP with TLS
+            endpoint: tcp://docker.example.net:2376
+            tls:
+              ca_cert: /certs/ca.pem
+              client_cert: /certs/client.pem
+              client_key: /certs/client-key.pem
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN the configuration is loaded
+    let config = Config::load(config_path).expect("supported transports validate");
+
+    // THEN all three explicit transport variants are retained
+    assert_eq!(config.docker_hosts.len(), 3);
+}
+
+#[test_log::test]
+fn load_with_unsupported_or_malformed_host_endpoint_rejects_transport() {
+    // GIVEN endpoint combinations that are relative, unauthenticated, or malformed
+    let cases = [
+        ("unix://docker.sock", false, "absolute"),
+        ("unix:///var/run/docker.sock", true, "do not use TLS"),
+        ("http://docker.example.net:2375", true, "only HTTPS/TCP"),
+        ("tcp://docker.example.net:2376", false, "require mutual TLS"),
+        (
+            "https://user@docker.example.net:2376",
+            true,
+            "host authority",
+        ),
+        ("ssh://docker.example.net", true, "only HTTPS/TCP"),
+        (
+            "https://docker.example.net:2376/v1.44",
+            true,
+            "only a host authority",
+        ),
+    ];
+
+    for (endpoint, include_tls, expected_reason) in cases {
+        let content = config_with_host(endpoint, include_tls);
+        let (_dir, config_path) = create_test_config(&content);
+
+        // WHEN the invalid configuration is loaded
+        let result = Config::load(config_path);
+
+        // THEN the reason identifies the unsupported transport rule
+        let Err(ConfigError::ValidationError(message)) = result else {
+            panic!("expected endpoint {endpoint:?} to be rejected");
+        };
+        assert!(message.contains(expected_reason), "{endpoint}: {message}");
+    }
 }
 
 #[test_log::test]
@@ -59,9 +143,7 @@ fn load_with_malformed_password_hash_returns_secret_free_error() {
     let Err(ConfigError::ValidationError(message)) = result else {
         panic!("expected unsupported authentication to be rejected");
     };
-    assert!(
-        message.contains("password_hash must be an Argon2id PHC hash with bounded work factors")
-    );
+    assert!(message.contains("password_hash must be an Argon2id PHC hash with bounded work factors"));
     assert!(!message.contains("must-not-be-logged"));
 }
 

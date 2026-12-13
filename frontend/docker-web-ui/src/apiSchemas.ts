@@ -46,6 +46,7 @@ const containerPortSchema = v.object({
 });
 
 const containerSchema = v.object({
+  host_id: v.optional(nullableString, null),
   id: v.string(),
   name: v.string(),
   image: v.string(),
@@ -63,6 +64,7 @@ const ipamConfigSchema = v.object({
 });
 
 const networkSchema = v.object({
+  host_id: v.optional(nullableString, null),
   id: v.string(),
   name: v.string(),
   driver: v.string(),
@@ -79,10 +81,20 @@ const topologyEdgeSchema = v.object({
   kind: v.optional(v.picklist(['membership', 'namespace_share'])),
 });
 
+const engineSchema = v.object({
+  id: v.string(),
+  name: v.string(),
+  online: v.boolean(),
+  lan_address: optionalNullableString,
+  lan_subnets: v.array(v.string()),
+  last_successful_refresh: optionalNullableString,
+});
+
 export const topologySchema = v.object({
   containers: v.array(containerSchema),
   networks: v.array(networkSchema),
   edges: v.array(topologyEdgeSchema),
+  hosts: v.optional(v.array(engineSchema), []),
   timestamp: v.string(),
 });
 
@@ -115,6 +127,7 @@ export type Container = v.InferOutput<typeof containerSchema>;
 export type IpamConfig = v.InferOutput<typeof ipamConfigSchema>;
 export type Network = v.InferOutput<typeof networkSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
+export type EngineStatus = v.InferOutput<typeof engineSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 

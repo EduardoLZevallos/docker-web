@@ -1,0 +1,111 @@
+import { expect, test } from './support/test';
+import { openApp, listButton, readGraphSnapshot } from './support/ui';
+
+test('filters duplicate topology names by configured Docker host and shows LAN status', async ({ page }) => {
+  const topologyResponse = {
+      containers: [
+        { id: 'alpha:container-a', host_id: 'alpha', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '0.0.0.0' }], networks: {} },
+        { id: 'beta:container-b', host_id: 'beta', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '127.0.0.1' }], networks: {} },
+      ],
+      networks: [
+        { id: 'alpha:network-a', host_id: 'alpha', name: 'same-network', driver: 'bridge', scope: 'local', subnet: '10.0.0.0/24', ipam_configs: [{ subnet: '10.0.0.0/24', gateway: null }], internal: false, containers: [] },
+        { id: 'beta:network-b', host_id: 'beta', name: 'same-network', driver: 'bridge', scope: 'local', subnet: '10.0.0.0/24', ipam_configs: [{ subnet: '10.0.0.0/24', gateway: null }], internal: false, containers: [] },
+        { id: 'gamma:network-only', host_id: 'gamma', name: 'network-only', driver: 'bridge', scope: 'local', subnet: '10.0.0.0/24', ipam_configs: [{ subnet: '10.0.0.0/24', gateway: null }], internal: false, containers: [] },
+      ],
+      edges: [
+        { source: 'alpha:container-a', target: 'alpha:network-a', kind: 'membership' },
+        { source: 'beta:container-b', target: 'beta:network-b', kind: 'membership' },
+      ],
+      hosts: [
+        { id: 'alpha', name: 'Alpha', online: true, lan_address: '192.0.2.10', lan_subnets: ['192.0.2.0/24'], last_successful_refresh: '2026-12-07T10:00:00Z' },
+        { id: 'beta', name: 'Beta', online: false, lan_address: '192.0.2.11', lan_subnets: ['192.0.2.0/24'], last_successful_refresh: null },
+        { id: 'gamma', name: 'Gamma', online: true, lan_address: null, lan_subnets: [], last_successful_refresh: '2026-12-07T10:00:00Z' },
+      ],
+      timestamp: '2026-12-07T10:00:00Z',
+  };
+  await page.route('**/api/topology', (route) => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(topologyResponse),
+  }));
+
+  await openApp(page);
+  const hostFilter = page.getByTestId('host-filter');
+  await expect(hostFilter).toBeVisible();
+  await expect(page.getByTestId('engine-status-beta')).toContainText('Offline');
+  await expect(page.getByTestId('engine-status-beta')).toContainText('192.0.2.11');
+  await expect(listButton(page, 'container', 'alpha:container-a')).toBeVisible();
+  await expect(listButton(page, 'container', 'beta:container-b')).toBeVisible();
+  await expect(listButton(page, 'network', 'alpha:network-a')).toBeVisible();
+  await expect(listButton(page, 'network', 'beta:network-b')).toBeVisible();
+  await expect(listButton(page, 'network', 'gamma:network-only')).toBeVisible();
+
+  const grouped = await readGraphSnapshot(page);
+  if (!grouped) throw new Error('graph snapshot unavailable for combined hosts');
+  const alphaNodes = grouped.nodes.filter((node) => node.rawId.startsWith('alpha:'));
+  const betaNodes = grouped.nodes.filter((node) => node.rawId.startsWith('beta:'));
+  expect(alphaNodes.length).toBe(2);
+  expect(betaNodes.length).toBe(2);
+  const gammaNetwork = grouped.nodes.find((node) => node.rawId === 'gamma:network-only');
+  if (!gammaNetwork) throw new Error('network-only host was missing from the combined graph');
+  expect(Math.max(...alphaNodes.map((node) => node.modelPosition.y)))
+    .toBeLessThan(Math.min(...betaNodes.map((node) => node.modelPosition.y)));
+  expect(Math.max(...betaNodes.map((node) => node.modelPosition.y)))
+    .toBeLessThan(gammaNetwork.modelPosition.y);
+
+  await hostFilter.selectOption('beta');
+  await expect(page.getByTestId('filter-reset')).toBeVisible();
+  await expect(page.getByTestId('network-filter').locator('option')).toHaveCount(2);
+  await expect(listButton(page, 'container', 'beta:container-b')).toBeVisible();
+  await expect(listButton(page, 'container', 'alpha:container-a')).toHaveCount(0);
+  await expect(listButton(page, 'network', 'beta:network-b')).toBeVisible();
+  await expect(listButton(page, 'network', 'alpha:network-a')).toHaveCount(0);
+
+  const graph = page.getByTestId('topology-graph');
+  const bounds = await graph.boundingBox();
+  if (!bounds) throw new Error('graph canvas has no bounds');
+  const beforePan = await readGraphSnapshot(page);
+  if (!beforePan) throw new Error('graph snapshot unavailable before panning');
+  await page.mouse.move(bounds.x + 8, bounds.y + 8);
+  await page.mouse.down();
+  await page.mouse.move(bounds.x + 88, bounds.y + 58, { steps: 4 });
+  await page.mouse.up();
+  const panned = await readGraphSnapshot(page);
+  if (!panned) throw new Error('graph snapshot unavailable after panning');
+  expect(panned.pan).not.toEqual(beforePan.pan);
+
+  await hostFilter.selectOption('alpha');
+  await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+    .toContain('alpha:container-a');
+  const refitted = await readGraphSnapshot(page);
+  if (!refitted) throw new Error('graph snapshot unavailable after switching hosts');
+  expect(refitted.pan).not.toEqual(panned.pan);
+
+  await page.getByTestId('filter-reset').click();
+  await expect(hostFilter).toHaveValue('');
+  await expect(listButton(page, 'container', 'alpha:container-a')).toBeVisible();
+  await expect(listButton(page, 'container', 'beta:container-b')).toBeVisible();
+
+  await hostFilter.selectOption('gamma');
+  await expect(page.getByTestId('network-filter').locator('option')).toHaveCount(2);
+  await expect(listButton(page, 'network', 'gamma:network-only')).toBeVisible();
+  await expect(listButton(page, 'container', 'alpha:container-a')).toHaveCount(0);
+  await expect(listButton(page, 'container', 'beta:container-b')).toHaveCount(0);
+  await page.getByTestId('filter-reset').click();
+
+  await hostFilter.selectOption('beta');
+  await listButton(page, 'container', 'beta:container-b').click();
+  await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
+  await expect(page.getByTestId('details-container-ports')).toContainText('loopback');
+  await expect(page.getByTestId('details-container-ports')).toContainText('Docker-reported');
+
+  topologyResponse.hosts = topologyResponse.hosts.filter((host) => host.id !== 'beta');
+  topologyResponse.containers = topologyResponse.containers.filter((container) => container.host_id !== 'beta');
+  topologyResponse.networks = topologyResponse.networks.filter((network) => network.host_id !== 'beta');
+  topologyResponse.edges = topologyResponse.edges.filter((edge) =>
+    !edge.source.startsWith('beta:') && !edge.target.startsWith('beta:'),
+  );
+  await page.getByTestId('refresh-button').click();
+  await expect(hostFilter).toHaveValue('');
+  await expect(listButton(page, 'container', 'beta:container-b')).toHaveCount(0);
+});
