@@ -387,6 +387,14 @@ impl DockerClient {
         Ok(())
     }
 
+    /// Invalidate cached health samples after a daemon outage so recovery must re-inspect.
+    pub async fn clear_health_cache(&self) {
+        let mut cache = self.health_cache.lock().await;
+        cache.entries.clear();
+        cache.invalidated.clear();
+        cache.epoch = cache.epoch.wrapping_add(1);
+    }
+
     /// List all containers, including inactive ones, with their ports and network attachments.
     pub async fn list_containers(&self) -> Result<Vec<ContainerInfo>, DockerError> {
         let options = Some(ListContainersOptionsBuilder::new().all(true).build());
@@ -544,6 +552,25 @@ impl DockerClient {
         cache
             .invalidated
             .retain(|id| inventory_ids.contains(id.as_str()));
+        for container in containers.iter_mut() {
+            if !matches!(
+                container.state.as_deref(),
+                Some("running" | "paused" | "restarting")
+            ) {
+                continue;
+            }
+            container.health = Some(if cache.invalidated.contains(&container.id) {
+                ContainerHealth::Unknown
+            } else {
+                cache
+                    .entries
+                    .get(&container.id)
+                    .filter(|(_, cached_at)| {
+                        Instant::now().duration_since(*cached_at) < HEALTH_CACHE_TTL
+                    })
+                    .map_or(ContainerHealth::Unknown, |(health, _)| *health)
+            });
+        }
     }
 
     async fn inspect_health(&self, id: &str) -> ContainerHealth {

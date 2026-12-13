@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DetailsPanel from './components/DetailsPanel';
+import AlertsPanel from './components/AlertsPanel';
 import GraphVisualization from './components/GraphVisualization';
 import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
 import TopologyTable from './components/TopologyTable';
-import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
+import { ApiError, fetchAlerts, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
 import type { AuthStatus } from './services/api';
 import type {
+  AlertItem,
+  AlertsSnapshot,
   LastSuccess,
   NodeSelection,
   RuntimeConfig,
@@ -20,6 +23,7 @@ import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
 const FALLBACK_INTERVAL_SECONDS = 30;
+const ALERT_REFRESH_INTERVAL_MS = 15_000;
 
 function readStoredTheme(): ThemeName | null {
   try {
@@ -80,6 +84,9 @@ function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [alertsSnapshot, setAlertsSnapshot] = useState<AlertsSnapshot | null>(null);
+  const [alertsLoading, setAlertsLoading] = useState(true);
+  const [alertsError, setAlertsError] = useState<string | null>(null);
 
   const configRef = useRef<RuntimeConfig | null>(null);
   const intervalRef = useRef(FALLBACK_INTERVAL_SECONDS);
@@ -90,6 +97,50 @@ function App() {
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
+  const alertsAbortRef = useRef<AbortController | null>(null);
+
+  const currentContainerIds = useMemo(() => {
+    if (topologyError || !topology) return null;
+    return new Set(topology.containers.map((container) => container.id));
+  }, [topology, topologyError]);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    const controller = new AbortController();
+    alertsAbortRef.current = controller;
+    let timer: number | undefined;
+    const refreshAlerts = async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const snapshot = await fetchAlerts(controller.signal);
+        if (controller.signal.aborted) return;
+        setAlertsSnapshot(snapshot);
+        setAlertsError(null);
+      } catch {
+        if (controller.signal.aborted) return;
+        setAlertsError('Please try again shortly.');
+      }
+      setAlertsLoading(false);
+      timer = window.setTimeout(() => void refreshAlerts(), ALERT_REFRESH_INTERVAL_MS);
+    };
+    setAlertsLoading(true);
+    void refreshAlerts();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      alertsAbortRef.current = null;
+    };
+  }, [authStatus?.authenticated]);
+
+  const showAlertResource = useCallback((alert: AlertItem) => {
+    setQuery('');
+    setNetworkId('');
+    setProjectName('');
+    setPublishedOnly(false);
+    setProfileStateFilter('all');
+    setSelection({ kind: 'container', id: alert.resource_id });
+    setSelectionNotice(`Showing ${alert.resource_name || 'container'} from alert ${alert.id}.`);
+  }, []);
 
   const invalidateSession = useCallback(() => {
     authenticatedRef.current = false;
@@ -98,12 +149,16 @@ function App() {
     timerRef.current = null;
     authExpiryTimerRef.current = null;
     abortRef.current?.abort();
+    alertsAbortRef.current?.abort();
     configRef.current = null;
     intervalRef.current = FALLBACK_INTERVAL_SECONDS;
     setConfig(null);
     setTopology(null);
     setSelection(null);
     setLastSuccess(null);
+    setAlertsSnapshot(null);
+    setAlertsError(null);
+    setAlertsLoading(true);
     setQuery('');
     setNetworkId('');
     setPublishedOnly(false);
@@ -552,6 +607,15 @@ function App() {
 
       <main className="app-main">
         <div className="notice-stack">
+
+          <AlertsPanel
+            alerts={alertsSnapshot?.alerts ?? []}
+            stale={alertsSnapshot?.stale ?? false}
+            loading={alertsLoading}
+            error={alertsError}
+            currentContainerIds={currentContainerIds}
+            onSelect={showAlertResource}
+          />
 
           {selectionNotice && <div className="notice notice-info" role="status" data-testid="selection-reconciled-notice">{selectionNotice}</div>}
           {topology?.volume_inventory_degraded && (

@@ -1,4 +1,6 @@
 export type {
+  AlertItem,
+  AlertsSnapshot,
   Container,
   ContainerNetworkEndpoint,
   ContainerPort,

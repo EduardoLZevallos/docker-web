@@ -80,6 +80,31 @@ const networkSchema = v.object({
   containers: v.array(v.string()),
 });
 
+const alertSchema = v.object({
+  id: v.string(),
+  engine_id: v.string(),
+  condition: v.picklist(['engine_unavailable', 'container_unhealthy']),
+  resource_kind: v.picklist(['engine', 'container']),
+  resource_id: v.string(),
+  resource_name: v.string(),
+  status: v.picklist(['active', 'resolved']),
+  first_seen: v.string(),
+  updated_at: v.string(),
+  resolved_at: nullableString,
+  resolution: nullableString,
+  baseline: v.boolean(),
+  stale: v.boolean(),
+});
+export const alertsSchema = v.object({
+  alerts: v.array(alertSchema),
+  engine_id: v.string(),
+  stale: v.boolean(),
+  observed_at: nullableString,
+});
+
+export type AlertItem = v.InferOutput<typeof alertSchema>;
+export type AlertsSnapshot = v.InferOutput<typeof alertsSchema>;
+
 const topologyEdgeSchema = v.object({
   source: v.string(),
   target: v.string(),

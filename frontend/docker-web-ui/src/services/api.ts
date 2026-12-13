@@ -1,10 +1,11 @@
 import * as v from 'valibot';
 import {
+  alertsSchema,
   runtimeConfigSchema,
   topologySchema,
   validationMessage,
 } from '../apiSchemas';
-import type { RuntimeConfig, Topology } from '../types';
+import type { AlertsSnapshot, RuntimeConfig, Topology } from '../types';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -178,4 +179,8 @@ export async function fetchRuntimeConfig(
 
 export async function fetchTopology(signal?: AbortSignal): Promise<Topology> {
   return parseResponse(topologySchema, await fetchJson('/api/topology', signal), 'topology');
+}
+
+export async function fetchAlerts(signal?: AbortSignal): Promise<AlertsSnapshot> {
+  return parseResponse(alertsSchema, await fetchJson('/api/alerts', signal), 'alerts');
 }

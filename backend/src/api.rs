@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
 
+use crate::alerts::AlertStore;
 use crate::auth::{self, Sessions};
 use crate::config::Config;
 use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent};
@@ -405,9 +406,17 @@ pub async fn get_config(config: web::Data<Config>) -> ActixResult<HttpResponse> 
         .json(config_resp))
 }
 
+/// Read recent sanitized host and container alerts.
+pub async fn get_alerts(store: web::Data<AlertStore>) -> ActixResult<HttpResponse> {
+    Ok(HttpResponse::Ok()
+        .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
+        .json(store.snapshot().await))
+}
+
 /// Register all API routes under the given service config scope.
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.route("/health", web::get().to(health))
+        .route("/alerts", web::get().to(get_alerts))
         .route("/config", web::get().to(get_config))
         .route("/containers", web::get().to(get_containers))
         .route("/networks", web::get().to(get_networks))
