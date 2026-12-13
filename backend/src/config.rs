@@ -1,7 +1,8 @@
+use actix_web::http::{Uri, uri::Authority};
 use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use thiserror::Error;
 use validator::{Validate, ValidationError};
@@ -92,6 +93,71 @@ pub struct DockerTlsConfig {
     pub client_key: PathBuf,
 }
 
+/// A parsed Docker Engine transport accepted by configuration and client setup.
+pub(crate) enum DockerEndpoint<'a> {
+    Unix {
+        path: &'a str,
+    },
+    MutualTls {
+        authority: Authority,
+        credentials: &'a DockerTlsConfig,
+    },
+}
+
+/// Parse and validate a Docker endpoint once for both configuration and connection setup.
+pub(crate) fn parse_docker_endpoint(
+    host: &DockerHostConfig,
+) -> Result<DockerEndpoint<'_>, ConfigError> {
+    let invalid = |reason: &str| {
+        ConfigError::ValidationError(format!(
+            "Docker host {} has an invalid endpoint: {reason}",
+            host.id
+        ))
+    };
+    if let Some(path) = host.endpoint.strip_prefix("unix://") {
+        if host.tls.is_some() {
+            return Err(invalid("Unix sockets do not use TLS credentials"));
+        }
+        if !Path::new(path).is_absolute() {
+            return Err(invalid("Unix socket path must be absolute"));
+        }
+        return Ok(DockerEndpoint::Unix { path });
+    }
+
+    let endpoint = host
+        .endpoint
+        .parse::<Uri>()
+        .map_err(|_| invalid("expected unix://, https://, or tcp://"))?;
+    if !matches!(endpoint.scheme_str(), Some("https" | "tcp")) {
+        return Err(invalid("only HTTPS/TCP with mutual TLS is supported"));
+    }
+    let authority = endpoint
+        .authority()
+        .filter(|authority| !authority.host().is_empty() && !authority.as_str().contains('@'))
+        .cloned()
+        .ok_or_else(|| invalid("remote endpoint must include a host authority"))?;
+    if (!endpoint.path().is_empty() && endpoint.path() != "/") || endpoint.query().is_some() {
+        return Err(invalid(
+            "remote endpoint must contain only a host authority",
+        ));
+    }
+
+    let credentials = host
+        .tls
+        .as_ref()
+        .ok_or_else(|| invalid("remote endpoints require mutual TLS credentials"))?;
+    if credentials.ca_cert.as_os_str().is_empty()
+        || credentials.client_cert.as_os_str().is_empty()
+        || credentials.client_key.as_os_str().is_empty()
+    {
+        return Err(invalid("TLS certificate paths cannot be empty"));
+    }
+    Ok(DockerEndpoint::MutualTls {
+        authority,
+        credentials,
+    })
+}
+
 fn validate_socket_path(path: &str) -> Result<(), ValidationError> {
     if path.is_empty() {
         return Err(ValidationError::new("Socket path cannot be empty"));
@@ -174,30 +240,7 @@ impl Config {
                     host.id
                 )));
             }
-            if host.endpoint.is_empty() {
-                return Err(ConfigError::ValidationError(
-                    "Docker host endpoint cannot be empty".into(),
-                ));
-            }
-            if host.tls.is_some()
-                && !host.endpoint.starts_with("https://")
-                && !host.endpoint.starts_with("tcp://")
-            {
-                return Err(ConfigError::ValidationError(format!(
-                    "Docker host {} uses TLS credentials but its endpoint is not HTTPS/TCP",
-                    host.id
-                )));
-            }
-            if host.tls.is_none()
-                && (host.endpoint.starts_with("https://")
-                    || host.endpoint.starts_with("tcp://")
-                    || host.endpoint.starts_with("http://"))
-            {
-                return Err(ConfigError::ValidationError(format!(
-                    "Remote Docker host {} must use authenticated TLS",
-                    host.id
-                )));
-            }
+            parse_docker_endpoint(host)?;
             if host
                 .lan_address
                 .as_deref()

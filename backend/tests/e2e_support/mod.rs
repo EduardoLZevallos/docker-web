@@ -35,6 +35,7 @@ pub mod lifecycle;
 pub mod multi_host;
 pub mod resilience;
 pub mod shutdown;
+pub mod tls;
 pub mod topology;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);

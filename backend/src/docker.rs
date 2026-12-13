@@ -9,13 +9,16 @@ use futures_util::future::join_all;
 use thiserror::Error;
 use tokio::sync::{Mutex, OnceCell};
 
-use crate::config::{Config, DockerHostConfig};
+use crate::config::{Config, ConfigError, DockerEndpoint, parse_docker_endpoint};
 
 const ENGINE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
 pub enum DockerError {
+    /// The Docker host configuration uses an unsupported or malformed endpoint.
+    #[error(transparent)]
+    ConfigError(#[from] ConfigError),
     /// The Docker daemon is unreachable or the connection was lost.
     #[error("Failed to connect to Docker daemon: {0}")]
     ConnectionError(#[from] bollard::errors::Error),
@@ -113,20 +116,11 @@ impl DockerClient {
                 .docker_hosts
                 .iter()
                 .map(|host| {
-                    let connection =
-                        match Self::connect_host(host, config.docker_timeout_seconds, &version) {
-                            Ok(client) => EngineConnection::Ready(client),
-                            Err(bollard::errors::Error::SocketNotFoundError(_))
-                                if host.endpoint.starts_with("unix://") =>
-                            {
-                                EngineConnection::DeferredUnix {
-                                    path: host.endpoint.trim_start_matches("unix://").to_owned(),
-                                    timeout: config.docker_timeout_seconds,
-                                    client: Arc::new(OnceCell::new()),
-                                }
-                            }
-                            Err(error) => return Err(error),
-                        };
+                    let connection = Self::connect_endpoint(
+                        parse_docker_endpoint(host)?,
+                        config.docker_timeout_seconds,
+                        &version,
+                    )?;
                     Ok(EngineClient {
                         id: host.id.clone(),
                         name: host.name.clone(),
@@ -136,7 +130,7 @@ impl DockerClient {
                         named: true,
                     })
                 })
-                .collect::<Result<Vec<_>, bollard::errors::Error>>()?
+                .collect::<Result<Vec<_>, DockerError>>()?
         };
         Ok(DockerClient {
             engines,
@@ -144,28 +138,36 @@ impl DockerClient {
         })
     }
 
-    fn connect_host(
-        host: &DockerHostConfig,
+    fn connect_endpoint(
+        endpoint: DockerEndpoint<'_>,
         timeout: u64,
         version: &ClientVersion,
-    ) -> Result<Docker, bollard::errors::Error> {
-        if let Some(tls) = &host.tls {
-            Docker::connect_with_ssl(
-                &host.endpoint,
+    ) -> Result<EngineConnection, DockerError> {
+        match endpoint {
+            DockerEndpoint::MutualTls {
+                authority,
+                credentials: tls,
+            } => Ok(EngineConnection::Ready(Docker::connect_with_ssl(
+                authority.as_str(),
                 &tls.client_key,
                 &tls.client_cert,
                 &tls.ca_cert,
                 timeout,
                 version,
-            )
-        } else if host.endpoint.starts_with("unix://") {
-            Docker::connect_with_socket(
-                host.endpoint.trim_start_matches("unix://"),
-                timeout,
-                version,
-            )
-        } else {
-            Docker::connect_with_http(&host.endpoint, timeout, version)
+            )?)),
+            DockerEndpoint::Unix { path } => {
+                match Docker::connect_with_socket(path, timeout, version) {
+                    Ok(client) => Ok(EngineConnection::Ready(client)),
+                    Err(bollard::errors::Error::SocketNotFoundError(_)) => {
+                        Ok(EngineConnection::DeferredUnix {
+                            path: path.to_owned(),
+                            timeout,
+                            client: Arc::new(OnceCell::new()),
+                        })
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            }
         }
     }
 
