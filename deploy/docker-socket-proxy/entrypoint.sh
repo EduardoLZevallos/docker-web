@@ -7,6 +7,8 @@ readonly PROXY_DIR='/run/docker-api'
 readonly PROXY_SOCKET="${PROXY_DIR}/docker.sock"
 readonly RATE="${DOCKER_PROXY_RATE_PER_SECOND:-10}"
 readonly BURST="${DOCKER_PROXY_RATE_BURST:-20}"
+readonly METRICS_RATE="${DOCKER_PROXY_METRICS_RATE_PER_SECOND:-2}"
+readonly METRICS_BURST="${DOCKER_PROXY_METRICS_RATE_BURST:-1}"
 readonly CONFIG='/tmp/nginx.conf'
 
 validate_setting() {
@@ -22,9 +24,13 @@ validate_setting() {
 }
 validate_setting DOCKER_PROXY_RATE_PER_SECOND "${RATE}"
 validate_setting DOCKER_PROXY_RATE_BURST "${BURST}"
+validate_setting DOCKER_PROXY_METRICS_RATE_PER_SECOND "${METRICS_RATE}"
+validate_setting DOCKER_PROXY_METRICS_RATE_BURST "${METRICS_BURST}"
 
 sed -e "s/\${DOCKER_PROXY_RATE_PER_SECOND}/${RATE}/g" \
     -e "s/\${DOCKER_PROXY_RATE_BURST}/${BURST}/g" \
+    -e "s/\${DOCKER_PROXY_METRICS_RATE_PER_SECOND}/${METRICS_RATE}/g" \
+    -e "s/\${DOCKER_PROXY_METRICS_RATE_BURST}/${METRICS_BURST}/g" \
     /etc/nginx/nginx.conf > "${CONFIG}"
 
 if [ ! -S /var/run/docker.sock ]; then

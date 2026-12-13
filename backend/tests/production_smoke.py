@@ -128,6 +128,48 @@ def verify_proxy(inner, proxy):
     ):
         code = curl_status(inner, proxy, method, path)
         require(code == expected, f"unexpected health inspect status for {method} {path}: {code!r}")
+
+    # GIVEN a running container in the private production fixture
+    stats_path = f"/containers/{inspect_id}/stats"
+    stats_query = "stream=false&one-shot=false"
+    # WHEN the socket proxy receives the supported one-response request and alternate forms
+    for prefix in ("", "/v1.44"):
+        stats_url = f"http://localhost{prefix}{stats_path}?{stats_query}"
+        sample = json.loads(curl("--fail", "--max-time", "8", stats_url).stdout)
+        require("cpu_stats" in sample and "memory_stats" in sample,
+                "canonical stats request did not return a Docker sample")
+    # THEN only a full-ID read with the exact query is permitted
+    for method, path, expected in (
+        ("GET", stats_path, b"400"),
+        ("GET", f"{stats_path}?stream=false", b"400"),
+        ("GET", f"{stats_path}?stream=true&one-shot=false", b"400"),
+        ("GET", f"{stats_path}?stream=false&one-shot=true", b"400"),
+        ("GET", f"{stats_path}?{stats_query}&stream=false", b"400"),
+        ("GET", f"/containers/{inspect_id[:12]}/stats?{stats_query}", b"403"),
+        ("POST", f"/v1.44{stats_path}?{stats_query}", b"405"),
+    ):
+        code = curl_status(inner, proxy, method, path)
+        require(code == expected, f"unexpected stats status for {method} {path}: {code!r}")
+
+    # GIVEN a burst large enough to exhaust the dedicated stats bucket
+    parallel = [
+        "exec", proxy, "curl", "--silent", "--show-error", "--parallel",
+        "--parallel-immediate", "--parallel-max", "12", "--max-time", "8",
+        "--unix-socket", PROXY_SOCKET, "-w", "%{http_code} %{url_effective}\\n",
+    ]
+    paths = [f"{stats_path}?{stats_query}"] * 9 + ["/_ping", "/networks", "/containers/json"]
+    for path in paths:
+        parallel.extend(("-o", "/dev/null", f"http://localhost{path}"))
+    # WHEN stats and inventory requests arrive at the same time
+    responses = [line.split(maxsplit=1) for line in inner(*parallel, capture=True).stdout.splitlines()]
+    stats_codes = [code for code, url in responses if b"/stats?" in url]
+    inventory_codes = [code for code, url in responses if b"/stats?" not in url]
+    # THEN only stats requests are throttled
+    require(len(stats_codes) == 9 and set(stats_codes) == {b"200", b"429"},
+            f"stats did not use their own limiter: {stats_codes}")
+    require(inventory_codes == [b"200"] * 3,
+            f"stats saturation interfered with inventory: {inventory_codes}")
+
     for path in ("/v1.44/_ping", "/containers/json?all=true&size=false",
                  "/v1.44/containers/json?all=false&size=false", "/v1.44/networks", "/volumes", "/v1.44/volumes"):
         curl("--fail", f"http://localhost{path}")
@@ -176,7 +218,7 @@ def verify_proxy(inner, proxy):
 def curl_status(inner, proxy, method, path):
     return inner(
         "exec", proxy, "curl", "--silent", "--show-error",
-        "--unix-socket", PROXY_SOCKET, "-o", "/dev/null", "-w", "%{http_code}",
+        "--unix-socket", PROXY_SOCKET, "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}",
         "-X", method, f"http://localhost{path}", capture=True,
     ).stdout
 
@@ -467,8 +509,8 @@ def verify_inventory(inner, curl, run_id, auth=False):
     ).stdout.decode().strip()
     verify_health(curl)
     inventory = {}
+    auth_args = ("-b", "/tmp/docker-web-cookies") if auth else ()
     for endpoint in ("containers", "networks", "topology"):
-        auth_args = ("-b", "/tmp/docker-web-cookies") if auth else ()
         headers, body = response_parts(curl(*auth_args, "-D", "-", f"{WEB_URL}/api/{endpoint}"))
         require(b"cache-control: no-store" in headers, f"{endpoint} is missing no-store header")
         inventory[endpoint] = json.loads(body)
@@ -490,6 +532,21 @@ def verify_inventory(inner, curl, run_id, auth=False):
         ),
         "topology edge between the fixture container and network is missing",
     )
+
+    # GIVEN the running fixture in topology
+    metrics_url = f"{WEB_URL}/api/engines/default/containers/{container_id}/metrics"
+    # WHEN the UI-facing endpoint is called through the production web proxy
+    if auth:
+        denied = curl("-o", "/dev/null", "-w", "%{http_code}", metrics_url, check=False).stdout
+        require(denied == b"401", f"metrics were accessible without a session: {denied!r}")
+    headers, body = response_parts(curl(*auth_args, "-D", "-", metrics_url))
+    sample = json.loads(body)
+    # THEN the authenticated running-container sample came through the exact Docker stats route
+    require(b"cache-control: no-store" in headers, "metrics response is missing no-store header")
+    require(sample.get("status") == "available" and sample.get("container_id") == container_id,
+            f"metrics for the production fixture are unavailable: {sample}")
+    require(isinstance(sample.get("memory_used_bytes"), int) and sample["memory_used_bytes"] >= 0,
+            f"metrics did not include Docker-reported memory usage: {sample}")
     return container_id, network_id
 
 

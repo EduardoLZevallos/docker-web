@@ -2,6 +2,7 @@ export type {
   AlertItem,
   AlertsSnapshot,
   Container,
+  ContainerMetrics,
   ContainerNetworkEndpoint,
   ContainerPort,
   IpamConfig,

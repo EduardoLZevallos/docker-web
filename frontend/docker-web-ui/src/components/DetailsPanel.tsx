@@ -1,3 +1,6 @@
+import { useEffect, useState } from 'react';
+import { ApiError, fetchContainerMetrics } from '../services/api';
+import type { ContainerMetrics } from '../apiSchemas';
 import type { NodeSelection, Topology } from '../types';
 import { analyzeSubnetOverlaps, formatCidr } from '../utils/subnetOverlap';
 import {
@@ -15,6 +18,94 @@ import {
   textOrDash,
 } from '../utils/topology';
 import './DetailsPanel.css';
+
+const METRICS_REFRESH_MS = 5_000;
+const METRICS_STALE_TTL_MS = 30_000;
+
+interface ReceivedMetrics {
+  value: ContainerMetrics;
+  receivedAt: number;
+  expired: boolean;
+}
+
+function formatByteCount(value: number | null | undefined): string {
+  return value === null || value === undefined ? 'Unavailable' : `${new Intl.NumberFormat().format(value)} bytes`;
+}
+
+function ContainerMetricsPanel({ containerId, state, enabled }: { containerId: string; state: string | null | undefined; enabled: boolean }) {
+  const [metrics, setMetrics] = useState<ReceivedMetrics | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const running = state === 'running' && enabled;
+
+  useEffect(() => {
+    setMetrics(null);
+    setError(null);
+    if (!running) return undefined;
+
+    const controller = new AbortController();
+    let timer: number | null = null;
+    let active = true;
+    const sample = async () => {
+      try {
+        const next = await fetchContainerMetrics('default', containerId, controller.signal);
+        if (!active || controller.signal.aborted || next.container_id !== containerId) return;
+        setMetrics({ value: next, receivedAt: performance.now(), expired: false });
+        setError(null);
+      } catch (requestError) {
+        if (!active || controller.signal.aborted) return;
+        setError(requestError instanceof ApiError ? requestError.message : 'Metrics are unavailable.');
+      } finally {
+        if (active && !controller.signal.aborted) timer = window.setTimeout(() => { void sample(); }, METRICS_REFRESH_MS);
+      }
+    };
+    void sample();
+    return () => {
+      active = false;
+      controller.abort();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [containerId, running]);
+
+  useEffect(() => {
+    if (!metrics || metrics.expired || metrics.value.age_ms === null) return;
+    const expiresAt = metrics.receivedAt + METRICS_STALE_TTL_MS - metrics.value.age_ms;
+    const timer = window.setTimeout(() => {
+      setMetrics((current) => current === metrics ? { ...current, expired: true } : current);
+    }, Math.max(0, Math.ceil(expiresAt - performance.now())));
+    return () => window.clearTimeout(timer);
+  }, [metrics]);
+
+  const selectedMetrics = metrics?.value.container_id === containerId ? metrics.value : null;
+  const knownStopped = state !== null && state !== undefined && ['created', 'exited', 'dead', 'removing'].includes(state);
+  const status = !enabled ? 'unavailable' : !running ? (knownStopped ? 'stopped' : 'unavailable') : selectedMetrics?.status ?? (error ? 'unavailable' : 'loading');
+  const sampledAt = selectedMetrics?.sampled_at;
+  const sampleDate = sampledAt ? new Date(sampledAt) : null;
+  const parsedSampleTime = sampleDate && !Number.isNaN(sampleDate.getTime()) ? sampleDate : null;
+  const currentAgeMs = selectedMetrics?.age_ms === null || selectedMetrics?.age_ms === undefined || !metrics
+    ? null
+    : selectedMetrics.age_ms + Math.max(0, performance.now() - metrics.receivedAt);
+  const sampleWithinTtl = !metrics?.expired && currentAgeMs !== null && currentAgeMs < METRICS_STALE_TTL_MS;
+  const hasSample = running && (selectedMetrics?.status === 'available' || selectedMetrics?.status === 'stale');
+  let effectiveStatus = status;
+  if (hasSample && !sampleWithinTtl) effectiveStatus = 'unavailable';
+  else if (hasSample && error) effectiveStatus = 'stale';
+  const visibleMetrics = hasSample && sampleWithinTtl ? selectedMetrics : null;
+
+  return <section className="details-grid-wide container-metrics" data-testid="container-metrics" aria-labelledby="container-metrics-heading">
+    <h3 id="container-metrics-heading">Resource metrics</h3>
+    <p role="status" data-testid="container-metrics-status">{effectiveStatus === 'loading' ? 'Loading metrics…' : effectiveStatus === 'available' ? 'Available' : effectiveStatus === 'stale' ? 'Stale sample' : effectiveStatus === 'stopped' ? 'Unavailable while stopped' : !enabled ? 'Metrics paused while Docker topology is unavailable' : running ? 'Metrics are unavailable right now' : 'Metrics are collected while running only'}</p>
+    {error && running && <p className="details-note">{error}</p>}
+    {effectiveStatus === 'stale' && <p className="details-note">The last sample is shown because a fresh sample could not be collected.</p>}
+    <dl className="details-grid metrics-grid">
+      <div><dt>CPU</dt><dd data-testid="container-metrics-cpu">{visibleMetrics?.cpu_percent == null ? 'Unavailable' : `${visibleMetrics.cpu_percent.toFixed(2)}%`}</dd></div>
+      <div><dt>Memory used</dt><dd data-testid="container-metrics-memory-used">{formatByteCount(visibleMetrics?.memory_used_bytes)}</dd></div>
+      <div><dt>Memory limit</dt><dd data-testid="container-metrics-memory-limit">{formatByteCount(visibleMetrics?.memory_limit_bytes)}</dd></div>
+      <div><dt>Network received</dt><dd data-testid="container-metrics-network-rx">{formatByteCount(visibleMetrics?.network_rx_bytes)}</dd></div>
+      <div><dt>Network sent</dt><dd data-testid="container-metrics-network-tx">{formatByteCount(visibleMetrics?.network_tx_bytes)}</dd></div>
+      <div><dt>Sampled</dt><dd>{parsedSampleTime && visibleMetrics ? <time dateTime={parsedSampleTime.toISOString()} data-testid="container-metrics-sampled-at">{parsedSampleTime.toLocaleString()} ({Math.floor((currentAgeMs ?? 0) / 1000)} seconds old)</time> : <span data-testid="container-metrics-sampled-at">Unavailable</span>}</dd></div>
+    </dl>
+  </section>;
+}
 
 function configuredNamespaceParent(
   topology: Topology,
@@ -49,10 +140,11 @@ interface DetailsPanelProps {
   visibleContainerIds: Set<string>;
   selection: NodeSelection | null;
   projectName: string | null;
+  metricsEnabled: boolean;
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, visibleContainerIds, selection, projectName, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, visibleContainerIds, selection, projectName, metricsEnabled, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'planned-service') {
@@ -334,6 +426,7 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
             </p>
           </div>
         </dl>
+        <ContainerMetricsPanel key={`${container.id}:${container.state === 'running'}:${metricsEnabled}`} containerId={container.id} state={container.state} enabled={metricsEnabled} />
       </section>
     );
   }
