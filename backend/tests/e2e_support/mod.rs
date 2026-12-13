@@ -100,6 +100,7 @@ impl StartupFault {
 pub struct HarnessOverrides {
     config: Vec<(String, String)>,
     engine_count: usize,
+    missing_second_socket_at_startup: bool,
 }
 
 impl HarnessOverrides {
@@ -121,6 +122,13 @@ impl HarnessOverrides {
     /// Starts the requested number of isolated Testcontainers Docker engines.
     pub fn with_engine_count(mut self, count: usize) -> Self {
         self.engine_count = count.clamp(1, 3);
+        self
+    }
+
+    /// Configures the second named engine to use a socket alias created after backend startup.
+    pub fn with_missing_second_socket_at_startup(mut self) -> Self {
+        self.engine_count = 2;
+        self.missing_second_socket_at_startup = true;
         self
     }
 }
@@ -397,7 +405,14 @@ impl E2eHarness {
         if overrides.engine_count >= 2 {
             let mut hosts = vec![
                 "- id: alpha\n  name: Alpha\n  endpoint: unix:///e2e/docker.sock".to_owned(),
-                "- id: beta\n  name: Beta\n  endpoint: unix:///e2e/docker-second.sock\n  lan_address: 192.0.2.11\n  lan_subnets: [192.0.2.0/24]".to_owned(),
+                format!(
+                    "- id: beta\n  name: Beta\n  endpoint: unix:///e2e/{}\n  lan_address: 192.0.2.11\n  lan_subnets: [192.0.2.0/24]",
+                    if overrides.missing_second_socket_at_startup {
+                        "docker-late.sock"
+                    } else {
+                        "docker-second.sock"
+                    }
+                ),
             ];
             if overrides.engine_count >= 3 {
                 hosts.push("- id: gamma\n  name: Gamma\n  endpoint: unix:///e2e/docker-third.sock\n  lan_address: 192.0.2.12\n  lan_subnets: [192.0.2.0/24]".to_owned());
@@ -629,6 +644,17 @@ impl E2eHarness {
         self.second_docker
             .as_ref()
             .map(|_| self.socket_dir.path().join("docker-second.sock"))
+    }
+
+    /// Creates the delayed alias for the second isolated Docker Engine socket.
+    pub fn make_second_socket_available(&self) {
+        use std::os::unix::fs::symlink;
+
+        symlink(
+            "docker-second.sock",
+            self.socket_dir.path().join("docker-late.sock"),
+        )
+        .expect("create delayed alias for isolated second Docker socket");
     }
 
     /// Exact outer Docker container ID owned by this harness's private DinD fixture.

@@ -218,3 +218,68 @@ async fn given_three_engines_with_duplicate_names_when_one_goes_offline_then_oth
     })
     .await;
 }
+
+#[tokio::test]
+async fn given_named_engine_socket_missing_at_startup_when_socket_appears_then_engine_recovers_without_restart()
+ {
+    // GIVEN two isolated engines, with beta's configured socket alias absent during backend startup.
+    E2eHarness::run_with_overrides(
+        HarnessOverrides::new().with_missing_second_socket_at_startup(),
+        |h| {
+            Box::pin(async move {
+                seed_engine(&h.docker, "alpha").await;
+                seed_engine(
+                    h.second_docker.as_ref().expect("second engine fixture"),
+                    "beta",
+                )
+                .await;
+                let backend_identity = h.backend_identity().await;
+
+                // WHEN topology is fetched before beta's socket alias exists.
+                let initial = topology(h).await;
+                assert_eq!(initial["containers"].as_array().unwrap().len(), 1);
+                assert_eq!(initial["containers"][0]["host_id"], "alpha");
+                assert_eq!(initial["hosts"].as_array().unwrap().len(), 2);
+                assert_eq!(initial["hosts"][0]["online"], true);
+                assert_eq!(initial["hosts"][1]["id"], "beta");
+                assert_eq!(initial["hosts"][1]["online"], false);
+
+                // WHEN beta's socket alias is created after startup.
+                h.make_second_socket_available();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let recovered = topology(h).await;
+                    if recovered["hosts"].as_array().is_some_and(|hosts| {
+                        hosts
+                            .iter()
+                            .any(|host| host["id"] == "beta" && host["online"] == true)
+                    }) && recovered["containers"]
+                        .as_array()
+                        .is_some_and(|containers| {
+                            containers
+                                .iter()
+                                .any(|container| container["host_id"] == "beta")
+                        })
+                    {
+                        // THEN beta returns while alpha and the backend process remain healthy.
+                        assert!(
+                            recovered["containers"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|container| container["host_id"] == "alpha")
+                        );
+                        assert_eq!(h.backend_identity().await, backend_identity);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "beta did not recover: {recovered}"
+                    );
+                    sleep(Duration::from_millis(300)).await;
+                }
+            })
+        },
+    )
+    .await;
+}

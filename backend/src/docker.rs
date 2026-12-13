@@ -6,6 +6,7 @@ use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOption
 use bollard::{ClientVersion, Docker};
 use futures_util::future::join_all;
 use thiserror::Error;
+use tokio::sync::OnceCell;
 
 use crate::config::{Config, DockerHostConfig};
 
@@ -31,12 +32,47 @@ pub struct DockerClient {
 }
 
 #[derive(Clone)]
+enum EngineConnection {
+    Ready(Docker),
+    DeferredUnix {
+        path: String,
+        timeout: u64,
+        client: Arc<OnceCell<Docker>>,
+    },
+}
+
+#[derive(Clone)]
 struct EngineClient {
     id: String,
     name: String,
     lan_address: Option<String>,
     lan_subnets: Vec<String>,
-    client: Docker,
+    connection: EngineConnection,
+}
+
+impl EngineClient {
+    async fn client(&self) -> Result<Docker, bollard::errors::Error> {
+        match &self.connection {
+            EngineConnection::Ready(client) => Ok(client.clone()),
+            EngineConnection::DeferredUnix {
+                path,
+                timeout,
+                client,
+            } => client
+                .get_or_try_init(|| async {
+                    Docker::connect_with_socket(path, *timeout, &docker_api_version())
+                })
+                .await
+                .cloned(),
+        }
+    }
+}
+
+fn docker_api_version() -> ClientVersion {
+    ClientVersion {
+        major_version: 1,
+        minor_version: 44,
+    }
 }
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
@@ -57,34 +93,44 @@ impl DockerClient {
     /// Create a new Docker client connected to the socket path from `config`.
     pub fn new(config: &Config) -> Result<Self, DockerError> {
         // API 1.44 is supported by both the Docker 26 fixture and Docker 29.
-        let version = ClientVersion {
-            major_version: 1,
-            minor_version: 44,
-        };
+        let version = docker_api_version();
         let engines = if config.docker_hosts.is_empty() {
             vec![EngineClient {
                 id: "local".into(),
                 name: "Local Docker Engine".into(),
                 lan_address: None,
                 lan_subnets: Vec::new(),
-                client: Docker::connect_with_socket(
+                connection: EngineConnection::Ready(Docker::connect_with_socket(
                     &config.docker_socket_path,
                     config.docker_timeout_seconds,
                     &version,
-                )?,
+                )?),
             }]
         } else {
             config
                 .docker_hosts
                 .iter()
                 .map(|host| {
-                    let client = Self::connect_host(host, config.docker_timeout_seconds, &version)?;
+                    let connection =
+                        match Self::connect_host(host, config.docker_timeout_seconds, &version) {
+                            Ok(client) => EngineConnection::Ready(client),
+                            Err(bollard::errors::Error::SocketNotFoundError(_))
+                                if host.endpoint.starts_with("unix://") =>
+                            {
+                                EngineConnection::DeferredUnix {
+                                    path: host.endpoint.trim_start_matches("unix://").to_owned(),
+                                    timeout: config.docker_timeout_seconds,
+                                    client: Arc::new(OnceCell::new()),
+                                }
+                            }
+                            Err(error) => return Err(error),
+                        };
                     Ok(EngineClient {
                         id: host.id.clone(),
                         name: host.name.clone(),
                         lan_address: host.lan_address.clone(),
                         lan_subnets: host.lan_subnets.clone(),
-                        client,
+                        connection,
                     })
                 })
                 .collect::<Result<Vec<_>, bollard::errors::Error>>()?
@@ -124,7 +170,10 @@ impl DockerClient {
     /// Ping the Docker daemon to verify connectivity.
     pub async fn ping(&self) -> Result<(), DockerError> {
         let statuses = join_all(self.engines.iter().map(|engine| async move {
-            tokio::time::timeout(ENGINE_REFRESH_TIMEOUT, engine.client.ping()).await
+            match engine.client().await {
+                Ok(client) => tokio::time::timeout(ENGINE_REFRESH_TIMEOUT, client.ping()).await,
+                Err(error) => return Ok(Err(error)),
+            }
         }))
         .await;
         let mut failure = DockerError::NoEnginesReachable;
@@ -148,11 +197,16 @@ impl DockerClient {
             async move {
                 (
                     engine,
-                    tokio::time::timeout(
-                        ENGINE_REFRESH_TIMEOUT,
-                        engine.client.list_containers(options),
-                    )
-                    .await,
+                    match engine.client().await {
+                        Ok(client) => {
+                            tokio::time::timeout(
+                                ENGINE_REFRESH_TIMEOUT,
+                                client.list_containers(options),
+                            )
+                            .await
+                        }
+                        Err(error) => Ok(Err(error)),
+                    },
                 )
             }
         }))
@@ -289,11 +343,16 @@ impl DockerClient {
             async move {
                 (
                     engine,
-                    tokio::time::timeout(
-                        ENGINE_REFRESH_TIMEOUT,
-                        engine.client.list_networks(options),
-                    )
-                    .await,
+                    match engine.client().await {
+                        Ok(client) => {
+                            tokio::time::timeout(
+                                ENGINE_REFRESH_TIMEOUT,
+                                client.list_networks(options),
+                            )
+                            .await
+                        }
+                        Err(error) => Ok(Err(error)),
+                    },
                 )
             }
         }))
