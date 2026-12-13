@@ -33,6 +33,10 @@ export interface GraphEdgeSnapshot {
   label: string;
   lineStyle: string;
   targetArrowShape: string;
+  renderedSourceEndpoint: { x: number; y: number };
+  renderedTargetEndpoint: { x: number; y: number };
+  renderedBendPoints: Array<{ x: number; y: number }>;
+  renderedLabelBounds: { x1: number; y1: number; x2: number; y2: number };
 }
 
 export interface GraphSnapshot {

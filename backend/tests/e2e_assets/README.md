@@ -135,9 +135,12 @@ were not executed.
 Each test starts one privileged DinD container (`docker:26.1.4-dind`) and one
 sibling backend container on the outer daemon. Both are named with
 `docker-web-e2e-*` and owned by the test. The inner daemon uses a fresh labeled
-named volume for `/var/lib/docker`; the runner and backend share only a private
-bind-mounted Unix-socket directory (`/e2e/docker.sock`). No Docker TCP listener
-is exposed. The backend image is built once per suite invocation from
+named volume for `/var/lib/docker`; the host test process and backend share only
+a bind-mounted Unix-socket directory (`/e2e/docker.sock`) created with `0700`
+permissions. The daemon socket is chowned to the host test user and kept at
+`0600`, the backend container runs as that user instead of root, and startup
+fails if either path is reachable by group or other users. No Docker TCP
+listener is exposed. The backend image is built once per suite invocation from
 [`Dockerfile`](Dockerfile) against the current production source and receives
 [`config.yaml`](config.yaml) at `/app/config/config.yaml`; tests use real HTTP
 against that binary. Inner fixture containers and networks carry a run-ID label.
@@ -177,7 +180,10 @@ volume are gone. Cleanup errors fail the test. A startup guard removes owned
 containers and the data volume even when Testcontainers panics before a harness
 exists. The shared backend image is built once by the suite runner and explicitly
 removed and verified after the test process exits, so scenarios reuse it without
-leaving an image behind.
+leaving an image behind. Outer containers and the data volume also carry a
+suite-ID label, and the runner reaps any suite-labeled containers and volumes
+after the test process exits, so an interrupted test binary does not leave
+privileged fixtures behind.
 
 The config integration target covers YAML validation and legacy-key
 compatibility. HTTP contracts and Docker-backed checks run through this isolated

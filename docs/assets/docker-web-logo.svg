@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-labelledby="title">
+  <title id="title">Blue spiderweb</title>
+  <g fill="none" stroke="#2496ed" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M24 3v42M3 24h42M9 9l30 30m0-30L9 39"/>
+    <path d="M24 5Q29 10 37 11Q38 19 43 24Q38 29 37 37Q29 38 24 43Q19 38 11 37Q10 29 5 24Q10 19 11 11Q19 10 24 5Z"/>
+    <path d="M24 12Q27 15 32 16Q33 21 36 24Q33 27 32 32Q27 33 24 36Q21 33 16 32Q15 27 12 24Q15 21 16 16Q21 15 24 12Z"/>
+    <path d="M24 18Q26 20 28 20Q28 22 30 24Q28 26 28 28Q26 28 24 30Q22 28 20 28Q20 26 18 24Q20 22 20 20Q22 20 24 18Z"/>
+  </g>
+</svg>

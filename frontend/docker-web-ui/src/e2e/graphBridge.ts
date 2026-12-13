@@ -34,6 +34,10 @@ export interface GraphBridgeEdgeSnapshot {
   label: string;
   lineStyle: string;
   targetArrowShape: string;
+  renderedSourceEndpoint: { x: number; y: number };
+  renderedTargetEndpoint: { x: number; y: number };
+  renderedBendPoints: Array<{ x: number; y: number }>;
+  renderedLabelBounds: Bounds;
 }
 
 export interface GraphBridgeSnapshot {
@@ -130,6 +134,17 @@ function snapshotGraph(
       label: edge.style('label'),
       lineStyle: edge.style('line-style'),
       targetArrowShape: edge.style('target-arrow-shape'),
+      renderedSourceEndpoint: { ...edge.renderedSourceEndpoint() },
+      renderedTargetEndpoint: { ...edge.renderedTargetEndpoint() },
+      renderedBendPoints: edge.style('curve-style') === 'segments'
+        ? edge.renderedSegmentPoints().map(({ x, y }) => ({ x, y }))
+        : [],
+      renderedLabelBounds: readBounds(edge.renderedBoundingBox({
+        includeEdges: false,
+        includeLabels: true,
+        includeOverlays: false,
+        includeUnderlays: false,
+      })),
     }),
   );
 

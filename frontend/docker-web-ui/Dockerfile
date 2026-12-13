@@ -19,10 +19,11 @@ FROM cgr.dev/chainguard/wolfi-base:latest@sha256:cc7d4006ee760d035bbfb8475cabbed
 RUN apk add --no-cache nginx wget
 
 COPY deploy/web/nginx.conf /etc/nginx/nginx.conf
+COPY --chmod=755 deploy/web/entrypoint.sh /usr/local/bin/docker-web-entrypoint
 COPY --from=builder /app/dist /usr/share/nginx/html
 COPY LICENSE /usr/share/licenses/docker-web/LICENSE
 
 USER 65532:65532
 EXPOSE 8080
-ENTRYPOINT ["/usr/bin/nginx", "-e", "stderr", "-g", "daemon off;"]
+ENTRYPOINT ["/usr/local/bin/docker-web-entrypoint"]
 CMD []

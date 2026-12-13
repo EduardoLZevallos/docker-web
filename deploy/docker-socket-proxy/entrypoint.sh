@@ -5,6 +5,27 @@ set -eu
 
 readonly PROXY_DIR='/run/docker-api'
 readonly PROXY_SOCKET="${PROXY_DIR}/docker.sock"
+readonly RATE="${DOCKER_PROXY_RATE_PER_SECOND:-10}"
+readonly BURST="${DOCKER_PROXY_RATE_BURST:-20}"
+readonly CONFIG='/tmp/nginx.conf'
+
+validate_setting() {
+  setting="$1"
+  value="$2"
+  case "$value" in
+    ''|*[!0-9]*) echo "docker-socket-proxy: ${setting} must be a positive integer of up to four digits" >&2; exit 1 ;;
+  esac
+  if [ "${#value}" -gt 4 ] || [ "$value" -eq 0 ]; then
+    echo "docker-socket-proxy: ${setting} must be a positive integer of up to four digits" >&2
+    exit 1
+  fi
+}
+validate_setting DOCKER_PROXY_RATE_PER_SECOND "${RATE}"
+validate_setting DOCKER_PROXY_RATE_BURST "${BURST}"
+
+sed -e "s/\${DOCKER_PROXY_RATE_PER_SECOND}/${RATE}/g" \
+    -e "s/\${DOCKER_PROXY_RATE_BURST}/${BURST}/g" \
+    /etc/nginx/nginx.conf > "${CONFIG}"
 
 if [ ! -S /var/run/docker.sock ]; then
   echo 'docker-socket-proxy: /var/run/docker.sock is not a socket' >&2
@@ -22,7 +43,7 @@ fi
 chmod 0710 "${PROXY_DIR}"
 
 umask 007
-/usr/bin/nginx -e stderr -g 'daemon off;' &
+/usr/bin/nginx -c "${CONFIG}" -e stderr -g 'daemon off;' &
 nginx_pid=$!
 
 trap 'kill -TERM "$nginx_pid" 2>/dev/null || true' TERM INT
