@@ -297,7 +297,7 @@ async fn wait_for_converged_topology(
 ) {
     let deadline = Instant::now() + LIMIT;
     loop {
-        let (status, body) = h.get("/api/topology").await;
+        let (status, body) = fixtures::get_primary(h, "/api/topology").await;
         assert_eq!(
             status,
             reqwest::StatusCode::OK,
@@ -435,11 +435,12 @@ async fn given_concurrent_readers_when_bounded_topology_mutations_run_then_snaps
                             reqwest::StatusCode::OK,
                             "ordinary mutations must keep discovery available"
                         );
-                        let body: Value = response.json().await.unwrap_or_else(|error| {
+                        let mut body: Value = response.json().await.unwrap_or_else(|error| {
                             panic!(
                                 "concurrent reader {reader_index} received invalid JSON: {error}"
                             )
                         });
+                        fixtures::project_primary_topology(&mut body);
                         validate_reader_topology(&body, &known);
                         drop(read_guard);
                         stats.attempts += 1;

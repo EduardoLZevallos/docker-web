@@ -323,7 +323,8 @@ async fn given_running_container_when_stopped_started_restarted_and_removed_then
                 for _ in 0..5 {
                     let response = http.get(&url).send().await.unwrap();
                     assert_eq!(response.status(), reqwest::StatusCode::OK);
-                    let body: Value = response.json().await.unwrap();
+                    let mut body: Value = response.json().await.unwrap();
+                    fixtures::project_primary_topology(&mut body);
                     let snapshot = TopologySnapshot::from_value(&body);
                     snapshot.assert_unique_and_referential();
                     observations += 1;

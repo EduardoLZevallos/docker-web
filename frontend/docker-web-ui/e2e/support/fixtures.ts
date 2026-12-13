@@ -2,8 +2,11 @@ import { randomBytes } from 'node:crypto';
 import type { E2EEnvironment } from './env';
 import {
   dockerLines,
+  dockerLinesOnHost,
+  dockerIdForHost,
   innerDocker,
   innerDockerJson,
+  innerDockerJsonOnHost,
   sleep,
 } from './docker';
 
@@ -320,6 +323,11 @@ export function expectedAttachments(
   container: ExpectedContainer,
   networks: ExpectedNetwork[] = [],
 ): ExpectedAttachment[] {
+  const hostId = container.id.split(':', 1)[0];
+  const scopedNetworkId = (id: string): string =>
+    hostId === 'alpha' || hostId === 'beta' || hostId === 'gamma'
+      ? `${hostId}:${id}`
+      : id;
   const networkIdsByName = new Map(
     networks.map((network) => [network.name, network.id]),
   );
@@ -328,7 +336,9 @@ export function expectedAttachments(
       const inspectedId = settings.NetworkID?.trim() ?? '';
       return {
         name,
-        networkId: inspectedId || networkIdsByName.get(name) || null,
+        networkId: inspectedId
+          ? scopedNetworkId(inspectedId)
+          : networkIdsByName.get(name) || null,
         ipv4Address: settings.IPAddress ?? '',
         ipv6Address: settings.GlobalIPv6Address ?? '',
         legacyIpAddress: settings.IPAddress ?? '',
@@ -456,19 +466,24 @@ export function filterExpectedTopology(
   };
 }
 
-export function inspectDockerTopology(
+function inspectDockerHostTopology(
   env: E2EEnvironment,
+  hostId: 'alpha' | 'beta',
 ): ExpectedTopology {
-  const containerIds = dockerLines(env, ['ps', '--all', '--quiet', '--no-trunc']);
-  const networkIds = dockerLines(env, ['network', 'ls', '--quiet']);
+  const readLines = (args: string[]) =>
+    dockerLinesOnHost(env, hostId, args);
+  const readJson = <T>(args: string[]) =>
+    innerDockerJsonOnHost<T>(env, hostId, args);
+  const containerIds = readLines(['ps', '--all', '--quiet', '--no-trunc']);
+  const networkIds = readLines(['network', 'ls', '--quiet']);
 
   const containerInspections =
     containerIds.length > 0
-      ? innerDockerJson<ContainerInspect[]>(env, ['inspect', ...containerIds])
+      ? readJson<ContainerInspect[]>(['inspect', ...containerIds])
       : [];
   const networkInspections =
     networkIds.length > 0
-      ? innerDockerJson<NetworkInspect[]>(env, [
+      ? readJson<NetworkInspect[]>([
           'network',
           'inspect',
           ...networkIds,
@@ -477,7 +492,7 @@ export function inspectDockerTopology(
 
   const statuses = new Map<string, string>();
   if (containerIds.length > 0) {
-    for (const line of dockerLines(env, [
+    for (const line of readLines([
       'ps',
       '--all',
       '--no-trunc',
@@ -493,14 +508,14 @@ export function inspectDockerTopology(
 
   const containers: ExpectedContainer[] = containerInspections.map(
     (inspect) => ({
-      id: inspect.Id,
+      id: dockerIdForHost(env, inspect.Id, hostId),
       name: inspect.Name.replace(/^\/+/, ''),
       status: statuses.get(inspect.Id) ?? '',
       inspect,
     }),
   );
   const networks: ExpectedNetwork[] = networkInspections.map((inspect) => ({
-    id: inspect.Id,
+    id: dockerIdForHost(env, inspect.Id, hostId),
     name: inspect.Name,
     inspect,
   }));
@@ -518,7 +533,7 @@ export function inspectDockerTopology(
     }
     const networkMode = container.inspect.HostConfig?.NetworkMode;
     if (networkMode?.startsWith('container:')) {
-      const parentId = networkMode.slice('container:'.length);
+      const parentId = dockerIdForHost(env, networkMode.slice('container:'.length), hostId);
       if (parentId && parentId !== container.id && containers.some((candidate) => candidate.id === parentId)) {
         edgePairs.push({ containerId: container.id, networkId: parentId, kind: 'namespace_share' });
       }
@@ -540,6 +555,25 @@ export function inspectDockerTopology(
     }
   }
 
+  return {
+    containers,
+    networks,
+    edgePairs,
+    nodes: sortedNodes(containers, networks),
+    edges: sortedEdges(edgePairs),
+  };
+}
+
+export function inspectDockerTopology(env: E2EEnvironment): ExpectedTopology {
+  const hosts: Array<'alpha' | 'beta'> = env.secondDockerHost
+    ? ['alpha', 'beta']
+    : ['alpha'];
+  const topologies = hosts.map((hostId) =>
+    inspectDockerHostTopology(env, hostId),
+  );
+  const containers = topologies.flatMap((topology) => topology.containers);
+  const networks = topologies.flatMap((topology) => topology.networks);
+  const edgePairs = topologies.flatMap((topology) => topology.edgePairs);
   return {
     containers,
     networks,
@@ -636,7 +670,7 @@ export class DockerFixture {
     }
     args.push(name);
 
-    const id = innerDocker(this.env, args);
+    const id = dockerIdForHost(this.env, innerDocker(this.env, args));
     const network = { id, name };
     this.networks.push(network);
     return network;
@@ -688,7 +722,7 @@ export class DockerFixture {
       ...(options.command ?? ['sh', '-c', 'sleep 3600']),
     );
 
-    const id = innerDocker(this.env, args);
+    const id = dockerIdForHost(this.env, innerDocker(this.env, args));
     const container = { id, name };
     this.containers.push(container);
 

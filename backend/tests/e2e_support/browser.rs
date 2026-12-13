@@ -188,6 +188,14 @@ async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str
         .env("E2E_DIND_ID", h.dind_container_id())
         .env("E2E_BACKEND_ID", h.backend_container_id())
         .env("E2E_RUN_LABEL", RUN_LABEL)
+        .env(
+            "E2E_HOST_MODE",
+            if h.second_inner_socket_path().is_some() {
+                "multi"
+            } else {
+                "single"
+            },
+        )
         .env("E2E_FRONTEND_THEME", theme)
         .env("E2E_PREVIEW_PID_FILE", &preview_pid_file)
         .env("VITE_E2E", "true")
@@ -200,6 +208,11 @@ async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str
         command.env("E2E_OUTER_DOCKER_HOST", host);
     } else {
         command.env_remove("E2E_OUTER_DOCKER_HOST");
+    }
+    if let Some(socket) = h.second_inner_socket_path() {
+        command.env("E2E_SECOND_DOCKER_SOCKET", socket);
+    } else {
+        command.env_remove("E2E_SECOND_DOCKER_SOCKET");
     }
     #[cfg(unix)]
     command.process_group(0);

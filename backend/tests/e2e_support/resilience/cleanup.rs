@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     future::Future,
     panic::AssertUnwindSafe,
     pin::Pin,
@@ -12,7 +12,9 @@ use bollard::{
 };
 use futures_util::FutureExt;
 
-use super::super::{BACKEND_STARTUP_FAILURE_CATEGORY, CleanupProof, E2eHarness, StartupFault};
+use super::super::{
+    BACKEND_STARTUP_FAILURE_CATEGORY, CleanupProof, E2eHarness, StartupFault, suite_labels,
+};
 
 const OWNED_PREFIX: &str = "docker-web-e2e";
 const SUITE_IMAGE_PREFIX: &str = "docker-web-e2e:suite-";
@@ -25,9 +27,16 @@ struct OuterResources {
 }
 
 async fn outer_resources(outer: &Docker) -> OuterResources {
+    // The browser and backend runners can share Docker. Check the resources
+    // owned by this suite so another isolated runner cannot change the result.
+    let filters = suite_labels()
+        .into_iter()
+        .map(|(key, value)| ("label".to_owned(), vec![format!("{key}={value}")]))
+        .collect::<HashMap<_, _>>();
     let containers = outer
         .list_containers(Some(ListContainersOptions::<String> {
             all: true,
+            filters: filters.clone(),
             ..Default::default()
         }))
         .await
@@ -46,7 +55,7 @@ async fn outer_resources(outer: &Docker) -> OuterResources {
         .filter(|tag| tag.starts_with(OWNED_PREFIX) && !tag.starts_with(SUITE_IMAGE_PREFIX))
         .collect();
     let volumes = outer
-        .list_volumes(Some(ListVolumesOptions::<String>::default()))
+        .list_volumes(Some(ListVolumesOptions { filters }))
         .await
         .expect("list outer volumes")
         .volumes

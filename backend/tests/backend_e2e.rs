@@ -44,6 +44,20 @@ async fn backend_serves_http_against_an_isolated_docker_engine() {
             assert!(topology["containers"].is_array());
             assert!(topology["networks"].is_array());
             assert!(topology["edges"].is_array());
+            let hosts = topology["hosts"].as_array().expect("hosts array");
+            let expected_hosts: &[&str] = if h.second_docker.is_some() {
+                &["alpha", "beta"]
+            } else {
+                &["local"]
+            };
+            assert_eq!(hosts.len(), expected_hosts.len());
+            for id in expected_hosts {
+                assert!(
+                    hosts
+                        .iter()
+                        .any(|host| host["id"] == *id && host["online"] == true)
+                );
+            }
 
             let response_json: Value = topology;
             assert!(response_json["timestamp"].as_str().is_some());

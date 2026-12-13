@@ -85,6 +85,8 @@ a small number of realistic E2E tests over a large suite of isolated unit tests.
   tests, Python script tests, frontend type checking, unit tests and production
   build, mocked browser tests, isolated backend and real-browser E2E in both
   host modes, production smoke, and the secret scan.
+- Set `DOCKER_WEB_E2E_HOST_MODE=both` when running the isolated backend and
+  real-browser E2E scripts to match CI.
 - Fix failures and rerun the affected checks. If a required check needs a runner
   or platform unavailable locally, report it as pending and verify it in GitHub
   Actions once the branch is submitted. Confirm that `CI required` passes for

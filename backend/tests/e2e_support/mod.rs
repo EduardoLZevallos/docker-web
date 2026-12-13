@@ -104,7 +104,13 @@ pub struct HarnessOverrides {
 
 impl HarnessOverrides {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            engine_count: match std::env::var("DOCKER_WEB_E2E_HOST_MODE").as_deref() {
+                Ok("multi") => 2,
+                _ => 1,
+            },
+            ..Self::default()
+        }
     }
 
     pub fn config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -396,13 +402,11 @@ impl E2eHarness {
             if overrides.engine_count >= 3 {
                 hosts.push("- id: gamma\n  name: Gamma\n  endpoint: unix:///e2e/docker-third.sock\n  lan_address: 192.0.2.12\n  lan_subnets: [192.0.2.0/24]".to_owned());
             }
-            apply_config_overrides(
-                &config_path,
-                &HarnessOverrides {
-                    config: vec![("docker_hosts".into(), hosts.join("\n"))],
-                    engine_count: overrides.engine_count,
-                },
-            )?;
+            let mut config = overrides.clone();
+            config
+                .config
+                .push(("docker_hosts".into(), hosts.join("\n")));
+            apply_config_overrides(&config_path, &config)?;
         }
 
         let mut harness = Self {
@@ -618,6 +622,13 @@ impl E2eHarness {
 
     pub fn inner_socket_path(&self) -> PathBuf {
         self.socket_dir.path().join("docker.sock")
+    }
+
+    /// Path to the second private DinD socket when the harness has a second engine.
+    pub fn second_inner_socket_path(&self) -> Option<PathBuf> {
+        self.second_docker
+            .as_ref()
+            .map(|_| self.socket_dir.path().join("docker-second.sock"))
     }
 
     /// Exact outer Docker container ID owned by this harness's private DinD fixture.

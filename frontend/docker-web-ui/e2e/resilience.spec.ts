@@ -95,6 +95,7 @@ test.describe('real Docker outage and recovery', () => {
     docker,
     e2eEnvironment,
   }) => {
+    test.skip(e2eEnvironment.secondDockerHost !== null, 'requires the only configured Docker host to be unavailable');
     test.setTimeout(120_000);
 
     const network = await docker.createNetwork('initial-outage');
@@ -293,6 +294,7 @@ test.describe('real Docker outage and recovery', () => {
     docker,
     e2eEnvironment,
   }) => {
+    test.skip(e2eEnvironment.secondDockerHost !== null, 'requires the only configured Docker host to be unavailable');
     test.setTimeout(120_000);
 
     const network = await docker.createNetwork('outage');
