@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { Container, Network, NodeSelection, Topology } from "../types";
+import type { Container, HostListener, Network, NodeSelection, Topology } from "../types";
 import {
   formatHostAddress,
   containerHealthLabel,
@@ -26,6 +26,8 @@ type SortDirection = "ascending" | "descending";
 interface TopologyTableProps {
   containers: Container[];
   exposures: Topology['exposures'];
+  hostListeners: HostListener[];
+  hostListenerSources: Topology['host_listener_sources'];
   networks: Network[];
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection) => void;
@@ -107,6 +109,8 @@ function sortInventory<T>(
 function TopologyTable({
   containers,
   exposures,
+  hostListeners,
+  hostListenerSources,
   networks,
   selection,
   onSelect,
@@ -263,6 +267,7 @@ function TopologyTable({
               {header("addresses", "IP addresses", "container")}
               {header("ports", "Published bindings", "container")}
               <th scope="col">Exposure</th>
+              <th scope="col">Host listeners</th>
             </tr>
           </thead>
           <tbody>
@@ -329,6 +334,7 @@ function TopologyTable({
                 <td data-testid={`table-exposure-${container.id}`}>
                   {([...new Set(exposures.filter((row) => row.container_id === container.id).map((row) => row.classification))]).join(', ') || 'No exposure rows'}
                 </td>
+                <td data-testid={`table-host-listeners-${container.id}`}>{container.network_mode === 'host' ? hostListeners.filter((listener) => listener.container_id === container.id).map((listener) => `${listener.provenance} · ${listener.address ?? 'bind unknown'}:${listener.port}/${listener.protocol} · ${listener.socket_state ?? listener.attribution}`).join('; ') || hostListenerSources.map((source) => `${source.engine_id}: ${source.state}`).join('; ') || 'No listener rows' : 'Host networking not configured'}</td>
               </tr>
             ))}
           </tbody>

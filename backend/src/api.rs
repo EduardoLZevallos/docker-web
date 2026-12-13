@@ -105,6 +105,7 @@ pub async fn topology_events(
 
 static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 static PROXY_ROUTE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static HOST_LISTENER_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct Edge {
@@ -626,6 +627,199 @@ pub async fn get_network_topology(
             let exposures =
                 exposure_rows(&containers, &proxy_routes, &config.exposure_lan_networks);
 
+            let mut host_listener_sources = Vec::new();
+            let mut host_listeners = Vec::new();
+            for source in &config.host_listener_sources {
+                let listener_permit = HOST_LISTENER_LOADER_PERMITS
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                    .clone()
+                    .try_acquire_owned();
+                let Ok(permit) = listener_permit else {
+                    host_listener_sources.push(crate::host_listeners::ListenerSourceStatus {
+                        engine_id: source.engine_id.clone(),
+                        state: "unavailable",
+                        provenance: "observer",
+                        sampled_at: None,
+                    });
+                    continue;
+                };
+                let path = source.path.clone();
+                let engine_id = source.engine_id.clone();
+                let collected = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::host_listeners::collect(std::path::Path::new(&path), &engine_id)
+                    }),
+                )
+                .await;
+                match collected {
+                    Ok(Ok((mut status, mut listeners))) => {
+                        for listener in &mut listeners {
+                            let Some(id) = listener.container_id.as_deref() else {
+                                continue;
+                            };
+                            let container = containers.iter().find(|container| {
+                                container.id == id
+                                    && container.network_mode.as_deref() == Some("host")
+                                    && matches!(
+                                        container.state.as_deref(),
+                                        Some("running" | "paused")
+                                    )
+                            });
+                            let inspected = docker_client.inspected_started_at(id).await;
+                            let correlated = container.is_some_and(|_| {
+                                let Some(sampled_started) =
+                                    listener.observed_container_started_at.as_deref()
+                                else {
+                                    return false;
+                                };
+                                let (Some(expected), Some(actual)) = (
+                                    time::OffsetDateTime::parse(
+                                        sampled_started,
+                                        &time::format_description::well_known::Rfc3339,
+                                    )
+                                    .ok(),
+                                    inspected.as_deref().and_then(|value| {
+                                        time::OffsetDateTime::parse(
+                                            value,
+                                            &time::format_description::well_known::Rfc3339,
+                                        )
+                                        .ok()
+                                    }),
+                                ) else {
+                                    return false;
+                                };
+                                expected == actual
+                            });
+                            if correlated {
+                                listener.attribution = "attributed";
+                                listener.container_name =
+                                    container.map(|container| container.name.clone());
+                            } else {
+                                listener.container_id = None;
+                                listener.container_name = None;
+                            }
+                        }
+                        if listeners
+                            .iter()
+                            .any(|listener| listener.attribution == "unknown")
+                        {
+                            status.state = "unknown";
+                        }
+                        host_listener_sources.push(status);
+                        host_listeners.extend(listeners);
+                    }
+                    _ => host_listener_sources.push(crate::host_listeners::ListenerSourceStatus {
+                        engine_id: source.engine_id.clone(),
+                        state: "unavailable",
+                        provenance: "observer",
+                        sampled_at: None,
+                    }),
+                }
+            }
+            for hint in &config.host_listener_hints {
+                let matches: Vec<_> = containers
+                    .iter()
+                    .filter(|container| {
+                        container.network_mode.as_deref() == Some("host")
+                            && hint
+                                .container_id
+                                .as_deref()
+                                .is_none_or(|id| container.id == id)
+                            && hint
+                                .container_name
+                                .as_deref()
+                                .is_none_or(|name| container.name == name)
+                    })
+                    .collect();
+                if matches.len() == 1
+                    && host_listeners.iter().any(|listener| {
+                        listener.provenance == "observed"
+                            && listener.attribution == "attributed"
+                            && listener.container_id.as_deref() == Some(matches[0].id.as_str())
+                            && listener.protocol == hint.protocol
+                            && listener.address == hint.address
+                            && listener.port == hint.port
+                    })
+                {
+                    continue;
+                }
+                host_listeners.push(crate::host_listeners::HostListener {
+                    engine_id: hint.engine_id.clone(),
+                    container_id: (matches.len() == 1).then(|| matches[0].id.clone()),
+                    container_name: hint
+                        .container_name
+                        .clone()
+                        .or_else(|| (matches.len() == 1).then(|| matches[0].name.clone())),
+                    protocol: hint.protocol.clone(),
+                    socket_state: None,
+                    address: hint.address.clone(),
+                    address_family: hint
+                        .address
+                        .as_deref()
+                        .and_then(|address| address.parse::<IpAddr>().ok())
+                        .map(|address| if address.is_ipv4() { "ipv4" } else { "ipv6" }.to_owned()),
+                    port: hint.port,
+                    provenance: "configured",
+                    attribution: if matches.len() == 1 {
+                        "attributed"
+                    } else {
+                        "unknown"
+                    },
+                    sampled_at: None,
+                    description: hint.description.clone(),
+                    observed_container_started_at: None,
+                    observer_process_identity: None,
+                });
+            }
+            if config.host_listener_estimates_enabled {
+                for container in &containers {
+                    if container.network_mode.as_deref() != Some("host")
+                        || !matches!(container.state.as_deref(), Some("running" | "paused"))
+                    {
+                        continue;
+                    }
+                    for (port, protocol) in &container.host_exposed_ports {
+                        let has_current_binding = container.ports.iter().any(|binding| {
+                            binding.public.is_some()
+                                && binding.private == *port
+                                && binding.protocol == *protocol
+                        });
+                        let has_stronger_listener = host_listeners.iter().any(|listener| {
+                            listener.attribution == "attributed"
+                                && listener.container_id.as_deref() == Some(container.id.as_str())
+                                && listener.protocol == *protocol
+                                && listener.port == *port
+                        });
+                        if *port > 0
+                            && matches!(protocol.as_str(), "tcp" | "udp")
+                            && !has_current_binding
+                            && !has_stronger_listener
+                        {
+                            host_listeners.push(crate::host_listeners::HostListener {
+                                engine_id: "default".into(),
+                                container_id: Some(container.id.clone()),
+                                container_name: Some(container.name.clone()),
+                                protocol: protocol.clone(),
+                                socket_state: None,
+                                address: None,
+                                address_family: None,
+                                port: *port,
+                                provenance: "estimated",
+                                attribution: "attributed",
+                                sampled_at: None,
+                                description: Some(
+                                    "Docker exposed-port metadata; listener not observed".into(),
+                                ),
+                                observed_container_started_at: None,
+                                observer_process_identity: None,
+                            });
+                        }
+                    }
+                }
+            }
+
             let (volumes, volume_warning) = match volumes_result {
                 Ok((volumes, warnings)) => (volumes, warnings),
                 Err(error) => {
@@ -664,6 +858,8 @@ pub async fn get_network_topology(
                 "proxy_route_sources": proxy_route_sources,
                 "proxy_route_visibility": config.proxy_route_visibility,
                 "exposures": exposures,
+                "host_listener_sources": host_listener_sources,
+                "host_listeners": host_listeners,
                 "timestamp": timestamp_now()
             });
 
@@ -822,6 +1018,7 @@ mod tests {
             network_mode: None,
             created: 1_700_000_000,
             ports: Vec::<PortInfo>::new(),
+            host_exposed_ports: Vec::new(),
             networks: attachments
                 .iter()
                 .map(|(name, network_id)| {

@@ -5,6 +5,7 @@ export type {
   ContainerMetrics,
   ContainerNetworkEndpoint,
   ContainerPort,
+  HostListener,
   IpamConfig,
   Network,
   ProxyRoute,

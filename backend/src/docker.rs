@@ -240,6 +240,8 @@ const HEALTH_INSPECT_TIMEOUT: Duration = Duration::from_millis(600);
 #[derive(Default)]
 struct HealthCache {
     entries: HashMap<String, (ContainerHealth, Instant)>,
+    lifecycle_started_at: HashMap<String, String>,
+    host_exposed_ports: HashMap<String, Vec<(u16, String)>>,
     revisions: HashMap<String, u64>,
     last_collection: Option<Instant>,
     invalidated: HashSet<String>,
@@ -258,6 +260,8 @@ struct SafeHealthInspect {
 struct SafeHealthConfig {
     #[serde(rename = "Healthcheck")]
     healthcheck: Option<SafeHealthCheck>,
+    #[serde(rename = "ExposedPorts")]
+    exposed_ports: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -272,6 +276,8 @@ struct SafeHealthState {
     status: Option<String>,
     #[serde(rename = "Health")]
     health: Option<SafeHealthStatus>,
+    #[serde(rename = "StartedAt")]
+    started_at: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -691,6 +697,12 @@ impl DockerClient {
                     }
                 };
                 let Some(response) = response else {
+                    {
+                        let mut cache = health_cache.lock().await;
+                        cache.lifecycle_started_at.clear();
+                        cache.host_exposed_ports.clear();
+                        cache.epoch = cache.epoch.wrapping_add(1);
+                    }
                     tokio::select! { _ = shutdown.changed() => { if *shutdown.borrow() { return; } }, _ = tokio::time::sleep(backoff) => {} }
                     backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                     continue;
@@ -705,6 +717,8 @@ impl DockerClient {
                     let mut cache = health_cache.lock().await;
                     cache.epoch = cache.epoch.wrapping_add(1);
                     cache.entries.clear();
+                    cache.lifecycle_started_at.clear();
+                    cache.host_exposed_ports.clear();
                     cache.invalidated.clear();
                 }
                 let _ = events.send(TopologyEvent {
@@ -740,6 +754,8 @@ impl DockerClient {
                                                 {
                                                     let mut cache = health_cache.lock().await;
                                                     cache.entries.remove(id);
+                                                    cache.lifecycle_started_at.remove(id);
+                                                    cache.host_exposed_ports.remove(id);
                                                     *cache.revisions.entry(id.to_string()).or_default() += 1;
                                                     cache.invalidated.insert(id.to_string());
                                                 }
@@ -772,6 +788,12 @@ impl DockerClient {
                     }
                 }
                 if disconnected {
+                    {
+                        let mut cache = health_cache.lock().await;
+                        cache.lifecycle_started_at.clear();
+                        cache.host_exposed_ports.clear();
+                        cache.epoch = cache.epoch.wrapping_add(1);
+                    }
                     if connected_at.elapsed() >= std::time::Duration::from_secs(10) {
                         backoff = std::time::Duration::from_secs(1);
                     }
@@ -792,6 +814,8 @@ impl DockerClient {
     pub async fn clear_health_cache(&self) {
         let mut cache = self.health_cache.lock().await;
         cache.entries.clear();
+        cache.lifecycle_started_at.clear();
+        cache.host_exposed_ports.clear();
         cache.invalidated.clear();
         cache.epoch = cache.epoch.wrapping_add(1);
     }
@@ -805,6 +829,8 @@ impl DockerClient {
             Err(error) => {
                 let mut cache = self.health_cache.lock().await;
                 cache.entries.clear();
+                cache.lifecycle_started_at.clear();
+                cache.host_exposed_ports.clear();
                 cache.invalidated.clear();
                 cache.epoch = cache.epoch.wrapping_add(1);
                 return Err(error.into());
@@ -826,14 +852,36 @@ impl DockerClient {
         let mut cache = self.health_cache.lock().await;
         let now = Instant::now();
         for container in containers.iter_mut() {
+            container.host_exposed_ports =
+                if matches!(container.state.as_deref(), Some("running" | "paused"))
+                    && !cache.invalidated.contains(&container.id)
+                    && cache
+                        .entries
+                        .get(&container.id)
+                        .is_some_and(|(_, cached_at)| {
+                            now.duration_since(*cached_at) < HEALTH_CACHE_TTL
+                        })
+                {
+                    cache
+                        .host_exposed_ports
+                        .get(&container.id)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
             if container.state.is_none() {
                 container.health = Some(ContainerHealth::Unknown);
+                cache.lifecycle_started_at.remove(&container.id);
+                cache.host_exposed_ports.remove(&container.id);
             } else if !matches!(
                 container.state.as_deref(),
                 Some("running" | "paused" | "restarting")
             ) {
                 container.health = Some(ContainerHealth::Stopped);
                 cache.entries.remove(&container.id);
+                cache.lifecycle_started_at.remove(&container.id);
+                cache.host_exposed_ports.remove(&container.id);
             } else if let Some((health, cached_at)) = cache.entries.get(&container.id)
                 && now.duration_since(*cached_at) < HEALTH_CACHE_TTL
             {
@@ -934,10 +982,16 @@ impl DockerClient {
         drop(cache);
 
         for (index, (id, revision)) in batch.into_iter().zip(versions) {
-            let health = self.inspect_health(&id).await;
+            let (health, started_at, exposed_ports) = self.inspect_health(&id).await;
             let mut cache = self.health_cache.lock().await;
             if cache.epoch == epoch && cache.revisions.get(&id).copied().unwrap_or(0) == revision {
                 cache.entries.insert(id.clone(), (health, Instant::now()));
+                if let Some(started_at) = started_at {
+                    cache.lifecycle_started_at.insert(id.clone(), started_at);
+                } else {
+                    cache.lifecycle_started_at.remove(&id);
+                }
+                cache.host_exposed_ports.insert(id.clone(), exposed_ports);
                 cache.invalidated.remove(&id);
                 containers[index].health = Some(health);
             }
@@ -951,13 +1005,39 @@ impl DockerClient {
             .revisions
             .retain(|id, _| inventory_ids.contains(id.as_str()));
         cache
+            .lifecycle_started_at
+            .retain(|id, _| inventory_ids.contains(id.as_str()));
+        cache
+            .host_exposed_ports
+            .retain(|id, _| inventory_ids.contains(id.as_str()));
+        cache
             .invalidated
             .retain(|id| inventory_ids.contains(id.as_str()));
         for container in containers.iter_mut() {
+            container.host_exposed_ports =
+                if matches!(container.state.as_deref(), Some("running" | "paused"))
+                    && !cache.invalidated.contains(&container.id)
+                    && cache
+                        .entries
+                        .get(&container.id)
+                        .is_some_and(|(_, cached_at)| {
+                            Instant::now().duration_since(*cached_at) < HEALTH_CACHE_TTL
+                        })
+                {
+                    cache
+                        .host_exposed_ports
+                        .get(&container.id)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
             if !matches!(
                 container.state.as_deref(),
                 Some("running" | "paused" | "restarting")
             ) {
+                cache.lifecycle_started_at.remove(&container.id);
+                cache.host_exposed_ports.remove(&container.id);
                 continue;
             }
             container.health = Some(if cache.invalidated.contains(&container.id) {
@@ -974,15 +1054,21 @@ impl DockerClient {
         }
     }
 
-    async fn inspect_health(&self, id: &str) -> ContainerHealth {
+    async fn inspect_health(
+        &self,
+        id: &str,
+    ) -> (ContainerHealth, Option<String>, Vec<(u16, String)>) {
         tokio::time::timeout(HEALTH_INSPECT_TIMEOUT, self.inspect_health_response(id))
             .await
-            .unwrap_or(ContainerHealth::Unknown)
+            .unwrap_or((ContainerHealth::Unknown, None, Vec::new()))
     }
 
-    async fn inspect_health_response(&self, id: &str) -> ContainerHealth {
+    async fn inspect_health_response(
+        &self,
+        id: &str,
+    ) -> (ContainerHealth, Option<String>, Vec<(u16, String)>) {
         let Some(http) = self.events_http.as_ref() else {
-            return ContainerHealth::Unknown;
+            return (ContainerHealth::Unknown, None, Vec::new());
         };
         let Ok(response) = tokio::time::timeout(
             HEALTH_INSPECT_TIMEOUT,
@@ -991,28 +1077,63 @@ impl DockerClient {
         )
         .await
         else {
-            return ContainerHealth::Unknown;
+            return (ContainerHealth::Unknown, None, Vec::new());
         };
         let Ok(response) = response else {
-            return ContainerHealth::Unknown;
+            return (ContainerHealth::Unknown, None, Vec::new());
         };
         if !response.status().is_success() {
-            return ContainerHealth::Unknown;
+            return (ContainerHealth::Unknown, None, Vec::new());
         }
         let mut body = Vec::with_capacity(16_384);
         let mut stream = response.bytes_stream();
         while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
             let Ok(chunk) = chunk else {
-                return ContainerHealth::Unknown;
+                return (ContainerHealth::Unknown, None, Vec::new());
             };
             if body.len() + chunk.len() > 65_536 {
-                return ContainerHealth::Unknown;
+                return (ContainerHealth::Unknown, None, Vec::new());
             }
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice::<SafeHealthInspect>(&body)
-            .map(|inspect| health_from_inspect(&inspect))
-            .unwrap_or(ContainerHealth::Unknown)
+            .map(|inspect| {
+                let started = inspect.state.as_ref().and_then(|state| {
+                    matches!(state.status.as_deref(), Some("running" | "paused"))
+                        .then(|| normalize_optional_string(state.started_at.clone()))
+                        .flatten()
+                });
+                let exposed = inspect
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.exposed_ports.as_ref())
+                    .map(|ports| {
+                        ports
+                            .keys()
+                            .filter_map(|value| {
+                                let (port, protocol) = value.split_once('/')?;
+                                let port = port.parse::<u16>().ok().filter(|port| *port > 0)?;
+                                matches!(protocol, "tcp" | "udp")
+                                    .then(|| (port, protocol.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (health_from_inspect(&inspect), started, exposed)
+            })
+            .unwrap_or((ContainerHealth::Unknown, None, Vec::new()))
+    }
+
+    /// Lifecycle identity corroboration from the shared bounded inspect cache.
+    pub async fn inspected_started_at(&self, id: &str) -> Option<String> {
+        let cache = self.health_cache.lock().await;
+        let cached_at = cache.entries.get(id).map(|(_, cached_at)| *cached_at)?;
+        if Instant::now().duration_since(cached_at) >= HEALTH_CACHE_TTL
+            || cache.invalidated.contains(id)
+        {
+            return None;
+        }
+        cache.lifecycle_started_at.get(id).cloned()
     }
 
     fn container_info_from_summary(c: ContainerSummary) -> ContainerInfo {
@@ -1049,6 +1170,7 @@ impl DockerClient {
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
             health: None,
             network_mode,
+            host_exposed_ports: Vec::new(),
             created: c.created.unwrap_or_default(),
             ports: if shares_namespace {
                 Vec::new()
@@ -1280,6 +1402,9 @@ pub struct ContainerInfo {
     pub networks: HashMap<String, ContainerNetworkInfo>,
     /// Mounts from Docker's list endpoint; host source paths are omitted.
     pub mounts: Vec<MountInfo>,
+    /// Sanitized exposed-port metadata from the bounded inspect projection; never sent to clients.
+    #[serde(skip)]
+    pub(crate) host_exposed_ports: Vec<(u16, String)>,
 }
 
 /// Safe mount metadata returned by Docker's container list endpoint.

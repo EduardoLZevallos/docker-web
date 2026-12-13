@@ -49,6 +49,9 @@ const SOCKET_PATH: &str = "/e2e/docker.sock";
 pub const PROXY_ROUTE_EXPORT_PATH: &str = "/app/proxy-routes-fixture/routes.json";
 const PROXY_ROUTE_EXPORT_DIR: &str = "/app/proxy-routes-fixture";
 const PROXY_ROUTE_EXPORT_FILE: &str = "routes.json";
+pub const HOST_LISTENER_SNAPSHOT_PATH: &str = "/app/host-listeners-fixture/listeners.json";
+const HOST_LISTENER_SNAPSHOT_DIR: &str = "/app/host-listeners-fixture";
+const HOST_LISTENER_SNAPSHOT_FILE: &str = "listeners.json";
 const INNER_READINESS_TIMEOUT_SECONDS: u64 = 2;
 // Streaming image pulls can pause between progress chunks; a short per-connection
 // timeout makes the fixture pull flaky even though the daemon is healthy.
@@ -104,6 +107,7 @@ pub struct HarnessOverrides {
     config: Vec<(String, String)>,
     compose_sources: Vec<(String, String, Vec<String>)>,
     proxy_route_export: Option<String>,
+    host_listener_snapshot: Option<String>,
 }
 
 impl HarnessOverrides {
@@ -118,6 +122,11 @@ impl HarnessOverrides {
 
     pub fn proxy_route_export(mut self, contents: impl Into<String>) -> Self {
         self.proxy_route_export = Some(contents.into());
+        self
+    }
+
+    pub fn host_listener_snapshot(mut self, contents: impl Into<String>) -> Self {
+        self.host_listener_snapshot = Some(contents.into());
         self
     }
 
@@ -172,6 +181,7 @@ pub struct E2eHarness {
     socket_dir: TempDir,
     _config_dir: TempDir,
     proxy_export_dir: Option<TempDir>,
+    host_listener_snapshot_dir: Option<TempDir>,
     dind: Option<ContainerAsync<GenericImage>>,
     backend: Option<ContainerAsync<GenericImage>>,
     outer_docker: Docker,
@@ -324,6 +334,17 @@ impl E2eHarness {
             None
         };
 
+        let host_listener_snapshot_dir = if let Some(contents) = &overrides.host_listener_snapshot {
+            let dir = tempfile::tempdir()
+                .map_err(|error| format!("create host listener fixture directory: {error}"))?;
+            let path = dir.path().join(HOST_LISTENER_SNAPSHOT_FILE);
+            std::fs::write(&path, contents)
+                .map_err(|error| format!("write private host listener fixture: {error}"))?;
+            Some(dir)
+        } else {
+            None
+        };
+
         let outer_docker = Docker::connect_with_socket_defaults()
             .map_err(|e| format!("connect to outer Docker: {e}"))?;
         outer_docker
@@ -401,6 +422,7 @@ impl E2eHarness {
             socket_dir,
             _config_dir: config_dir,
             proxy_export_dir,
+            host_listener_snapshot_dir,
             dind: Some(dind),
             backend: None,
             outer_docker,
@@ -478,6 +500,15 @@ impl E2eHarness {
                 Mount::bind_mount(
                     dir.path().to_string_lossy().into_owned(),
                     PROXY_ROUTE_EXPORT_DIR,
+                )
+                .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
+            );
+        }
+        if let Some(dir) = &harness.host_listener_snapshot_dir {
+            backend = backend.with_mount(
+                Mount::bind_mount(
+                    dir.path().to_string_lossy().into_owned(),
+                    HOST_LISTENER_SNAPSHOT_DIR,
                 )
                 .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
             );
@@ -618,6 +649,12 @@ impl E2eHarness {
 
     pub fn unique_name(&self, stem: &str) -> String {
         format!("e2e-{}-{stem}", self.run_id)
+    }
+
+    fn host_listener_snapshot_path(&self) -> Option<PathBuf> {
+        self.host_listener_snapshot_dir
+            .as_ref()
+            .map(|dir| dir.path().join(HOST_LISTENER_SNAPSHOT_FILE))
     }
 
     fn proxy_export_path(&self) -> Option<PathBuf> {
