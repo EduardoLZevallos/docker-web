@@ -294,10 +294,10 @@ export function filterTopology(
 
   return {
     topology: {
+      ...topology,
       containers: matchedContainers,
       networks,
       edges,
-      timestamp: topology.timestamp,
     },
     active: true,
     query,

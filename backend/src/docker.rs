@@ -17,7 +17,7 @@ pub enum DockerError {
     /// The Docker daemon is unreachable or the connection was lost.
     #[error("Failed to connect to Docker daemon: {0}")]
     ConnectionError(#[from] bollard::errors::Error),
-    /// Every configured Docker Engine failed its connectivity check.
+    /// Every configured Docker Engine timed out during the operation.
     #[error("No configured Docker Engine is reachable")]
     NoEnginesReachable,
 }
@@ -124,16 +124,18 @@ impl DockerClient {
     /// Ping the Docker daemon to verify connectivity.
     pub async fn ping(&self) -> Result<(), DockerError> {
         let statuses = join_all(self.engines.iter().map(|engine| async move {
-            tokio::time::timeout(ENGINE_REFRESH_TIMEOUT, engine.client.ping())
-                .await
-                .is_ok_and(|result| result.is_ok())
+            tokio::time::timeout(ENGINE_REFRESH_TIMEOUT, engine.client.ping()).await
         }))
         .await;
-        let online = statuses.into_iter().any(|status| status);
-        if !online {
-            return Err(DockerError::NoEnginesReachable);
+        let mut failure = DockerError::NoEnginesReachable;
+        for status in statuses {
+            match status {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => failure = error.into(),
+                Err(_) => {}
+            }
         }
-        Ok(())
+        Err(failure)
     }
 
     /// List all containers, including inactive ones, with their ports and network attachments.
@@ -156,10 +158,13 @@ impl DockerClient {
         }))
         .await;
         let mut all = Vec::new();
+        let mut available = false;
+        let mut failure = DockerError::NoEnginesReachable;
         for (engine, result) in results {
             let succeeded = matches!(&result, Ok(Ok(_)));
             match result {
                 Ok(Ok(items)) => {
+                    available = true;
                     self.mark_successful_refresh(&engine.id);
                     all.extend(
                         items
@@ -193,17 +198,20 @@ impl DockerClient {
                             }),
                     );
                 }
-                Ok(Err(error)) => log::warn!(
-                    "Docker Engine {} unavailable during container refresh: {error}",
-                    engine.id
-                ),
+                Ok(Err(error)) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during container refresh: {error}",
+                        engine.id
+                    );
+                    failure = error.into();
+                }
                 Err(_) => log::warn!("Docker Engine {} container refresh timed out", engine.id),
             }
             if !succeeded {
                 self.mark_unavailable(&engine.id);
             }
         }
-        Ok(all)
+        if available { Ok(all) } else { Err(failure) }
     }
 
     fn container_info_from_summary(c: ContainerSummary) -> ContainerInfo {
@@ -291,10 +299,13 @@ impl DockerClient {
         }))
         .await;
         let mut all = Vec::new();
+        let mut available = false;
+        let mut failure = DockerError::NoEnginesReachable;
         for (engine, result) in results {
             let succeeded = matches!(&result, Ok(Ok(_)));
             match result {
                 Ok(Ok(items)) => {
+                    available = true;
                     self.mark_successful_refresh(&engine.id);
                     all.extend(items.into_iter().map(Self::network_info_from_response).map(
                         |mut item| {
@@ -311,17 +322,20 @@ impl DockerClient {
                         },
                     ));
                 }
-                Ok(Err(error)) => log::warn!(
-                    "Docker Engine {} unavailable during network refresh: {error}",
-                    engine.id
-                ),
+                Ok(Err(error)) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during network refresh: {error}",
+                        engine.id
+                    );
+                    failure = error.into();
+                }
                 Err(_) => log::warn!("Docker Engine {} network refresh timed out", engine.id),
             }
             if !succeeded {
                 self.mark_unavailable(&engine.id);
             }
         }
-        Ok(all)
+        if available { Ok(all) } else { Err(failure) }
     }
 
     fn mark_successful_refresh(&self, id: &str) {

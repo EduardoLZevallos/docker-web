@@ -65,6 +65,7 @@ async fn configure_routes_registers_runtime_config_endpoint() {
     let config = Config {
         discovery_interval: 30,
         docker_socket_path: "/var/run/docker.sock".into(),
+        docker_hosts: Vec::new(),
         docker_timeout_seconds: 1,
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
