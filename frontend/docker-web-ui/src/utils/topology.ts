@@ -177,30 +177,46 @@ export function filterTopology(
   topology: Topology,
   rawQuery: string,
   options: {
+    hostId?: string | null;
     networkId?: string | null;
     publishedOnly?: boolean;
     pinnedNetworkId?: string | null;
   } = {},
 ): DisplayTopology {
   const query = rawQuery.trim();
+  const hostId = options.hostId ?? null;
   const networkId = options.networkId ?? null;
   const publishedOnly = options.publishedOnly ?? false;
   const pinnedNetworkId = options.pinnedNetworkId ?? null;
-  const totalContainers = topology.containers.length;
-  const totalNetworks = topology.networks.length;
-  const active = Boolean(query || networkId || publishedOnly);
+  const scopedTopology = hostId
+    ? (() => {
+        const containers = topology.containers.filter((item) => item.host_id === hostId);
+        const networks = topology.networks.filter((item) => item.host_id === hostId);
+        const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id)]);
+        return {
+          ...topology,
+          containers,
+          networks,
+          edges: topology.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)),
+        };
+      })()
+    : topology;
+  const totalContainers = scopedTopology.containers.length;
+  const totalNetworks = scopedTopology.networks.length;
+  const active = Boolean(query || hostId || networkId || publishedOnly);
   const containerMatchReasons: Record<string, string[]> = {};
   const networkMatchReasons: Record<string, string[]> = {};
   const containerMatchBindings: Record<string, ContainerPort[]> = {};
 
-  if (!active) {
+  if (!query && !networkId && !publishedOnly) {
     return {
-      topology,
-      active: false,
+      topology: scopedTopology,
+      active,
       query: '',
+      hostId,
       networkId: null,
       publishedOnly: false,
-      hasMatches: totalContainers > 0,
+      hasMatches: totalContainers > 0 || (Boolean(hostId) && totalNetworks > 0),
       totalContainers,
       totalNetworks,
       visibleContainers: totalContainers,
@@ -210,6 +226,8 @@ export function filterTopology(
       containerMatchBindings,
     };
   }
+
+  topology = scopedTopology;
 
   const normalizedQuery = query.toLowerCase();
   const directNetworkIds = new Set<string>();
@@ -317,6 +335,7 @@ export function filterTopology(
     },
     active: true,
     query,
+    hostId,
     networkId,
     publishedOnly,
     hasMatches:

@@ -184,39 +184,41 @@ function App() {
     }
   }, [networkId, topology]);
 
+  useEffect(() => {
+    if (hostId && topology && !topology.hosts.some((host) => host.id === hostId)) {
+      setHostId('');
+      setNetworkId('');
+    }
+  }, [hostId, topology]);
+
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
 
-  const hostTopology = useMemo(() => {
-    if (!topology || !hostId) return topology;
-    const containers = topology.containers.filter((item) => item.host_id === hostId);
-    const networks = topology.networks.filter((item) => item.host_id === hostId);
-    const ids = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id)]);
-    return { ...topology, containers, networks, edges: topology.edges.filter((edge) => ids.has(edge.source) && ids.has(edge.target)) };
-  }, [topology, hostId]);
+  const hostTopology = useMemo(
+    () => topology ? filterTopology(topology, '', { hostId }).topology : null,
+    [topology, hostId],
+  );
 
   const display = useMemo(
-    () => {
-      if (!hostTopology) return null;
-      const filtered = filterTopology(hostTopology, query, {
-            networkId: networkId || null,
-            publishedOnly,
-            pinnedNetworkId,
-      });
-      return hostId ? { ...filtered, active: true } : filtered;
-    },
-    [hostTopology, hostId, query, networkId, publishedOnly, pinnedNetworkId],
+    () => topology ? filterTopology(topology, query, {
+      hostId,
+      networkId: networkId || null,
+      publishedOnly,
+      pinnedNetworkId,
+    }) : null,
+    [topology, hostId, query, networkId, publishedOnly, pinnedNetworkId],
   );
 
   const publishedCount = useMemo(
     () =>
-      hostTopology
-        ? filterTopology(hostTopology, query, {
+      topology
+        ? filterTopology(topology, query, {
+            hostId,
             networkId: networkId || null,
             publishedOnly: true,
           }).visibleContainers
         : 0,
-    [hostTopology, query, networkId],
+    [topology, hostId, query, networkId],
   );
 
   useEffect(() => {
@@ -411,21 +413,15 @@ function App() {
 
         <div className="filter-toolbar" data-testid="filter-toolbar">
           <SearchBar value={query} onChange={setQuery} />
-          {topology && topology.hosts.length > 1 && (
-            <label className="host-filter">
-              Docker host
-              <select aria-label="Filter by Docker host" value={hostId} onChange={(event) => { setHostId(event.target.value); setNetworkId(''); }} data-testid="host-filter">
-                <option value="">All hosts</option>
-                {topology.hosts.map((host) => <option key={host.id} value={host.id}>{host.name}{host.online ? '' : ' (offline)'}</option>)}
-              </select>
-            </label>
-          )}
           <TopologyFilters
+            hosts={topology?.hosts ?? []}
             networks={hostTopology?.networks ?? []}
+            hostId={hostId}
             networkId={networkId}
             publishedOnly={publishedOnly}
             publishedCount={publishedCount}
             query={query}
+            onChangeHost={(nextHostId) => { setHostId(nextHostId); setNetworkId(''); }}
             onChangeNetwork={setNetworkId}
             onChangePublishedOnly={setPublishedOnly}
             onReset={handleClearFilters}
@@ -455,7 +451,7 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
+              layoutKey={`${hostId}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
             />
           </div>
 

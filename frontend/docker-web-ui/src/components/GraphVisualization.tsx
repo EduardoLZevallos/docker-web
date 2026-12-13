@@ -594,6 +594,43 @@ function layoutMembership(
   memberships: Map<string, Set<string>>,
   groups: Map<string, ContainerGroup>,
 ): void {
+  if (topology.hosts.length < 2) {
+    layoutMembershipSingle(cy, topology, memberships, groups);
+    return;
+  }
+
+  const hostIds = topology.hosts.map((host) => host.id);
+  const knownHostIds = new Set(hostIds);
+  const hasUnscopedNodes = topology.containers.some((item) => !item.host_id || !knownHostIds.has(item.host_id)) ||
+    topology.networks.some((item) => !item.host_id || !knownHostIds.has(item.host_id));
+  const bands: Array<string | null> = [...hostIds, ...(hasUnscopedNodes ? [null] : [])];
+  let nextTop = 0;
+
+  for (const hostId of bands) {
+    const containers = topology.containers.filter((item) => hostId === null
+      ? !item.host_id || !knownHostIds.has(item.host_id)
+      : item.host_id === hostId);
+    const networks = topology.networks.filter((item) => hostId === null
+      ? !item.host_id || !knownHostIds.has(item.host_id)
+      : item.host_id === hostId);
+    if (containers.length === 0 && networks.length === 0) continue;
+
+    const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id)]);
+    layoutMembershipSingle(cy, { containers, networks }, memberships, groups);
+
+    const bandNodes = cy.nodes().filter((node) => nodeIds.has(node.data('rawId')));
+    const bounds = bandNodes.boundingBox({ includeLabels: false });
+    bandNodes.shift({ x: 0, y: nextTop - bounds.y1 });
+    nextTop += bounds.h + 180;
+  }
+}
+
+function layoutMembershipSingle(
+  cy: cytoscape.Core,
+  topology: Pick<Topology, 'containers' | 'networks'>,
+  memberships: Map<string, Set<string>>,
+  groups: Map<string, ContainerGroup>,
+): void {
   const networks = [...topology.networks].sort((a, b) => a.id.localeCompare(b.id));
   const containers = [...topology.containers].sort((a, b) => a.id.localeCompare(b.id));
 
