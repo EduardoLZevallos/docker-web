@@ -5,6 +5,7 @@ use actix_web::{HttpRequest, http::header};
 use actix_web::{HttpResponse, Result as ActixResult, web};
 use futures_util::stream;
 use serde::Serialize;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
@@ -116,6 +117,241 @@ fn timestamp_now() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+fn ip_in_cidr(address: IpAddr, cidr: &str) -> bool {
+    let Some((network, prefix)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(network) = network.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match (address, network) {
+        (IpAddr::V4(address), IpAddr::V4(network)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            u32::from(address) & mask == u32::from(network) & mask
+        }
+        (IpAddr::V6(address), IpAddr::V6(network)) if prefix <= 128 => {
+            let a = u128::from(address);
+            let n = u128::from(network);
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            a & mask == n & mask
+        }
+        _ => false,
+    }
+}
+
+fn normalize_mapped_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(address)),
+        address => address,
+    }
+}
+
+fn classify_binding_host(
+    host: &str,
+    current: bool,
+    lan_networks: &[crate::config::ExposureLanNetwork],
+) -> (&'static str, Option<String>) {
+    if !current {
+        return ("unknown", None);
+    }
+    let Ok(address) = host.trim().parse::<IpAddr>() else {
+        return ("unknown", None);
+    };
+    let normalized = normalize_mapped_ip(address);
+    if normalized.is_loopback() {
+        return ("loopback", None);
+    }
+    if normalized.is_unspecified() {
+        return ("unknown", None);
+    }
+    if let Some(network) = lan_networks
+        .iter()
+        .find(|network| network.engine_id == "default" && ip_in_cidr(address, &network.cidr))
+    {
+        return ("lan", Some(network.cidr.clone()));
+    }
+    ("unknown", None)
+}
+
+#[derive(serde::Serialize)]
+struct BindingEvidence {
+    host_ip: Option<String>,
+    published_port: u16,
+    private_port: u16,
+    protocol: String,
+    lan_cidr: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+struct IngressEvidence {
+    provider: String,
+    proxy_id: String,
+    route_id: String,
+    hostnames: Vec<String>,
+    upstream_scheme: String,
+    upstream_host: String,
+    upstream_port: u16,
+    network_name: Option<String>,
+    diagnostic: Option<String>,
+    route_freshness: String,
+    source: String,
+}
+
+#[derive(serde::Serialize)]
+struct ExposureRow {
+    id: String,
+    engine_id: String,
+    container_id: Option<String>,
+    container_name: Option<String>,
+    network_name: Option<String>,
+    kind: &'static str,
+    classification: &'static str,
+    evidence: String,
+    source: String,
+    freshness: &'static str,
+    binding: Option<BindingEvidence>,
+    ingress: Option<IngressEvidence>,
+}
+
+fn exposure_rows(
+    containers: &[ContainerInfo],
+    routes: &[crate::proxy_routes::ProxyRoute],
+    lan_networks: &[crate::config::ExposureLanNetwork],
+) -> Vec<ExposureRow> {
+    let mut rows = Vec::new();
+    for container in containers {
+        for (index, port) in container
+            .ports
+            .iter()
+            .filter(|port| port.public.is_some())
+            .enumerate()
+        {
+            let current = matches!(container.state.as_deref(), Some("running" | "paused"));
+            let host = port.host_ip.as_deref().unwrap_or_default().trim();
+            let (classification, lan_cidr) = classify_binding_host(host, current, lan_networks);
+            let host_label = if host.is_empty() {
+                "host IP unspecified".to_owned()
+            } else {
+                host.to_owned()
+            };
+            let evidence = format!(
+                "{host_label}:{} -> {}/{}{}",
+                port.public.unwrap_or_default(),
+                port.private,
+                port.protocol,
+                lan_cidr
+                    .as_ref()
+                    .map(|cidr| format!(" (configured LAN CIDR {cidr})"))
+                    .unwrap_or_default()
+            );
+            rows.push(ExposureRow {
+                id: format!("binding:{}:{}", container.id, index),
+                engine_id: "default".into(),
+                container_id: Some(container.id.clone()),
+                container_name: Some(container.name.clone()),
+                network_name: None,
+                kind: "binding",
+                classification,
+                evidence,
+                source: "Docker published port".into(),
+                freshness: if current { "current" } else { "metadata" },
+                binding: Some(BindingEvidence {
+                    host_ip: port.host_ip.clone(),
+                    published_port: port.public.unwrap_or_default(),
+                    private_port: port.private,
+                    protocol: port.protocol.clone(),
+                    lan_cidr: lan_cidr.clone(),
+                }),
+                ingress: None,
+            });
+        }
+    }
+    for (route_index, route) in routes.iter().enumerate() {
+        let resolved_container = route
+            .container_id
+            .as_ref()
+            .and_then(|id| containers.iter().find(|container| &container.id == id));
+        let current_container = resolved_container.is_some_and(|container| {
+            matches!(container.state.as_deref(), Some("running" | "paused"))
+        });
+        let usable = route.enabled
+            && route.freshness == "fresh"
+            && route.resolution == "resolved"
+            && current_container;
+        let classification = if usable {
+            match route.visibility.as_deref() {
+                Some("public") => "public",
+                Some("lan_only") => "lan",
+                _ => "unknown",
+            }
+        } else {
+            "unknown"
+        };
+        let source = format!("{} · {}/{}", route.source, route.provider, route.proxy_id);
+        let mut evidence = format!(
+            "{} -> {}:{}",
+            route.hostnames.join(", "),
+            route.upstream.host,
+            route.upstream.port
+        );
+        if let Some(diagnostic) = &route.diagnostic {
+            evidence.push_str(&format!(" · {diagnostic}"));
+        } else if route.visibility.is_none() {
+            evidence.push_str(" · no explicit LAN/public visibility configured");
+        }
+        rows.push(ExposureRow {
+            id: format!(
+                "route:{}:{}:{}:{}",
+                route.provider, route.proxy_id, route.id, route_index
+            ),
+            engine_id: "default".into(),
+            container_id: route.container_id.clone(),
+            container_name: route.container_name.clone(),
+            network_name: route.network_name.clone(),
+            kind: "ingress",
+            classification,
+            evidence,
+            source,
+            freshness: if route.freshness == "stale"
+                || (resolved_container.is_some() && !current_container)
+            {
+                "metadata"
+            } else {
+                "current"
+            },
+            binding: None,
+            ingress: Some(IngressEvidence {
+                provider: route.provider.clone(),
+                proxy_id: route.proxy_id.clone(),
+                route_id: route.id.clone(),
+                hostnames: route.hostnames.clone(),
+                upstream_scheme: route.upstream.scheme.clone(),
+                upstream_host: route.upstream.host.clone(),
+                upstream_port: route.upstream.port,
+                network_name: route.network_name.clone(),
+                diagnostic: route.diagnostic.clone(),
+                route_freshness: route.freshness.clone(),
+                source: route.source.clone(),
+            }),
+        });
+    }
+    rows
 }
 
 /// Builds container-to-network edges from Docker list data.
@@ -387,6 +623,8 @@ pub async fn get_network_topology(
                     )
                 }
             };
+            let exposures =
+                exposure_rows(&containers, &proxy_routes, &config.exposure_lan_networks);
 
             let (volumes, volume_warning) = match volumes_result {
                 Ok((volumes, warnings)) => (volumes, warnings),
@@ -425,6 +663,7 @@ pub async fn get_network_topology(
                 "proxy_routes": proxy_routes,
                 "proxy_route_sources": proxy_route_sources,
                 "proxy_route_visibility": config.proxy_route_visibility,
+                "exposures": exposures,
                 "timestamp": timestamp_now()
             });
 
@@ -515,6 +754,42 @@ mod tests {
 
     use super::*;
     use crate::docker::{ContainerNetworkInfo, IpamConfigInfo, PortInfo};
+
+    #[test]
+    fn classify_binding_host_handles_mapped_and_inactive_addresses_conservatively() {
+        // GIVEN a configured broad IPv4 LAN network and a specific binding
+        let lan = vec![crate::config::ExposureLanNetwork {
+            engine_id: "default".into(),
+            cidr: "0.0.0.0/0".into(),
+        }];
+
+        // WHEN classifying saved or IPv4-mapped IPv6 Docker addresses
+        // THEN inactive mappings and wildcard addresses remain unknown, while mapped loopback is loopback
+        assert_eq!(
+            classify_binding_host("192.168.1.4", false, &lan).0,
+            "unknown"
+        );
+        assert_eq!(
+            classify_binding_host("::ffff:0.0.0.0", true, &lan).0,
+            "unknown"
+        );
+        assert_eq!(
+            classify_binding_host("::ffff:127.0.0.1", true, &lan).0,
+            "loopback"
+        );
+        let mapped_v6_lan = vec![crate::config::ExposureLanNetwork {
+            engine_id: "default".into(),
+            cidr: "::ffff:192.168.1.0/120".into(),
+        }];
+        assert_eq!(
+            classify_binding_host("::ffff:192.168.1.4", true, &mapped_v6_lan).0,
+            "lan"
+        );
+        assert_eq!(
+            classify_binding_host("::ffff:192.168.1.4", true, &lan).0,
+            "unknown"
+        );
+    }
 
     fn network(id: &str, name: &str) -> NetworkInfo {
         NetworkInfo {

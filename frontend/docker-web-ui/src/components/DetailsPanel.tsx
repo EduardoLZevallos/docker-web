@@ -137,6 +137,7 @@ function composeDependencies(topology: Topology, project?: string | null, servic
 
 interface DetailsPanelProps {
   topology: Topology | null;
+  exposureRows?: Topology['exposures'];
   visibleContainerIds: Set<string>;
   selection: NodeSelection | null;
   projectName: string | null;
@@ -144,7 +145,7 @@ interface DetailsPanelProps {
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, visibleContainerIds, selection, projectName, metricsEnabled, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, exposureRows, visibleContainerIds, selection, projectName, metricsEnabled, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'planned-service') {
@@ -359,6 +360,24 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, m
                   ? 'Running or paused: Docker-reported host mappings are shown as current bindings.'
                   : 'Not running or paused: all port rows are retained Docker metadata only and are not counted as current bindings.'}
               </p>
+            </dd>
+          </div>
+          <div className="details-grid-wide">
+            <dt>Service exposure evidence</dt>
+            <dd data-testid="details-container-exposures">
+              {(exposureRows ?? topology.exposures).filter((row) => row.container_id === container.id).length === 0 ? 'No exposure rows reported.' : (
+                <ul className="compact-list">
+                  {(exposureRows ?? topology.exposures).filter((row) => row.container_id === container.id).map((row) => (
+                    <li key={row.id} data-testid={`details-exposure-${row.id}`}>
+                      <strong>{row.classification}</strong> · {row.evidence} · {row.source} · {row.freshness}
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {topology.proxy_route_sources.some((source) => ['unavailable', 'stale', 'invalid'].includes(source.state)) && (
+                <p className="details-note" role="status">Some configured ingress evidence is unavailable or stale; Docker rows are retained independently.</p>
+              )}
+              <p className="details-note">These categories describe Docker bindings or explicit ingress configuration. Firewalls, routing, listening state, and external reachability are not probed.</p>
             </dd>
           </div>
           <div className="details-grid-wide">

@@ -8,12 +8,15 @@ interface TopologyFiltersProps {
   projects: string[];
   projectName: string;
   publishedOnly: boolean;
+  exposureFilter: 'all' | 'loopback' | 'lan' | 'public' | 'unknown';
+  exposureCount: number;
   profileStateFilter: 'all' | 'default' | 'active' | 'inactive';
   publishedCount: number;
   query: string;
   onChangeNetwork: (networkId: string) => void;
   onChangeProject: (projectName: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
+  onChangeExposure: (value: TopologyFiltersProps['exposureFilter']) => void;
   onChangeProfileState: (state: 'all' | 'default' | 'active' | 'inactive') => void;
   onReset: () => void;
 }
@@ -24,12 +27,15 @@ function TopologyFilters({
   projects,
   projectName,
   publishedOnly,
+  exposureFilter,
+  exposureCount,
   profileStateFilter,
   publishedCount,
   query,
   onChangeNetwork,
   onChangeProject,
   onChangePublishedOnly,
+  onChangeExposure,
   onChangeProfileState,
   onReset,
 }: TopologyFiltersProps) {
@@ -39,7 +45,7 @@ function TopologyFilters({
     const name = network.name.trim();
     if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
   }
-  const hasActiveFilters = Boolean(query.trim() || networkId || projectName || publishedOnly || profileStateFilter !== 'all');
+  const hasActiveFilters = Boolean(query.trim() || networkId || projectName || publishedOnly || exposureFilter !== 'all' || profileStateFilter !== 'all');
 
   return (
     <div
@@ -54,6 +60,15 @@ function TopologyFilters({
           <select id="project-filter" className="filter-select" value={projectName} onChange={(event) => onChangeProject(event.target.value)} data-testid="project-filter">
             <option value="">All projects</option>
             {projects.map((project) => <option key={project} value={project}>{project}</option>)}
+          </select>
+        </span>
+      </label>
+
+      <label className="filter-field" htmlFor="exposure-filter">
+        <span className="filter-label">Exposure ({exposureCount})</span>
+        <span className="filter-control">
+          <select id="exposure-filter" className="filter-select" value={exposureFilter} onChange={(event) => onChangeExposure(event.target.value as typeof exposureFilter)} data-testid="exposure-filter">
+            <option value="all">All categories</option><option value="loopback">Loopback</option><option value="lan">LAN</option><option value="public">Public ingress</option><option value="unknown">Unknown</option>
           </select>
         </span>
       </label>
@@ -110,7 +125,7 @@ function TopologyFilters({
       <details className="filter-help">
         <summary aria-label="Help: topology filters">Help</summary>
         <p>
-          Compose project filters containers by Docker Compose labels; containers without those labels remain visible when all projects are selected. Network membership filters containers by Docker-reported membership.
+          Exposure matches Docker bindings and configured ingress rows; counts reflect rows in the current search and project/network scope. Categories describe configured evidence only, not firewall, routing, listening, or reachability checks. If ingress source collection fails, known Docker rows remain visible and its source is marked unavailable. Compose project filters containers by Docker Compose labels; containers without those labels remain visible when all projects are selected. Network membership filters containers by Docker-reported membership.
           Search matches container names and status, network names, attachment
           IPs, and published host-port values. Published host ports counts
           running or paused containers with at least one Docker-reported

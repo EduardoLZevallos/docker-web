@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { Container, Network, NodeSelection } from "../types";
+import type { Container, Network, NodeSelection, Topology } from "../types";
 import {
   formatHostAddress,
   containerHealthLabel,
@@ -25,6 +25,7 @@ type SortKey =
 type SortDirection = "ascending" | "descending";
 interface TopologyTableProps {
   containers: Container[];
+  exposures: Topology['exposures'];
   networks: Network[];
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection) => void;
@@ -105,6 +106,7 @@ function sortInventory<T>(
 
 function TopologyTable({
   containers,
+  exposures,
   networks,
   selection,
   onSelect,
@@ -260,6 +262,7 @@ function TopologyTable({
               {header("project", "Project", "container")}
               {header("addresses", "IP addresses", "container")}
               {header("ports", "Published bindings", "container")}
+              <th scope="col">Exposure</th>
             </tr>
           </thead>
           <tbody>
@@ -322,6 +325,9 @@ function TopologyTable({
                         :{port.public} → {port.private}/{port.protocol}
                       </span>
                     ))}
+                </td>
+                <td data-testid={`table-exposure-${container.id}`}>
+                  {([...new Set(exposures.filter((row) => row.container_id === container.id).map((row) => row.classification))]).join(', ') || 'No exposure rows'}
                 </td>
               </tr>
             ))}

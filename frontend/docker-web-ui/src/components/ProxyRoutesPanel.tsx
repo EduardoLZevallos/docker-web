@@ -76,9 +76,9 @@ export default function ProxyRoutesPanel({ routes, sources, containers, projectN
             <tbody>
               {visibleRoutes.map((route, index) => {
                 const container = route.container_id ? inventory.get(route.container_id) : undefined;
-                const selectable = inventoryAvailable && route.enabled && route.resolution === 'resolved' && container;
+                const selectable = inventoryAvailable && route.enabled && route.freshness === 'fresh' && route.resolution === 'resolved' && container && (container.state === 'running' || container.state === 'paused');
                 const routeKey = JSON.stringify([route.provider, route.proxy_id, route.id]);
-                const rowKey = route.resolution === 'ambiguous' ? `${routeKey}:${index}` : routeKey;
+                const rowKey = `${routeKey}:${index}`;
                 return (
                   <tr key={rowKey}>
                     <td>

@@ -256,3 +256,33 @@ fn load_with_traefik_source_defaults_exposed_by_default_to_true() {
     // THEN Traefik's documented exposedByDefault behavior has a compatible default
     assert!(config.proxy_route_sources[0].exposed_by_default);
 }
+
+#[test_log::test]
+fn load_with_invalid_exposure_lan_scope_returns_validation_error() {
+    // GIVEN an exposure CIDR with an unconfigured engine or invalid address family prefix
+    for (engine, cidr) in [
+        ("another-engine", "198.18.48.0/24"),
+        ("default", "198.18.48.0/33"),
+        ("default", "fd00::/129"),
+    ] {
+        let content = format!(
+            r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        exposure_lan_networks:
+          - engine_id: {engine}
+            cidr: "{cidr}"
+        "#
+        );
+        let (_dir, config_path) = create_test_config(&content);
+
+        // WHEN the config loader validates the scope
+        let result = Config::load(config_path);
+
+        // THEN the entry cannot classify a binding on this engine
+        assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+    }
+}

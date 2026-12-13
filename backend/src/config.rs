@@ -109,6 +109,10 @@ pub struct Config {
     #[serde(default)]
     pub proxy_route_visibility: Vec<ProxyRouteVisibility>,
 
+    /// Explicit LAN CIDRs for published bindings on the named engine.
+    #[serde(default)]
+    pub exposure_lan_networks: Vec<ExposureLanNetwork>,
+
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
@@ -158,11 +162,32 @@ pub struct ProxyRouteVisibility {
     pub visibility: String,
 }
 
+/// An explicitly configured subnet considered LAN reachable on one engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ExposureLanNetwork {
+    pub engine_id: String,
+    pub cidr: String,
+}
+
 fn validate_socket_path(path: &str) -> Result<(), ValidationError> {
     if path.is_empty() {
         return Err(ValidationError::new("Socket path cannot be empty"));
     }
     Ok(())
+}
+
+fn valid_cidr(value: &str) -> bool {
+    let Some((address, prefix)) = value.split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u8>() else {
+        return false;
+    };
+    match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => prefix <= 32,
+        Ok(std::net::IpAddr::V6(_)) => prefix <= 128,
+        Err(_) => false,
+    }
 }
 
 fn validate_bind_address(address: &str) -> Result<(), ValidationError> {
@@ -242,6 +267,23 @@ impl Config {
                 ))
             })?;
         }
+        if let Ok(networks) = std::env::var("DOCKER_WEB_EXPOSURE_LAN_NETWORKS") {
+            config.exposure_lan_networks = serde_json::from_str(&networks).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_EXPOSURE_LAN_NETWORKS must be a JSON array of engine_id/cidr objects: {error}"
+                ))
+            })?;
+        }
+        if config
+            .exposure_lan_networks
+            .iter()
+            .any(|network| network.engine_id != "default" || !valid_cidr(&network.cidr))
+        {
+            return Err(ConfigError::ValidationError(
+                "Exposure LAN networks require a valid CIDR and the configured default engine"
+                    .into(),
+            ));
+        }
         if config.proxy_route_sources.iter().any(|source| {
             !matches!(source.provider.as_str(), "traefik" | "nginx_proxy_manager")
                 || source.path.as_deref().is_some_and(|path| {
@@ -275,22 +317,16 @@ impl Config {
                 "At most one Traefik Docker-label source may be configured per engine".into(),
             ));
         }
-        let mut visibility_keys = HashSet::new();
         if config.proxy_route_visibility.iter().any(|item| {
             !matches!(item.provider.as_str(), "traefik" | "nginx_proxy_manager")
                 || !matches!(item.visibility.as_str(), "lan_only" | "public")
                 || item.engine_id != "default"
                 || !valid_compose_identifier(&item.proxy_id)
                 || !valid_compose_identifier(&item.route_id)
-                || !visibility_keys.insert((
-                    item.engine_id.clone(),
-                    item.provider.clone(),
-                    item.proxy_id.clone(),
-                    item.route_id.clone(),
-                ))
         }) {
             return Err(ConfigError::ValidationError(
-                "Proxy route visibility requires unique default-engine keys and lan_only/public intent".into(),
+                "Proxy route visibility requires default-engine keys and lan_only/public intent"
+                    .into(),
             ));
         }
         if config.compose_sources.iter().any(|source| {

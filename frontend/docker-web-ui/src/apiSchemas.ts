@@ -152,9 +152,18 @@ const proxyRouteVisibilitySchema = v.object({
   engine_id: v.string(), provider: proxyProviderSchema, proxy_id: v.string(),
   route_id: v.string(), visibility: proxyVisibilitySchema,
 });
+const exposureSchema = v.object({
+  id: v.string(), engine_id: v.string(), container_id: nullableString, container_name: nullableString,
+  network_name: optionalNullableString,
+  kind: v.picklist(['binding', 'ingress']), classification: v.picklist(['loopback', 'lan', 'public', 'unknown']),
+  evidence: v.string(), source: v.string(), freshness: v.picklist(['current', 'metadata', 'unknown']),
+  binding: v.nullable(v.object({ host_ip: nullableString, published_port: v.number(), private_port: v.number(), protocol: v.string(), lan_cidr: nullableString })),
+  ingress: v.nullable(v.object({ provider: v.string(), proxy_id: v.string(), route_id: v.string(), hostnames: v.array(v.string()), upstream_scheme: v.string(), upstream_host: v.string(), upstream_port: v.number(), network_name: nullableString, diagnostic: nullableString, route_freshness: v.string(), source: v.string() })),
+});
 
 export type ProxyRoute = v.InferOutput<typeof proxyRouteSchema>;
 export type ProxyRouteSource = v.InferOutput<typeof proxyRouteSourceSchema>;
+export type Exposure = v.InferOutput<typeof exposureSchema>;
 
 const topologyEdgeSchema = v.object({
   source: v.string(),
@@ -174,6 +183,7 @@ export const topologySchema = v.object({
   proxy_routes: v.optional(v.array(proxyRouteSchema), []),
   proxy_route_sources: v.optional(v.array(proxyRouteSourceSchema), []),
   proxy_route_visibility: v.optional(v.array(proxyRouteVisibilitySchema), []),
+  exposures: v.optional(v.array(exposureSchema), []),
   networks: v.array(networkSchema),
   volumes: v.optional(v.array(volumeSchema), []),
   volume_inventory_degraded: v.optional(v.boolean(), false),
