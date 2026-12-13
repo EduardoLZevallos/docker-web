@@ -182,6 +182,10 @@ async fn assert_inactive_visible(
         "status must be a nonempty existing string, got {row:?}"
     );
     let record = row.unwrap();
+    assert_eq!(
+        record["health"], "stopped",
+        "inactive lifecycle masks health: {record}"
+    );
     assert_record_status(
         record,
         if wanted == "created" {
@@ -721,6 +725,9 @@ async fn health_fixture(h: &E2eHarness, healthy_after: bool) {
         .unwrap();
     wait_health(h, &id, "unhealthy").await;
     if healthy_after {
+        wait_api_health(h, &id, "unhealthy").await;
+    }
+    if healthy_after {
         let exec = h
             .docker
             .create_exec(
@@ -734,13 +741,16 @@ async fn health_fixture(h: &E2eHarness, healthy_after: bool) {
             .unwrap();
         h.docker.start_exec(&exec.id, None).await.unwrap();
         wait_health(h, &id, "healthy").await;
+        wait_api_health(h, &id, "healthy").await;
     }
     let wanted = if healthy_after {
         "healthy"
     } else {
         "unhealthy"
     };
-    assert_health_status(&record(h, &id, "running").await, wanted);
+    let row = record(h, &id, "running").await;
+    assert_health_status(&row, wanted);
+    assert_eq!(row["health"], wanted, "typed health state: {row}");
 }
 // Given an unhealthy container, when the API is read, then its exact health marker is visible.
 #[tokio::test]
@@ -751,6 +761,90 @@ async fn given_unhealthy_container_when_containers_read_then_health_marker_is_vi
 #[tokio::test]
 async fn given_recovered_healthy_container_when_containers_read_then_health_marker_is_visible() {
     E2eHarness::run(|h| Box::pin(health_fixture(h, true))).await
+}
+
+// GIVEN running containers with no check and an explicitly disabled check,
+// WHEN the inventory API is read, THEN it reports distinct sanitized states.
+#[tokio::test]
+async fn given_running_containers_without_checks_when_inventory_read_then_health_states_are_distinct()
+ {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let (net, _) = network(h, "health-no-check-net").await;
+            let without_check = create(
+                h,
+                "without-healthcheck",
+                &["sh", "-c", "sleep 300"],
+                &net,
+                None,
+                None,
+            )
+            .await;
+            let disabled = create(
+                h,
+                "disabled-healthcheck",
+                &["sh", "-c", "sleep 300"],
+                &net,
+                None,
+                Some(HealthConfig {
+                    test: Some(vec!["NONE".into()]),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            h.docker
+                .start_container(&without_check, None::<StartContainerOptions>)
+                .await
+                .unwrap();
+            h.docker
+                .start_container(&disabled, None::<StartContainerOptions>)
+                .await
+                .unwrap();
+            let deadline = Instant::now() + LIMIT;
+            loop {
+                let (status, body) = h.get("/api/containers").await;
+                assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+                let no_check = body
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == without_check));
+                let none = body
+                    .as_array()
+                    .and_then(|rows| rows.iter().find(|row| row["id"] == disabled));
+                if no_check.is_some_and(|row| row["health"] == "no_check")
+                    && none.is_some_and(|row| row["health"] == "none")
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "health states did not converge: {body}"
+                );
+                sleep(Duration::from_millis(250)).await;
+            }
+        })
+    })
+    .await;
+}
+
+async fn wait_api_health(h: &E2eHarness, id: &str, wanted: &str) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let (status, body) = h.get("/api/containers").await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+        if body
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == id))
+            .is_some_and(|row| row["health"] == wanted)
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "API health did not reach {wanted}: {body}"
+        );
+        sleep(Duration::from_millis(200)).await;
+    }
 }
 
 async fn wait_health(h: &E2eHarness, id: &str, wanted: &str) {

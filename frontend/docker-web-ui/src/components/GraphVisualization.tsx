@@ -228,7 +228,7 @@ function graphLabels(topology: Topology, measureText: TextWidth): Map<string, st
   const entries = [
     ...topology.containers.map((item) => ({
       key: `container:${item.id}`, id: item.id,
-      name: [item.name, item.compose_project, item.compose_service].filter(Boolean).join(' · '),
+      name: [item.health === 'unhealthy' ? 'UNHEALTHY' : null, item.name, item.compose_project, item.compose_service].filter(Boolean).join(' · '),
     })),
     ...topology.networks.map((item) => ({
       key: `network:${item.id}`, id: item.id, name: item.name,

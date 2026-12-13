@@ -11,6 +11,7 @@ import {
   getNetworkMembersWithAttachments,
   isCurrentBindingState,
   isInactiveState,
+  containerHealthLabel,
   textOrDash,
 } from '../utils/topology';
 import './DetailsPanel.css';
@@ -161,6 +162,12 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
             <dt>Docker state</dt>
             <dd data-testid="details-container-state">
               {textOrDash(container.state)}
+            </dd>
+          </div>
+          <div>
+            <dt>Health check</dt>
+            <dd data-testid="details-container-health" className={container.health === 'unhealthy' ? 'health-unhealthy' : undefined}>
+              {containerHealthLabel(container.health)}
             </dd>
           </div>
           <div>

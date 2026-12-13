@@ -1,5 +1,6 @@
 import { expect, test } from "./support/test";
 import { openApp } from "./support/ui";
+import { innerDocker, sleep } from "./support/docker";
 
 test("topology_table_sorts_numeric_bindings_and_preserves_view_selection_after_refresh", async ({
   page,
@@ -67,4 +68,36 @@ test("topology_table_sorts_numeric_bindings_and_preserves_view_selection_after_r
   ).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByTestId("details-panel")).toBeVisible();
   expect(first.id).not.toBe(second.id);
+});
+
+test("container_health_transition_is_visible_in_details_table_list_and_graph", async ({ page, docker }) => {
+  // GIVEN an isolated container whose Docker health check can transition between failing and passing.
+  const network = await docker.createNetwork("health-table-net");
+  const container = await docker.createContainer("health-transition", {
+    networks: [network.name],
+    command: ["sh", "-c", "sleep 300"],
+    healthCheck: { command: "test -f /tmp/healthy", interval: "1s", retries: 1 },
+  });
+  const dockerHealth = async () => innerDocker(docker.env, ["inspect", "--format", "{{.State.Health.Status}}", container.id]);
+  const waitForHealth = async (wanted: string) => {
+    await expect.poll(dockerHealth, { timeout: 30_000, intervals: [200, 500, 1_000] }).toBe(wanted);
+  };
+  await waitForHealth("unhealthy");
+
+  // WHEN the real UI reads the unhealthy container and the check recovers then fails again.
+  await openApp(page);
+  await page.getByRole("button", { name: "Table", exact: true }).click();
+  await page.getByRole("table", { name: "Container inventory" }).getByRole("button", { name: container.name }).click();
+  await expect(page.getByTestId("details-container-health")).toHaveText("Unhealthy");
+  await expect(page.getByTestId(`container-health-${container.id}`)).toHaveText("Unhealthy");
+  innerDocker(docker.env, ["exec", container.id, "touch", "/tmp/healthy"]);
+  await waitForHealth("healthy");
+  await expect(page.getByTestId("details-container-health")).toHaveText("Healthy", { timeout: 30_000 });
+  innerDocker(docker.env, ["exec", container.id, "rm", "-f", "/tmp/healthy"]);
+  await waitForHealth("unhealthy");
+  await expect(page.getByTestId("details-container-health")).toHaveText("Unhealthy", { timeout: 30_000 });
+
+  // THEN the graph label retains the unhealthy marker so long names cannot hide it.
+  await page.getByRole("button", { name: "Graph", exact: true }).click();
+  await expect.poll(async () => page.evaluate(() => window.__DOCKER_WEB_GRAPH__?.getSnapshot().nodes.some((node) => node.label.includes("UNHEALTHY")))).toBe(true);
 });

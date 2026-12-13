@@ -12,6 +12,19 @@ import { parseIpAddress, stripIpAddressBrackets } from './ipAddress.ts';
 
 export type HostBindingKind = 'unknown' | 'wildcard' | 'loopback' | 'specific';
 
+export function containerHealthLabel(health: Container['health']): string {
+  switch (health) {
+    case 'starting': return 'Starting';
+    case 'healthy': return 'Healthy';
+    case 'unhealthy': return 'Unhealthy';
+    case 'no_check': return 'No health check';
+    case 'none': return 'Health check disabled';
+    case 'configured_missing': return 'Health state unavailable';
+    case 'stopped': return 'Stopped';
+    default: return 'Health status unknown';
+  }
+}
+
 export interface HostBindingClassification {
   kind: HostBindingKind;
   address: string | null;
@@ -310,6 +323,7 @@ export function filterTopology(
   return {
     topology: { containers: matchedContainers, networks, edges, timestamp: topology.timestamp,
       volumes, volume_inventory_degraded: topology.volume_inventory_degraded,
+      health_inventory_degraded: topology.health_inventory_degraded,
       planned_services: plannedServices, compose_diagnostics: topology.compose_diagnostics,
       compose_dependencies: topology.compose_dependencies },
     active, query, networkId, projectName, publishedOnly,

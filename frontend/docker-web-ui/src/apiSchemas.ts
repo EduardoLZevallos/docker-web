@@ -54,6 +54,7 @@ const containerSchema = v.object({
   compose_service: optionalNullableString,
   status: v.string(),
   state: optionalNullableString,
+  health: v.optional(v.nullable(v.picklist(['starting', 'healthy', 'unhealthy', 'no_check', 'none', 'configured_missing', 'unknown', 'stopped'])), null),
   network_mode: v.optional(nullableString),
   created: v.pipe(v.number(), v.finite()),
   ports: v.array(containerPortSchema),
@@ -97,6 +98,7 @@ export const topologySchema = v.object({
   networks: v.array(networkSchema),
   volumes: v.optional(v.array(volumeSchema), []),
   volume_inventory_degraded: v.optional(v.boolean(), false),
+  health_inventory_degraded: v.optional(v.boolean(), false),
   edges: v.array(v.object({ source: v.string(), target: v.string(), kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency', 'mount'])), condition: v.optional(v.nullable(v.string())), destination: v.optional(v.string()), read_only: optionalNullableBoolean })),
   timestamp: v.string(),
 });

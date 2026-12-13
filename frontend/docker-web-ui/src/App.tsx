@@ -294,10 +294,15 @@ function App() {
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
 
+  const visibleHealthTopology = useMemo(() => {
+    if (!topology || !topologyError) return topology;
+    return { ...topology, containers: topology.containers.map((container) => ({ ...container, health: 'unknown' as const })) };
+  }, [topology, topologyError]);
+
   const display = useMemo(
     () =>
-      topology
-        ? filterTopology(topology, query, {
+      visibleHealthTopology
+        ? filterTopology(visibleHealthTopology, query, {
             networkId: networkId || null,
             projectName: projectName || null,
             publishedOnly,
@@ -305,7 +310,7 @@ function App() {
             pinnedNetworkId,
           })
         : null,
-    [topology, query, networkId, projectName, publishedOnly, profileStateFilter, pinnedNetworkId],
+    [visibleHealthTopology, query, networkId, projectName, publishedOnly, profileStateFilter, pinnedNetworkId],
   );
   const visibleContainerIds = useMemo(
     () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
@@ -626,6 +631,11 @@ function App() {
               <span className="notice-detail">{topologyError}</span>
             </div>
           )}
+          {topology?.health_inventory_degraded && !topologyError && (
+            <div className="notice notice-info" role="status" data-testid="health-inventory-warning">
+              Some container health checks are unknown because health collection is bounded or unavailable.
+            </div>
+          )}
         </div>
 
         <div className="filter-toolbar" data-testid="filter-toolbar">
@@ -688,7 +698,7 @@ function App() {
             />
             {selection && (
               <DetailsPanel
-                topology={topology}
+                topology={visibleHealthTopology}
                 visibleContainerIds={visibleContainerIds}
                 selection={selection}
                 projectName={projectName || null}

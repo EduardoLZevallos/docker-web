@@ -7,8 +7,9 @@ use bollard::query_parameters::{
 use bollard::{ClientVersion, Docker};
 use serde::Serialize;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 
 use crate::config::Config;
 
@@ -29,6 +30,71 @@ pub struct DockerClient {
     client: Docker,
     events: Arc<broadcast::Sender<TopologyEvent>>,
     events_http: Option<reqwest::Client>,
+    health_cache: Arc<Mutex<HealthCache>>,
+    health_collector: Arc<Mutex<()>>,
+}
+
+const HEALTH_COLLECTION_BUDGET: usize = 2;
+const HEALTH_COLLECTION_INTERVAL: Duration = Duration::from_secs(1);
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(120);
+const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const HEALTH_INSPECT_TIMEOUT: Duration = Duration::from_millis(600);
+
+#[derive(Default)]
+struct HealthCache {
+    entries: HashMap<String, (ContainerHealth, Instant)>,
+    revisions: HashMap<String, u64>,
+    last_collection: Option<Instant>,
+    invalidated: HashSet<String>,
+    epoch: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeHealthInspect {
+    #[serde(rename = "Config")]
+    config: Option<SafeHealthConfig>,
+    #[serde(rename = "State")]
+    state: Option<SafeHealthState>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeHealthConfig {
+    #[serde(rename = "Healthcheck")]
+    healthcheck: Option<SafeHealthCheck>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeHealthCheck {
+    #[serde(rename = "Test")]
+    test: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeHealthState {
+    #[serde(rename = "Status")]
+    status: Option<String>,
+    #[serde(rename = "Health")]
+    health: Option<SafeHealthStatus>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeHealthStatus {
+    #[serde(rename = "Status")]
+    status: Option<String>,
+}
+
+/// Sanitized health state, separate from Docker's container lifecycle state.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerHealth {
+    Starting,
+    Healthy,
+    Unhealthy,
+    NoCheck,
+    None,
+    ConfiguredMissing,
+    Unknown,
+    Stopped,
 }
 
 /// Sanitized topology invalidation emitted from the Docker engine.
@@ -42,6 +108,53 @@ pub struct TopologyEvent {
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
     value.filter(|value| !value.trim().is_empty())
+}
+
+fn valid_container_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn health_from_inspect(inspect: &SafeHealthInspect) -> ContainerHealth {
+    let Some(config) = inspect.config.as_ref() else {
+        return ContainerHealth::Unknown;
+    };
+    let Some(lifecycle) = inspect
+        .state
+        .as_ref()
+        .and_then(|state| state.status.as_deref())
+    else {
+        return ContainerHealth::Unknown;
+    };
+    if !matches!(lifecycle, "running" | "paused" | "restarting") {
+        return ContainerHealth::Stopped;
+    }
+    let configured = config.healthcheck.as_ref();
+    let Some(check) = configured else {
+        return ContainerHealth::NoCheck;
+    };
+    if check
+        .test
+        .as_ref()
+        .and_then(|test| test.first())
+        .is_some_and(|test| test == "NONE")
+    {
+        return ContainerHealth::None;
+    }
+    match inspect
+        .state
+        .as_ref()
+        .and_then(|state| state.health.as_ref())
+        .and_then(|health| health.status.as_deref())
+    {
+        Some("starting") => ContainerHealth::Starting,
+        Some("healthy") => ContainerHealth::Healthy,
+        Some("unhealthy") => ContainerHealth::Unhealthy,
+        Some("none") => ContainerHealth::ConfiguredMissing,
+        _ => ContainerHealth::ConfiguredMissing,
+    }
 }
 
 fn sanitized_event(message: bollard::models::EventMessage) -> Option<TopologyEvent> {
@@ -120,6 +233,8 @@ impl DockerClient {
             },
         )?;
         let (events, _) = broadcast::channel(32);
+        let health_cache = Arc::new(Mutex::new(HealthCache::default()));
+        let health_collector = Arc::new(Mutex::new(()));
         #[cfg(unix)]
         let events_http = Some(
             reqwest::Client::builder()
@@ -152,6 +267,8 @@ impl DockerClient {
             client,
             events: Arc::new(events),
             events_http,
+            health_cache,
+            health_collector,
         })
     }
 
@@ -169,6 +286,7 @@ impl DockerClient {
             return;
         };
         let events = self.events.clone();
+        let health_cache = self.health_cache.clone();
         tokio::spawn(async move {
             let mut backoff = std::time::Duration::from_secs(1);
             let filters = r#"{"type":["container","network","volume"]}"#;
@@ -194,6 +312,12 @@ impl DockerClient {
                     backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                     continue;
                 };
+                {
+                    let mut cache = health_cache.lock().await;
+                    cache.epoch = cache.epoch.wrapping_add(1);
+                    cache.entries.clear();
+                    cache.invalidated.clear();
+                }
                 let _ = events.send(TopologyEvent {
                     engine_id: "default".into(),
                     kind: "reconcile",
@@ -222,6 +346,13 @@ impl DockerClient {
                                     if byte == b'\n' {
                                         if let Ok(message) = serde_json::from_slice::<bollard::models::EventMessage>(&line)
                                             && let Some(event) = sanitized_event(message) {
+                                            if (event.kind == "health_status" || event.kind == "container")
+                                                && let Some(id) = event.resource_id.as_deref() {
+                                                let mut cache = health_cache.lock().await;
+                                                cache.entries.remove(id);
+                                                *cache.revisions.entry(id.to_string()).or_default() += 1;
+                                                cache.invalidated.insert(id.to_string());
+                                            }
                                             if pending.len() < 32 || pending.contains_key(&(event.kind, event.resource_id.clone())) {
                                                 pending.insert((event.kind, event.resource_id.clone()), event);
                                             } else {
@@ -260,12 +391,200 @@ impl DockerClient {
     pub async fn list_containers(&self) -> Result<Vec<ContainerInfo>, DockerError> {
         let options = Some(ListContainersOptionsBuilder::new().all(true).build());
 
-        let containers = self.client.list_containers(options).await?;
+        let containers = match self.client.list_containers(options).await {
+            Ok(containers) => containers,
+            Err(error) => {
+                let mut cache = self.health_cache.lock().await;
+                cache.entries.clear();
+                cache.invalidated.clear();
+                cache.epoch = cache.epoch.wrapping_add(1);
+                return Err(error.into());
+            }
+        };
 
-        Ok(containers
+        let mut containers: Vec<_> = containers
             .into_iter()
             .map(Self::container_info_from_summary)
-            .collect())
+            .collect();
+        self.enrich_container_health(&mut containers).await;
+        Ok(containers)
+    }
+
+    async fn enrich_container_health(&self, containers: &mut [ContainerInfo]) {
+        for container in containers.iter_mut() {
+            container.health = Some(ContainerHealth::Unknown);
+        }
+        let mut cache = self.health_cache.lock().await;
+        let now = Instant::now();
+        for container in containers.iter_mut() {
+            if container.state.is_none() {
+                container.health = Some(ContainerHealth::Unknown);
+            } else if !matches!(
+                container.state.as_deref(),
+                Some("running" | "paused" | "restarting")
+            ) {
+                container.health = Some(ContainerHealth::Stopped);
+                cache.entries.remove(&container.id);
+            } else if let Some((health, cached_at)) = cache.entries.get(&container.id)
+                && now.duration_since(*cached_at) < HEALTH_CACHE_TTL
+            {
+                container.health = Some(*health);
+            } else {
+                container.health = Some(ContainerHealth::Unknown);
+            }
+        }
+        drop(cache);
+        let Ok(_collector) = self.health_collector.try_lock() else {
+            return;
+        };
+        let mut cache = self.health_cache.lock().await;
+        let now = Instant::now();
+        let mut eligible: Vec<usize> = containers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                (matches!(
+                    item.state.as_deref(),
+                    Some("running" | "paused" | "restarting")
+                ) && cache
+                    .entries
+                    .get(&item.id)
+                    .is_none_or(|(_, at)| now.duration_since(*at) >= HEALTH_REFRESH_INTERVAL)
+                    && valid_container_id(&item.id))
+                .then_some(index)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        if let Some(last) = cache
+            .last_collection
+            .filter(|last| now.duration_since(*last) < HEALTH_COLLECTION_INTERVAL)
+        {
+            if !eligible
+                .iter()
+                .any(|index| cache.invalidated.contains(&containers[*index].id))
+            {
+                return;
+            }
+            let delay = HEALTH_COLLECTION_INTERVAL.saturating_sub(now.duration_since(last));
+            drop(cache);
+            tokio::time::sleep(delay).await;
+            cache = self.health_cache.lock().await;
+            let now = Instant::now();
+            eligible.retain(|index| {
+                let id = &containers[*index].id;
+                cache.invalidated.contains(id)
+                    || cache
+                        .entries
+                        .get(id)
+                        .is_none_or(|(_, at)| now.duration_since(*at) >= HEALTH_REFRESH_INTERVAL)
+            });
+            if eligible.is_empty()
+                || cache
+                    .last_collection
+                    .is_some_and(|last| now.duration_since(last) < HEALTH_COLLECTION_INTERVAL)
+            {
+                return;
+            }
+        }
+        eligible.sort_by_key(|index| {
+            let id = &containers[*index].id;
+            (
+                !cache.invalidated.contains(id),
+                cache.entries.get(id).map(|(_, at)| *at),
+            )
+        });
+        let mut batch = Vec::with_capacity(HEALTH_COLLECTION_BUDGET);
+        if let Some(first) = eligible.first().copied() {
+            batch.push(first);
+            let first_is_invalidated = cache.invalidated.contains(&containers[first].id);
+            let second = if first_is_invalidated {
+                eligible
+                    .iter()
+                    .copied()
+                    .skip(1)
+                    .find(|index| !cache.invalidated.contains(&containers[*index].id))
+                    .or_else(|| eligible.get(1).copied())
+            } else {
+                eligible.get(1).copied()
+            };
+            if let Some(second) = second {
+                batch.push(second);
+            }
+        }
+        cache.last_collection = Some(Instant::now());
+        let epoch = cache.epoch;
+        let versions: Vec<_> = batch
+            .iter()
+            .map(|index| {
+                let id = &containers[*index].id;
+                (id.clone(), *cache.revisions.get(id).unwrap_or(&0))
+            })
+            .collect();
+        drop(cache);
+
+        for (index, (id, revision)) in batch.into_iter().zip(versions) {
+            let health = self.inspect_health(&id).await;
+            let mut cache = self.health_cache.lock().await;
+            if cache.epoch == epoch && cache.revisions.get(&id).copied().unwrap_or(0) == revision {
+                cache.entries.insert(id.clone(), (health, Instant::now()));
+                cache.invalidated.remove(&id);
+                containers[index].health = Some(health);
+            }
+        }
+        let inventory_ids: HashSet<&str> = containers.iter().map(|item| item.id.as_str()).collect();
+        let mut cache = self.health_cache.lock().await;
+        cache
+            .entries
+            .retain(|id, _| inventory_ids.contains(id.as_str()));
+        cache
+            .revisions
+            .retain(|id, _| inventory_ids.contains(id.as_str()));
+        cache
+            .invalidated
+            .retain(|id| inventory_ids.contains(id.as_str()));
+    }
+
+    async fn inspect_health(&self, id: &str) -> ContainerHealth {
+        tokio::time::timeout(HEALTH_INSPECT_TIMEOUT, self.inspect_health_response(id))
+            .await
+            .unwrap_or(ContainerHealth::Unknown)
+    }
+
+    async fn inspect_health_response(&self, id: &str) -> ContainerHealth {
+        let Some(http) = self.events_http.as_ref() else {
+            return ContainerHealth::Unknown;
+        };
+        let Ok(response) = tokio::time::timeout(
+            HEALTH_INSPECT_TIMEOUT,
+            http.get(format!("http://localhost/v1.44/containers/{id}/json"))
+                .send(),
+        )
+        .await
+        else {
+            return ContainerHealth::Unknown;
+        };
+        let Ok(response) = response else {
+            return ContainerHealth::Unknown;
+        };
+        if !response.status().is_success() {
+            return ContainerHealth::Unknown;
+        }
+        let mut body = Vec::with_capacity(16_384);
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+            let Ok(chunk) = chunk else {
+                return ContainerHealth::Unknown;
+            };
+            if body.len() + chunk.len() > 65_536 {
+                return ContainerHealth::Unknown;
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<SafeHealthInspect>(&body)
+            .map(|inspect| health_from_inspect(&inspect))
+            .unwrap_or(ContainerHealth::Unknown)
     }
 
     fn container_info_from_summary(c: ContainerSummary) -> ContainerInfo {
@@ -299,6 +618,7 @@ impl DockerClient {
                 .and_then(|value| normalize_optional_string(Some(value))),
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
+            health: None,
             network_mode,
             created: c.created.unwrap_or_default(),
             ports: if shares_namespace {
@@ -361,7 +681,16 @@ impl DockerClient {
     pub async fn list_networks(&self) -> Result<Vec<NetworkInfo>, DockerError> {
         let options = Some(ListNetworksOptions::default());
 
-        let networks = self.client.list_networks(options).await?;
+        let networks = match self.client.list_networks(options).await {
+            Ok(networks) => networks,
+            Err(error) => {
+                let mut cache = self.health_cache.lock().await;
+                cache.entries.clear();
+                cache.invalidated.clear();
+                cache.epoch = cache.epoch.wrapping_add(1);
+                return Err(error.into());
+            }
+        };
 
         Ok(networks
             .into_iter()
@@ -473,6 +802,8 @@ pub struct ContainerInfo {
     ///
     /// `null` when Docker omits the state or reports an empty string.
     pub state: Option<String>,
+    /// Sanitized Docker health-check state, independent of container lifecycle state.
+    pub health: Option<ContainerHealth>,
     /// Docker HostConfig.NetworkMode from the container list response.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_mode: Option<String>,
@@ -522,6 +853,53 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn health_projection_separates_config_and_runtime_states() {
+        // GIVEN partial inspect projections that contain no health command or execution output.
+        let configured_missing: SafeHealthInspect = serde_json::from_value(serde_json::json!({
+            "Config": {"Healthcheck": {"Test": ["CMD-SHELL", "private-command"]}, "Env": ["TOKEN=private-env"]},
+            "State": {"Status": "running", "Health": {"Log": [{"Output": "private-output"}]}}
+        })).unwrap();
+        let disabled: SafeHealthInspect = serde_json::from_value(serde_json::json!({
+            "Config": {"Healthcheck": {"Test": ["NONE"]}},
+            "State": {"Status": "running"}
+        }))
+        .unwrap();
+        let no_check: SafeHealthInspect = serde_json::from_value(serde_json::json!({
+            "Config": {"Healthcheck": null}, "State": {"Status": "running"}
+        }))
+        .unwrap();
+        let stopped: SafeHealthInspect = serde_json::from_value(serde_json::json!({
+            "Config": {"Healthcheck": {"Test": ["CMD", "check"]}},
+            "State": {"Status": "exited", "Health": {"Status": "healthy"}}
+        }))
+        .unwrap();
+        let unavailable: SafeHealthInspect = serde_json::from_value(serde_json::json!({
+            "State": {"Status": "running"}
+        }))
+        .unwrap();
+
+        // WHEN the health projection maps configured and runtime state separately.
+        let results = [
+            health_from_inspect(&configured_missing),
+            health_from_inspect(&disabled),
+            health_from_inspect(&no_check),
+            health_from_inspect(&stopped),
+            health_from_inspect(&unavailable),
+        ];
+
+        // THEN missing runtime data, NONE, no check, stopped, and unavailable config stay distinct and sanitized.
+        assert!(matches!(results[0], ContainerHealth::ConfiguredMissing));
+        assert!(matches!(results[1], ContainerHealth::None));
+        assert!(matches!(results[2], ContainerHealth::NoCheck));
+        assert!(matches!(results[3], ContainerHealth::Stopped));
+        assert!(matches!(results[4], ContainerHealth::Unknown));
+        let serialized = serde_json::to_string(&results).unwrap();
+        assert!(!serialized.contains("private-command"));
+        assert!(!serialized.contains("private-env"));
+        assert!(!serialized.contains("private-output"));
+    }
 
     fn summary(state: Option<&str>) -> ContainerSummary {
         ContainerSummary {
