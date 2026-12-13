@@ -1,18 +1,77 @@
 use std::collections::HashMap;
 
+use bollard::container::LogOutput;
 use bollard::models::{ContainerSummary, PortTypeEnum};
-use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOptions};
+use bollard::query_parameters::{
+    ListContainersOptionsBuilder, ListNetworksOptions, LogsOptionsBuilder,
+};
 use bollard::{ClientVersion, Docker};
+use futures_util::StreamExt;
+use futures_util::stream::BoxStream;
 use thiserror::Error;
 
 use crate::config::Config;
+use crate::logs::{LogEntry, parse_log_chunk};
+
+/// Number of parsed log entries buffered between Docker and the HTTP body.
+const LOG_CHANNEL_CAPACITY: usize = 64;
 
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
 pub enum DockerError {
+    /// The requested container does not exist.
+    #[error("Container not found")]
+    ContainerNotFound,
+    /// The container's logging driver does not support reading logs.
+    #[error("Container logs are not supported")]
+    LogsUnsupported,
+    /// Docker rejected the request because of rate limiting.
+    #[error("Docker rate limit exceeded")]
+    RateLimited,
     /// The Docker daemon is unreachable or the connection was lost.
     #[error("Failed to connect to Docker daemon: {0}")]
     ConnectionError(#[from] bollard::errors::Error),
+}
+
+/// Return whether a Docker 500 message says the logging driver cannot be read.
+fn message_reports_unsupported_logs(message: &str) -> bool {
+    message.contains("logging driver")
+        || (message.contains("log")
+            && (message.contains("unsupported") || message.contains("not supported")))
+}
+
+/// Map a bollard error from a logs request to a typed [`DockerError`].
+fn map_logs_error(error: bollard::errors::Error) -> DockerError {
+    if let bollard::errors::Error::DockerResponseServerError {
+        status_code,
+        message,
+    } = &error
+    {
+        let message = message.to_ascii_lowercase();
+        if *status_code == 404 || message.contains("no such container") {
+            return DockerError::ContainerNotFound;
+        }
+        if *status_code == 501
+            || (*status_code == 500 && message_reports_unsupported_logs(&message))
+        {
+            return DockerError::LogsUnsupported;
+        }
+        if *status_code == 429 {
+            return DockerError::RateLimited;
+        }
+    }
+    DockerError::ConnectionError(error)
+}
+
+/// Split a bollard log output into its stream name and decoded text.
+fn log_output_parts(output: LogOutput) -> (&'static str, String) {
+    let (stream, message) = match output {
+        LogOutput::StdOut { message } => ("stdout", message),
+        LogOutput::StdErr { message } => ("stderr", message),
+        LogOutput::StdIn { message } => ("stdin", message),
+        LogOutput::Console { message } => ("console", message),
+    };
+    (stream, String::from_utf8_lossy(&message).into_owned())
 }
 
 /// Client for querying the local Docker daemon via its Unix socket.
@@ -54,6 +113,78 @@ impl DockerClient {
     pub async fn ping(&self) -> Result<(), DockerError> {
         self.client.ping().await?;
         Ok(())
+    }
+
+    fn logs_options(follow: bool, tail: &str) -> bollard::query_parameters::LogsOptions {
+        LogsOptionsBuilder::new()
+            .follow(follow)
+            .stdout(true)
+            .stderr(true)
+            .since(0)
+            .until(0)
+            .timestamps(true)
+            .tail(tail)
+            .build()
+    }
+
+    /// Probe the logs endpoint without opening a follow stream.
+    ///
+    /// This drives a finite `tail=0&follow=false` request far enough to surface
+    /// Docker response errors before the API commits to streaming headers.
+    pub async fn probe_logs(&self, container_id: &str) -> Result<(), DockerError> {
+        let options = Self::logs_options(false, "0");
+        let mut stream = self.client.logs(container_id, Some(options));
+        match stream.next().await {
+            Some(Ok(_)) | None => Ok(()),
+            Some(Err(error)) => Err(map_logs_error(error)),
+        }
+    }
+
+    /// Stream parsed log entries for a container.
+    ///
+    /// The bollard stream borrows the Docker client, so an owned task drives it
+    /// and forwards entries through a channel. The returned stream is therefore
+    /// `'static`; dropping it closes the channel, stops the task, and cancels
+    /// the underlying Docker request.
+    pub fn container_logs(
+        &self,
+        container_id: &str,
+        follow: bool,
+        tail: &str,
+    ) -> BoxStream<'static, Result<LogEntry, DockerError>> {
+        let docker = self.client.clone();
+        let container_id = container_id.to_owned();
+        let options = Self::logs_options(follow, tail);
+        let (sender, receiver) = tokio::sync::mpsc::channel(LOG_CHANNEL_CAPACITY);
+
+        tokio::spawn(async move {
+            let mut stream = docker.logs(&container_id, Some(options));
+            loop {
+                tokio::select! {
+                    _ = sender.closed() => break,
+                    output = stream.next() => match output {
+                        Some(Ok(output)) => {
+                            let (stream_name, text) = log_output_parts(output);
+                            for entry in parse_log_chunk(&text, stream_name) {
+                                if sender.send(Ok(entry)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Some(Err(error)) => {
+                            let _ = sender.send(Err(map_logs_error(error))).await;
+                            return;
+                        }
+                        None => return,
+                    },
+                }
+            }
+        });
+
+        Box::pin(futures_util::stream::unfold(
+            receiver,
+            |mut receiver| async move { receiver.recv().await.map(|item| (item, receiver)) },
+        ))
     }
 
     /// List all containers, including inactive ones, with their ports and network attachments.
@@ -521,6 +652,55 @@ mod tests {
         let json = serde_json::to_value(&info).expect("network info serializes");
         assert!(json["ipam_configs"][0]["subnet"].is_null());
         assert!(json["ipam_configs"][0]["gateway"].is_null());
+    }
+
+    fn docker_status(status_code: u16, message: &str) -> bollard::errors::Error {
+        bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn map_logs_error_docker_statuses_map_to_typed_variants() {
+        // GIVEN Docker responses for missing containers, unsupported drivers, and rate limits.
+        // WHEN each response is mapped to a DockerError.
+        // THEN the dedicated variants are selected without exposing daemon text.
+        assert!(matches!(
+            map_logs_error(docker_status(404, "page not found")),
+            DockerError::ContainerNotFound
+        ));
+        assert!(matches!(
+            map_logs_error(docker_status(400, "No such container: deadbeef")),
+            DockerError::ContainerNotFound
+        ));
+        assert!(matches!(
+            map_logs_error(docker_status(
+                500,
+                "configured logging driver does not support reading"
+            )),
+            DockerError::LogsUnsupported
+        ));
+        assert!(matches!(
+            map_logs_error(docker_status(501, "not implemented")),
+            DockerError::LogsUnsupported
+        ));
+        assert!(matches!(
+            map_logs_error(docker_status(429, "too many requests")),
+            DockerError::RateLimited
+        ));
+    }
+
+    #[test]
+    fn map_logs_error_unrelated_failure_stays_connection_error() {
+        // GIVEN an unrelated Docker server failure.
+        let error = docker_status(503, "service unavailable");
+
+        // WHEN the response is mapped to a DockerError.
+        let mapped = map_logs_error(error);
+
+        // THEN it remains the generic connection error variant.
+        assert!(matches!(mapped, DockerError::ConnectionError(_)));
     }
 }
 

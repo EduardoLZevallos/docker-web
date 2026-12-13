@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-const PORT = 5173;
+const PORT = Number(process.env.E2E_PORT ?? 5173);
 const FRONTEND_URL = `http://localhost:${PORT}`;
 
 function backendOrigin(): string {
@@ -34,8 +34,8 @@ const BACKEND_URL = backendOrigin();
 const UI_PREBUILT = process.env.E2E_UI_PREBUILT === 'true';
 const PREVIEW_PID_FILE = process.env.E2E_PREVIEW_PID_FILE?.trim();
 const PREVIEW_COMMAND = PREVIEW_PID_FILE
-  ? `echo $$ > ${JSON.stringify(PREVIEW_PID_FILE)}; exec npm run preview`
-  : 'npm run preview';
+  ? `echo $$ > ${JSON.stringify(PREVIEW_PID_FILE)}; exec npm run preview -- --port ${PORT} --strictPort`
+  : `npm run preview -- --port ${PORT} --strictPort`;
 const WEB_SERVER_COMMAND = UI_PREBUILT
   ? PREVIEW_COMMAND
   : `npm run build:e2e && ${PREVIEW_COMMAND}`;

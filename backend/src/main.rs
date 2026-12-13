@@ -2,8 +2,9 @@ use std::{future::Future, io};
 
 use actix_cors::Cors;
 use actix_web::{App, HttpServer, http, middleware::Logger, web};
-use docker_web::{api, config::Config, docker::DockerClient};
+use docker_web::{api, config::Config, docker::DockerClient, logs::LogStreamState};
 use log::info;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send> {
@@ -64,7 +65,15 @@ async fn main() -> std::io::Result<()> {
 
     let bind_address = config.bind_address.clone();
     info!("Starting server on {}", bind_address);
-    let shutdown_signal = shutdown_signal()?;
+
+    let shutdown_token = CancellationToken::new();
+    let log_stream_state = web::Data::new(LogStreamState::new(shutdown_token.clone()));
+    let http_shutdown = shutdown_signal()?;
+    let shutdown_with_stream_cancel = async move {
+        http_shutdown.await;
+        shutdown_token.cancel();
+    };
+
     // This custom hook handles SIGTERM and SIGINT; SIGQUIT remains OS-default.
     let server = HttpServer::new(move || {
         let cors = Cors::default()
@@ -78,10 +87,11 @@ async fn main() -> std::io::Result<()> {
             .wrap(cors)
             .app_data(web::Data::new(docker_client.clone()))
             .app_data(web::Data::new(config.clone()))
+            .app_data(log_stream_state.clone())
             .wrap(Logger::default())
             .service(web::scope("/api").configure(api::configure_routes))
     })
-    .shutdown_signal(shutdown_signal)
+    .shutdown_signal(shutdown_with_stream_cancel)
     .bind(&bind_address)?
     .run();
 
