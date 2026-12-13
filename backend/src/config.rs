@@ -101,6 +101,14 @@ pub struct Config {
     #[serde(default)]
     pub compose_sources: Vec<ComposeSource>,
 
+    /// Explicit reverse-proxy configuration exports. Paths must be mounted read-only.
+    #[serde(default)]
+    pub proxy_route_sources: Vec<ProxyRouteSource>,
+
+    /// Operator supplied LAN/public intent consumed by the exposure view.
+    #[serde(default)]
+    pub proxy_route_visibility: Vec<ProxyRouteVisibility>,
+
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
@@ -116,6 +124,38 @@ pub struct ComposeSource {
     /// Profiles explicitly activated for this project. Omitted profiles remain inactive.
     #[serde(default)]
     pub active_profiles: Vec<String>,
+}
+
+/// One opt-in reverse-proxy source on the default Docker engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ProxyRouteSource {
+    #[validate(length(min = 1, max = 32))]
+    pub provider: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Explicit Docker network used to resolve NPM upstream addresses.
+    #[serde(default)]
+    pub network: Option<String>,
+    /// Stable proxy identity, required for Traefik label attribution and optional for NPM.
+    #[serde(default)]
+    pub proxy_id: Option<String>,
+    /// Traefik Docker-provider `exposedByDefault` setting used for label eligibility.
+    #[serde(default = "default_proxy_exposed_by_default")]
+    pub exposed_by_default: bool,
+}
+
+fn default_proxy_exposed_by_default() -> bool {
+    true
+}
+
+/// Explicit visibility handoff for issue #68; no hostname based inference is performed.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ProxyRouteVisibility {
+    pub engine_id: String,
+    pub provider: String,
+    pub proxy_id: String,
+    pub route_id: String,
+    pub visibility: String,
 }
 
 fn validate_socket_path(path: &str) -> Result<(), ValidationError> {
@@ -187,6 +227,71 @@ impl Config {
                     "DOCKER_WEB_COMPOSE_SOURCES must be a JSON array of project/path objects: {error}"
                 ))
             })?;
+        }
+        if let Ok(sources) = std::env::var("DOCKER_WEB_PROXY_ROUTE_SOURCES") {
+            config.proxy_route_sources = serde_json::from_str(&sources).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_PROXY_ROUTE_SOURCES must be a JSON array of provider/path objects: {error}"
+                ))
+            })?;
+        }
+        if let Ok(visibility) = std::env::var("DOCKER_WEB_PROXY_ROUTE_VISIBILITY") {
+            config.proxy_route_visibility = serde_json::from_str(&visibility).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_PROXY_ROUTE_VISIBILITY must be a JSON array: {error}"
+                ))
+            })?;
+        }
+        if config.proxy_route_sources.iter().any(|source| {
+            !matches!(source.provider.as_str(), "traefik" | "nginx_proxy_manager")
+                || source.path.as_deref().is_some_and(|path| {
+                    path.len() > 512 || !std::path::Path::new(path).is_absolute()
+                })
+                || (source.provider == "nginx_proxy_manager" && source.path.is_none())
+                || (source.provider == "traefik" && source.path.is_some())
+                || (source.provider == "traefik" && source.network.is_some())
+                || (source.provider == "traefik" && source.proxy_id.is_none())
+                || source
+                    .network
+                    .as_deref()
+                    .is_some_and(|network| !valid_compose_identifier(network))
+                || source
+                    .proxy_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_compose_identifier(id))
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Proxy route sources require a supported provider and an absolute path up to 512 bytes".into(),
+            ));
+        }
+        if config
+            .proxy_route_sources
+            .iter()
+            .filter(|source| source.provider == "traefik")
+            .count()
+            > 1
+        {
+            return Err(ConfigError::ValidationError(
+                "At most one Traefik Docker-label source may be configured per engine".into(),
+            ));
+        }
+        let mut visibility_keys = HashSet::new();
+        if config.proxy_route_visibility.iter().any(|item| {
+            !matches!(item.provider.as_str(), "traefik" | "nginx_proxy_manager")
+                || !matches!(item.visibility.as_str(), "lan_only" | "public")
+                || item.engine_id != "default"
+                || !valid_compose_identifier(&item.proxy_id)
+                || !valid_compose_identifier(&item.route_id)
+                || !visibility_keys.insert((
+                    item.engine_id.clone(),
+                    item.provider.clone(),
+                    item.proxy_id.clone(),
+                    item.route_id.clone(),
+                ))
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Proxy route visibility requires unique default-engine keys and lan_only/public intent".into(),
+            ));
         }
         if config.compose_sources.iter().any(|source| {
             !valid_compose_identifier(&source.project)

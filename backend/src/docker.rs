@@ -1044,6 +1044,7 @@ impl DockerClient {
                 .as_ref()
                 .and_then(|labels| labels.get("com.docker.compose.service").cloned())
                 .and_then(|value| normalize_optional_string(Some(value))),
+            proxy_labels: allowlisted_traefik_labels(c.labels.unwrap_or_default()),
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
             health: None,
@@ -1183,6 +1184,41 @@ impl DockerClient {
     }
 }
 
+fn allowlisted_traefik_labels(labels: HashMap<String, String>) -> HashMap<String, String> {
+    let mut projected = HashMap::new();
+    for (key, value) in labels {
+        let normalized = key.to_ascii_lowercase();
+        let allowed = normalized == "traefik.enable"
+            || normalized == "traefik.docker.network"
+            || ["traefik.http.routers.", "traefik.tcp.routers."]
+                .iter()
+                .any(|prefix| {
+                    normalized.strip_prefix(prefix).is_some_and(|tail| {
+                        tail.split_once('.').is_some_and(|(name, field)| {
+                            !name.is_empty() && matches!(field, "rule" | "service" | "tls")
+                        })
+                    })
+                })
+            || ["traefik.http.services.", "traefik.tcp.services."]
+                .iter()
+                .any(|prefix| {
+                    normalized.strip_prefix(prefix).is_some_and(|tail| {
+                        tail.split_once(".loadbalancer.server.")
+                            .is_some_and(|(name, field)| {
+                                !name.is_empty() && matches!(field, "port" | "scheme" | "url")
+                            })
+                    })
+                });
+        if !allowed {
+            continue;
+        }
+        if projected.insert(normalized.clone(), value).is_some() {
+            projected.insert(normalized, "__ambiguous_case_alias__".into());
+        }
+    }
+    projected
+}
+
 /// A port mapping exposed by a container.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PortInfo {
@@ -1224,6 +1260,9 @@ pub struct ContainerInfo {
     pub compose_project: Option<String>,
     /// Docker Compose service label, when the container belongs to a Compose service.
     pub compose_service: Option<String>,
+    /// Allowlisted Traefik Docker-provider labels, never serialized to clients.
+    #[serde(skip)]
+    pub(crate) proxy_labels: HashMap<String, String>,
     /// Human-readable Docker status string.
     pub status: String,
     /// Docker container state (for example `running`, `paused`, `exited`).

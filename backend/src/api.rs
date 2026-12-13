@@ -103,6 +103,7 @@ pub async fn topology_events(
 }
 
 static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static PROXY_ROUTE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct Edge {
@@ -338,6 +339,55 @@ pub async fn get_network_topology(
                 }
             };
 
+            let proxy_routes_loaded = if config.proxy_route_sources.is_empty() {
+                Ok((Vec::new(), Vec::new()))
+            } else {
+                let semaphore = PROXY_ROUTE_LOADER_PERMITS
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                    .clone();
+                match semaphore.try_acquire_owned() {
+                    Err(_) => Err("Reverse-proxy source loader is at capacity"),
+                    Ok(permit) => {
+                        let sources = config.proxy_route_sources.clone();
+                        let visibility = config.proxy_route_visibility.clone();
+                        let inventory = containers.clone();
+                        let network_inventory = networks.clone();
+                        let task = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            crate::proxy_routes::collect(
+                                &sources,
+                                &inventory,
+                                &network_inventory,
+                                &visibility,
+                            )
+                        });
+                        match tokio::time::timeout(Duration::from_millis(500), task).await {
+                            Ok(Ok(result)) => Ok(result),
+                            _ => Err("Reverse-proxy source loading exceeded its request budget"),
+                        }
+                    }
+                }
+            };
+            let (proxy_routes, proxy_route_sources) = match proxy_routes_loaded {
+                Ok(result) => result,
+                Err(error) => {
+                    log::warn!("Reverse-proxy sources unavailable: {error}");
+                    (
+                        Vec::new(),
+                        vec![crate::proxy_routes::ProxyRouteSourceStatus {
+                            provider: "configured".into(),
+                            source: "Reverse-proxy configuration".into(),
+                            state: "unavailable".into(),
+                            observed_at: None,
+                            diagnostic: Some(
+                                "Configured reverse-proxy sources exceeded the processing budget."
+                                    .into(),
+                            ),
+                        }],
+                    )
+                }
+            };
+
             let (volumes, volume_warning) = match volumes_result {
                 Ok((volumes, warnings)) => (volumes, warnings),
                 Err(error) => {
@@ -372,6 +422,9 @@ pub async fn get_network_topology(
                 "planned_services": planned_services,
                 "compose_diagnostics": compose_diagnostics,
                 "compose_dependencies": compose_dependencies,
+                "proxy_routes": proxy_routes,
+                "proxy_route_sources": proxy_route_sources,
+                "proxy_route_visibility": config.proxy_route_visibility,
                 "timestamp": timestamp_now()
             });
 
@@ -487,6 +540,7 @@ mod tests {
             image: "alpine:3.20".to_string(),
             compose_project: None,
             compose_service: None,
+            proxy_labels: HashMap::new(),
             status: "Up 1 minute".to_string(),
             state: state.map(str::to_string),
             health: None,

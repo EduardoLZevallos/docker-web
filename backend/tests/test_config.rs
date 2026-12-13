@@ -213,3 +213,46 @@ fn load_with_invalid_yaml_returns_yaml_error() {
     // THEN a YAML error is returned
     assert!(matches!(result, Err(ConfigError::YamlError(_))));
 }
+
+#[test_log::test]
+fn load_with_traefik_source_missing_proxy_id_returns_validation_error() {
+    // GIVEN an opt-in Traefik source without its required stable proxy identity
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        proxy_route_sources:
+          - provider: traefik
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN the config loader validates the source
+    let result = Config::load(config_path);
+
+    // THEN route identity is rejected before any source is collected
+    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+}
+
+#[test_log::test]
+fn load_with_traefik_source_defaults_exposed_by_default_to_true() {
+    // GIVEN a valid Traefik source with a stable identity and no override
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        proxy_route_sources:
+          - provider: traefik
+            proxy_id: traefik-main
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN the config loader reads the source
+    let config = Config::load(config_path).expect("valid Traefik source");
+
+    // THEN Traefik's documented exposedByDefault behavior has a compatible default
+    assert!(config.proxy_route_sources[0].exposed_by_default);
+}
