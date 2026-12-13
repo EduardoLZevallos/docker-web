@@ -143,7 +143,9 @@ fn load_with_malformed_password_hash_returns_secret_free_error() {
     let Err(ConfigError::ValidationError(message)) = result else {
         panic!("expected unsupported authentication to be rejected");
     };
-    assert!(message.contains("password_hash must be an Argon2id PHC hash with bounded work factors"));
+    assert!(
+        message.contains("password_hash must be an Argon2id PHC hash with bounded work factors")
+    );
     assert!(!message.contains("must-not-be-logged"));
 }
 
