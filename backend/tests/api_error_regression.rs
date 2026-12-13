@@ -414,6 +414,7 @@ async fn configured_data_timeout_preserves_legacy_reads_and_bounds_named_host_re
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(legacy_client))
+            .app_data(web::Data::new(legacy_config))
             .route("/health", web::get().to(api::health)),
     )
     .await;

@@ -100,6 +100,7 @@ function App() {
     setSelection(null);
     setLastSuccess(null);
     setQuery('');
+    setHostId('');
     setNetworkId('');
     setPublishedOnly(false);
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
