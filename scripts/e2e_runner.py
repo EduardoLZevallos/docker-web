@@ -17,7 +17,9 @@ from urllib.request import ProxyHandler, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BACKEND = ROOT / "backend"
+# Mutation testing runs this script from the original checkout but points it at
+# the copied backend tree that cargo-mutants is currently mutating.
+BACKEND = Path(os.environ.get("DOCKER_WEB_BACKEND") or ROOT / "backend").resolve()
 FRONTEND = ROOT / "frontend" / "docker-web-ui"
 BACKEND_RUNNER = BACKEND / "tests" / "run_backend_e2e.sh"
 SUITE_LABEL = "com.docker-web.e2e.suite"

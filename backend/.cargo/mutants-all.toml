@@ -1,0 +1,17 @@
+# Full mutation run: fast tests plus the isolated Docker E2E suite.
+#
+# Every mutant rebuilds the backend image and runs the complete E2E suite, so a
+# full run takes hours. Pass `--jobs 1` to avoid concurrent Docker fixtures.
+additional_cargo_args = ["--locked"]
+additional_cargo_test_args = [
+  "--lib",
+  "--test", "test_config",
+  "--test", "api_error_regression",
+  "--test", "mutation_e2e",
+  "--", "--include-ignored",
+]
+
+# An empty router makes every E2E health wait expire. The fast API regression
+# test catches this mutation, but the E2E wrapper would still burn the timeout
+# if it runs first, so skip it in the slow profile.
+exclude_re = ["replace configure_routes"]
