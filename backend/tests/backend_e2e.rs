@@ -45,11 +45,7 @@ async fn backend_serves_http_against_an_isolated_docker_engine() {
             assert!(topology["networks"].is_array());
             assert!(topology["edges"].is_array());
             let hosts = topology["hosts"].as_array().expect("hosts array");
-            let expected_hosts: &[&str] = if h.second_docker.is_some() {
-                &["alpha", "beta"]
-            } else {
-                &["local"]
-            };
+            let expected_hosts: &[&str] = &["local"];
             assert_eq!(hosts.len(), expected_hosts.len());
             for id in expected_hosts {
                 assert!(
@@ -75,6 +71,16 @@ async fn backend_serves_http_against_an_isolated_docker_engine() {
 #[ignore = "browser E2E: builds the UI and runs Playwright against the private DinD fixture"]
 async fn playwright_frontend_e2e() {
     e2e_support::browser::run_playwright_frontend_e2e().await;
+}
+
+/// Runs the real host-filter browser regression against two isolated Docker daemons.
+///
+/// Run it through the frontend E2E runner or select it directly with:
+/// `backend/tests/run_backend_e2e.sh playwright_multi_host_host_filter_e2e --ignored --exact --nocapture`.
+#[tokio::test]
+#[ignore = "browser E2E: real host filtering against two private DinD fixtures"]
+async fn playwright_multi_host_host_filter_e2e() {
+    e2e_support::browser::run_playwright_multi_host_host_filter_e2e().await;
 }
 
 /// Seeds three networks with 2, 3, and 4 containers, prints the live API URL,

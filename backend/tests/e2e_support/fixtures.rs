@@ -209,91 +209,9 @@ pub async fn wait_state(h: &E2eHarness, id: &str, wanted: &str, timeout: Duratio
     }
 }
 
-/// Reads the API and projects the result onto the engine used by shared fixtures.
+/// Reads a fixture API endpoint.
 pub async fn get_primary(h: &E2eHarness, path: &str) -> (reqwest::StatusCode, Value) {
-    let (status, mut body) = h.get(path).await;
-    if status.is_success() {
-        match path {
-            "/api/topology" => project_primary_topology(&mut body),
-            "/api/containers" | "/api/networks" if multi_host_mode() => {
-                project_primary_rows(&mut body);
-            }
-            _ => {}
-        }
-    }
-    (status, body)
-}
-
-fn multi_host_mode() -> bool {
-    std::env::var("DOCKER_WEB_E2E_HOST_MODE").as_deref() == Ok("multi")
-}
-
-/// Checks wire ID scoping before comparing alpha's records with the primary DinD client.
-pub fn project_primary_topology(body: &mut Value) {
-    if !multi_host_mode() {
-        return;
-    }
-
-    project_primary_rows(&mut body["containers"]);
-    project_primary_rows(&mut body["networks"]);
-    body["edges"]
-        .as_array_mut()
-        .expect("topology edges must be an array")
-        .retain_mut(|edge| {
-            let (host, _) = edge["source"]
-                .as_str()
-                .and_then(|id| id.split_once(':'))
-                .expect("edge source must have a host scope");
-            let host = host.to_owned();
-            remove_host_scope(&mut edge["source"], &host);
-            remove_host_scope(&mut edge["target"], &host);
-            host == "alpha"
-        });
-}
-
-fn project_primary_rows(body: &mut Value) {
-    body.as_array_mut()
-        .expect("Docker records must be an array")
-        .retain_mut(|row| {
-            let host = row["host_id"]
-                .as_str()
-                .expect("record must have a host ID")
-                .to_owned();
-            remove_host_scope(&mut row["id"], &host);
-            if let Some(members) = row.get_mut("containers").and_then(Value::as_array_mut) {
-                for member in members {
-                    remove_host_scope(member, &host);
-                }
-            }
-            if let Some(attachments) = row.get_mut("networks").and_then(Value::as_object_mut) {
-                for attachment in attachments.values_mut() {
-                    if let Some(id) = attachment.get_mut("network_id").filter(|id| !id.is_null()) {
-                        remove_host_scope(id, &host);
-                    }
-                }
-            }
-            if let Some(mode) = row["network_mode"]
-                .as_str()
-                .and_then(|mode| mode.strip_prefix("container:"))
-            {
-                let parent = unscoped_id(mode, &host);
-                row["network_mode"] = Value::String(format!("container:{parent}"));
-            }
-            host == "alpha"
-        });
-}
-
-fn remove_host_scope(value: &mut Value, host: &str) {
-    let id = value.as_str().expect("Docker ID must be a string");
-    *value = Value::String(unscoped_id(id, host).to_owned());
-}
-
-fn unscoped_id<'a>(id: &'a str, host: &str) -> &'a str {
-    let (scope, raw_id) = id
-        .split_once(':')
-        .expect("Docker ID must have a host scope");
-    assert_eq!(scope, host, "unexpected scope in Docker ID {id}");
-    raw_id
+    h.get(path).await
 }
 
 pub async fn topology(h: &E2eHarness) -> Value {

@@ -1,5 +1,4 @@
 import { expect, test } from './support/test';
-import { dockerIdForHost } from './support/docker';
 import {
   expectedContainer,
   expectedGraphEdgeInternalIds,
@@ -26,7 +25,7 @@ test.describe('real Docker mutations and refresh behavior', () => {
     });
     const bridgePeer = await docker.createContainer('bridge-peer');
     const bridge = docker.inspectNetwork('bridge');
-    const bridgeId = dockerIdForHost(docker.env, bridge.Id);
+    const bridgeId = bridge.Id;
     expect(bridge.Name).toBe('bridge');
 
     const initial = docker.expectedTopology();

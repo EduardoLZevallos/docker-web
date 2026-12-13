@@ -83,10 +83,13 @@ a small number of realistic E2E tests over a large suite of isolated unit tests.
   fixes to a pull request.
 - Include Rust formatting, Clippy across all targets, Rust library and regression
   tests, Python script tests, frontend type checking, unit tests and production
-  build, mocked browser tests, isolated backend and real-browser E2E in both
-  host modes, production smoke, and the secret scan.
-- Set `DOCKER_WEB_E2E_HOST_MODE=both` when running the isolated backend and
-  real-browser E2E scripts to match CI.
+  build, mocked browser tests, isolated backend and real-browser E2E in the
+  default single-engine setup, explicit multi-host regressions, production
+  smoke, and the secret scan.
+- Multi-host backend and browser regressions create extra isolated Docker
+  engines explicitly. To run the real host-filter browser regression directly,
+  use
+  `backend/tests/run_backend_e2e.sh playwright_multi_host_host_filter_e2e --ignored --exact --nocapture`.
 - Fix failures and rerun the affected checks. If a required check needs a runner
   or platform unavailable locally, report it as pending and verify it in GitHub
   Actions once the branch is submitted. Confirm that `CI required` passes for

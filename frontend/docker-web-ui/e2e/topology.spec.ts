@@ -1,5 +1,5 @@
 import { expect, test } from './support/test';
-import { dockerIdForHost, innerDocker } from './support/docker';
+import { innerDocker } from './support/docker';
 import {
   CASE_LABEL,
   expectedAttachments,
@@ -34,12 +34,12 @@ test.describe('real Docker topology rendered through the real backend', () => {
     const names = ['abcdefghi🙂jk-long-network', '界'.repeat(22), 'alpha\nbeta\ngamma'];
     const networks = names.map((name) => ({
       name,
-      id: dockerIdForHost(docker.env, innerDocker(docker.env, [
+      id: innerDocker(docker.env, [
         'network', 'create',
         '--label', `${docker.env.runLabel}=${docker.env.runId}`,
         '--label', `${CASE_LABEL}=${docker.caseLabel}`,
         name,
-      ])),
+      ]),
     }));
     const expected = docker.expectedTopology();
 
@@ -225,12 +225,12 @@ test.describe('real Docker topology rendered through the real backend', () => {
     const peer = await docker.createContainer('network-mode-peer', {
       publishPort: 80,
     });
-    const shortParentId = docker.inspectContainer(peer.id).Id.slice(0, 12);
+    const shortParentId = peer.id.slice(0, 12);
     const companion = await docker.createContainer('network-mode-companion', {
       networks: [`container:${shortParentId}`],
     });
     const bridge = docker.inspectNetwork('bridge');
-    const bridgeId = dockerIdForHost(docker.env, bridge.Id);
+    const bridgeId = bridge.Id;
     expect(bridge.Name).toBe('bridge');
 
     const expected = docker.expectedTopology();

@@ -28,9 +28,8 @@ export const test = base.extend<BrowserE2EFixtures>({
       const { result } = await session.send('Profiler.takePreciseCoverage');
       const dir = resolve(process.env.E2E_COVERAGE_RAW_DIR ?? 'coverage/raw');
       await mkdir(dir, { recursive: true });
-      const mode = process.env.E2E_HOST_MODE ?? 'single';
       await writeFile(
-        resolve(dir, `${mode}-${testInfo.workerIndex}-${testInfo.retry}-${testInfo.testId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`),
+        resolve(dir, `${testInfo.workerIndex}-${testInfo.retry}-${testInfo.testId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`),
         JSON.stringify(result),
       );
       await session.send('Profiler.stopPreciseCoverage');

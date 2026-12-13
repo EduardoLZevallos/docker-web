@@ -107,10 +107,7 @@ pub struct HarnessOverrides {
 impl HarnessOverrides {
     pub fn new() -> Self {
         Self {
-            engine_count: match std::env::var("DOCKER_WEB_E2E_HOST_MODE").as_deref() {
-                Ok("multi") => 2,
-                _ => 1,
-            },
+            engine_count: 1,
             ..Self::default()
         }
     }
@@ -334,71 +331,58 @@ impl E2eHarness {
             }
         };
 
+        let start_additional_dind = |role: &'static str, socket_name: &'static str| {
+            let dind_script = &dind_script;
+            let socket_dir = socket_dir.path();
+            let socket_owner = container_user.as_str();
+            let fixture_labels = &fixture_labels;
+            let owner = (uid, gid);
+            let outer_docker = &outer_docker;
+            let run_id = run_id.as_str();
+            async move {
+                let container = GenericImage::new("docker", "26.1.4-dind")
+                    .with_entrypoint("/bin/sh")
+                    .with_mount(Mount::bind_mount(
+                        dind_script.to_string_lossy().into_owned(),
+                        "/e2e-entrypoint.sh",
+                    ))
+                    .with_container_name(format!("docker-web-e2e-dind-{role}-{run_id}"))
+                    .with_privileged(true)
+                    .with_labels(fixture_labels.clone())
+                    .with_env_var(SOCKET_OWNER_ENV, socket_owner)
+                    .with_env_var("E2E_SOCKET_NAME", socket_name)
+                    .with_mount(Mount::bind_mount(
+                        socket_dir.to_string_lossy().into_owned(),
+                        "/e2e",
+                    ))
+                    .with_cmd(["/e2e-entrypoint.sh"])
+                    .start()
+                    .await
+                    .map_err(|error| format!("start {role} DinD fixture: {error}"))?;
+                let socket_path = socket_dir.join(socket_name);
+                let client = wait_for_inner_docker(
+                    &socket_path,
+                    owner,
+                    STARTUP_TIMEOUT,
+                    outer_docker,
+                    container.id(),
+                )
+                .await?;
+                Ok::<_, String>((container, client))
+            }
+        };
+
         let (second_dind, second_docker) = if overrides.engine_count >= 2 {
-            let second = GenericImage::new("docker", "26.1.4-dind")
-                .with_entrypoint("/bin/sh")
-                .with_mount(Mount::bind_mount(
-                    dind_script.to_string_lossy().into_owned(),
-                    "/e2e-entrypoint.sh",
-                ))
-                .with_container_name(format!("docker-web-e2e-dind-second-{run_id}"))
-                .with_privileged(true)
-                .with_labels(fixture_labels.clone())
-                .with_env_var(SOCKET_OWNER_ENV, container_user.clone())
-                .with_env_var("E2E_SOCKET_NAME", "docker-second.sock")
-                .with_mount(Mount::bind_mount(
-                    socket_dir.path().to_string_lossy().into_owned(),
-                    "/e2e",
-                ))
-                .with_cmd(["/e2e-entrypoint.sh"])
-                .start()
-                .await
-                .map_err(|error| format!("start second DinD fixture: {error}"))?;
-            let second_socket = socket_dir.path().join("docker-second.sock");
-            let second_client = wait_for_inner_docker(
-                &second_socket,
-                (uid, gid),
-                STARTUP_TIMEOUT,
-                &outer_docker,
-                second.id(),
-            )
-            .await?;
-            (Some(second), Some(second_client))
+            let (container, client) = start_additional_dind("second", "docker-second.sock").await?;
+            (Some(container), Some(client))
         } else {
             apply_config_overrides(&config_path, overrides)?;
             (None, None)
         };
 
         let (third_dind, third_docker) = if overrides.engine_count >= 3 {
-            let third = GenericImage::new("docker", "26.1.4-dind")
-                .with_entrypoint("/bin/sh")
-                .with_mount(Mount::bind_mount(
-                    dind_script.to_string_lossy().into_owned(),
-                    "/e2e-entrypoint.sh",
-                ))
-                .with_container_name(format!("docker-web-e2e-dind-third-{run_id}"))
-                .with_privileged(true)
-                .with_labels(fixture_labels.clone())
-                .with_env_var(SOCKET_OWNER_ENV, container_user.clone())
-                .with_env_var("E2E_SOCKET_NAME", "docker-third.sock")
-                .with_mount(Mount::bind_mount(
-                    socket_dir.path().to_string_lossy().into_owned(),
-                    "/e2e",
-                ))
-                .with_cmd(["/e2e-entrypoint.sh"])
-                .start()
-                .await
-                .map_err(|error| format!("start third DinD fixture: {error}"))?;
-            let third_socket = socket_dir.path().join("docker-third.sock");
-            let third_client = wait_for_inner_docker(
-                &third_socket,
-                (uid, gid),
-                STARTUP_TIMEOUT,
-                &outer_docker,
-                third.id(),
-            )
-            .await?;
-            (Some(third), Some(third_client))
+            let (container, client) = start_additional_dind("third", "docker-third.sock").await?;
+            (Some(container), Some(client))
         } else {
             (None, None)
         };

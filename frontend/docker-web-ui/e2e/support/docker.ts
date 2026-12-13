@@ -9,18 +9,6 @@ export interface DockerRunOptions {
   timeoutMs?: number;
 }
 
-const HOST_SCOPED_DOCKER_ID = /^(?:alpha|beta|gamma):([a-z0-9]{12,64})$/i;
-
-export function dockerIdForHost(env: E2EEnvironment, id: string, host = 'alpha'): string {
-  return env.secondDockerHost ? `${host}:${id}` : id;
-}
-
-function unscopedDockerArgument(argument: string): string {
-  const namespace = argument.match(/^container:((?:alpha|beta|gamma):[a-z0-9]{12,64})$/i);
-  if (namespace) return `container:${namespace[1].split(':', 2)[1]}`;
-  return argument.replace(HOST_SCOPED_DOCKER_ID, '$1');
-}
-
 function displayCommand(host: string | null, args: string[]): string {
   return [DOCKER_BINARY, ...(host ? ['--host', host] : []), ...args].join(' ');
 }
@@ -69,58 +57,7 @@ export function innerDocker(
   args: string[],
   options?: DockerRunOptions,
 ): string {
-  return innerDockerOnHost(env, 'alpha', args, options);
-}
-
-export function innerDockerOnHost(
-  env: E2EEnvironment,
-  hostId: 'alpha' | 'beta',
-  args: string[],
-  options?: DockerRunOptions,
-): string {
-  const host = hostId === 'alpha' ? env.innerDockerHost : env.secondDockerHost;
-  if (!host) {
-    throw new Error(`Docker host ${hostId} is not configured in this E2E mode.`);
-  }
-  return runDocker(
-    host,
-    env.secondDockerHost ? args.map(unscopedDockerArgument) : args,
-    options,
-  );
-}
-
-export function innerDockerJsonOnHost<T>(
-  env: E2EEnvironment,
-  hostId: 'alpha' | 'beta',
-  args: string[],
-  options?: DockerRunOptions,
-): T {
-  const output = innerDockerOnHost(env, hostId, args, options);
-  try {
-    return JSON.parse(output) as T;
-  } catch (error) {
-    throw new Error(
-      `docker ${args.join(' ')} returned invalid JSON: ${
-        error instanceof Error ? error.message : String(error)
-      }; output=${output.slice(0, 2000)}`,
-    );
-  }
-}
-
-export function dockerLinesOnHost(
-  env: E2EEnvironment,
-  hostId: 'alpha' | 'beta',
-  args: string[],
-  options?: DockerRunOptions,
-): string[] {
-  return splitDockerLines(innerDockerOnHost(env, hostId, args, options));
-}
-
-function splitDockerLines(output: string): string[] {
-  return output
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  return runDocker(env.innerDockerHost, args, options);
 }
 
 export function outerDocker(
@@ -140,7 +77,16 @@ export function innerDockerJson<T>(
   args: string[],
   options?: DockerRunOptions,
 ): T {
-  return innerDockerJsonOnHost(env, 'alpha', args, options);
+  const output = innerDocker(env, args, options);
+  try {
+    return JSON.parse(output) as T;
+  } catch (error) {
+    throw new Error(
+      `docker ${args.join(' ')} returned invalid JSON: ${
+        error instanceof Error ? error.message : String(error)
+      }; output=${output.slice(0, 2000)}`,
+    );
+  }
 }
 
 export function dockerLines(
@@ -148,7 +94,11 @@ export function dockerLines(
   args: string[],
   options?: DockerRunOptions,
 ): string[] {
-  return dockerLinesOnHost(env, 'alpha', args, options);
+  const output = innerDocker(env, args, options);
+  return output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
 }
 
 export function sleep(ms: number): Promise<void> {

@@ -34,10 +34,26 @@ const NODE_PATH_HINTS: [&str; 2] = [
 /// The frontend test process receives the backend proxy origin, the shared
 /// inner Docker socket, the run label, and the exact owned outer container IDs.
 pub async fn run_playwright_frontend_e2e() {
+    run_playwright_suite(HarnessOverrides::new(), None).await;
+}
+
+/// Runs only the real two-engine host-filter browser acceptance case.
+pub async fn run_playwright_multi_host_host_filter_e2e() {
+    run_playwright_suite(
+        HarnessOverrides::new().with_engine_count(2),
+        Some(vec!["e2e/host-filter.spec.ts".to_owned()]),
+    )
+    .await;
+}
+
+async fn run_playwright_suite(
+    overrides: HarnessOverrides,
+    selected_playwright_args: Option<Vec<String>>,
+) {
     let frontend = frontend_dir();
     let npm = preflight(&frontend);
     let theme = browser_theme();
-    let overrides = HarnessOverrides::new()
+    let overrides = overrides
         .config("discovery_interval", "5")
         .config("frontend_theme", theme.clone())
         .config("demo_mode", "false");
@@ -45,7 +61,7 @@ pub async fn run_playwright_frontend_e2e() {
     E2eHarness::run_with_overrides(overrides, move |h| {
         Box::pin(async move {
             fixtures::ensure_image(h).await;
-            run_playwright(h, &frontend, &npm, &theme).await;
+            run_playwright(h, &frontend, &npm, &theme, selected_playwright_args).await;
         })
     })
     .await;
@@ -171,7 +187,13 @@ fn preflight(frontend: &Path) -> PathBuf {
     npm
 }
 
-async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str) {
+async fn run_playwright(
+    h: &E2eHarness,
+    frontend: &Path,
+    npm: &Path,
+    theme: &str,
+    selected_playwright_args: Option<Vec<String>>,
+) {
     let preview_pid_file = preview_pid_file(h);
     let _ = std::fs::remove_file(&preview_pid_file);
 
@@ -179,7 +201,7 @@ async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str
     command
         .current_dir(frontend)
         .args(["run", "test:e2e", "--"])
-        .args(playwright_args())
+        .args(selected_playwright_args.unwrap_or_else(playwright_args))
         .env("PATH", tool_path())
         .env("BACKEND_URL", &h.base_url)
         .env("E2E_BACKEND_URL", &h.base_url)

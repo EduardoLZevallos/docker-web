@@ -23,15 +23,6 @@ BACKEND = Path(os.environ.get("DOCKER_WEB_BACKEND") or ROOT / "backend").resolve
 FRONTEND = ROOT / "frontend" / "docker-web-ui"
 BACKEND_RUNNER = BACKEND / "tests" / "run_backend_e2e.sh"
 SUITE_LABEL = "com.docker-web.e2e.suite"
-HOST_MODE_ENV = "DOCKER_WEB_E2E_HOST_MODE"
-BACKEND_MODE_EXCLUSIONS = {
-    "single": ("e2e_support::multi_host::",),
-    # These cases exercise the legacy response when its only daemon is unavailable.
-    "multi": (
-        "given_running_fixture_when_daemon_outage_and_restart_occur_then_backend_recovers_without_restarting",
-        "given_unresponsive_daemon_when_endpoints_read_then_responses_are_bounded",
-    ),
-}
 
 
 class Interrupted(Exception):
@@ -43,15 +34,6 @@ class Interrupted(Exception):
 
 def setting(name, default):
     return os.environ.get(name) or default
-
-
-def host_modes():
-    mode = setting(HOST_MODE_ENV, "")
-    if mode == "both":
-        return ("single", "multi")
-    if mode in ("", "single", "multi"):
-        return (mode,)
-    raise ValueError(f"{HOST_MODE_ENV} must be single, multi, or both")
 
 
 def seconds(name, default):
@@ -167,7 +149,6 @@ def remove_suite_fixtures(suite_id):
 
 
 def run_backend(args):
-    modes = host_modes()
     timeout = seconds("DOCKER_WEB_E2E_SHUTDOWN_TIMEOUT_SECONDS", 120)
     suite_id = f"{time.time_ns()}-{os.getpid()}"
     default_tag = f"docker-web-e2e:suite-{suite_id}"
@@ -220,18 +201,8 @@ def run_backend(args):
                 "cargo", "test", "--locked", "--manifest-path", BACKEND / "Cargo.toml",
                 "--test", "backend_e2e", "--", "--test-threads=1", *args,
             ]
-            status = 0
-            for mode in modes:
-                if mode:
-                    print(f"==> Backend E2E in {mode}-host mode", flush=True)
-                exclusions = [
-                    arg for name in BACKEND_MODE_EXCLUSIONS.get(mode, ()) for arg in ("--skip", name)
-                ]
-                with child(
-                    [*command, *exclusions], timeout, mode="cargo", env={**env, HOST_MODE_ENV: mode},
-                ) as process:
-                    result = exit_code(process.wait())
-                status = status or result
+            with child(command, timeout, mode="cargo", env=env) as process:
+                status = exit_code(process.wait())
             if coverage_dir is not None:
                 command = [BACKEND / "tests/coverage_backend_e2e.sh", profiles, binary]
                 with child(command, timeout) as process:
@@ -287,7 +258,6 @@ def run_step(label, command, env, deadline, shutdown_timeout, *, mode="group"):
 
 
 def run_frontend(args):
-    modes = host_modes()
     overall_timeout = seconds("FRONTEND_E2E_TIMEOUT_SECONDS", 3600)
     build_timeout = seconds("FRONTEND_E2E_BUILD_TIMEOUT_SECONDS", 600)
     shutdown_timeout = seconds("FRONTEND_E2E_SHUTDOWN_TIMEOUT_SECONDS", 180)
@@ -321,24 +291,19 @@ def run_frontend(args):
         print("error: frontend E2E deadline expired before browser tests", file=sys.stderr)
         return 124
     env["E2E_UI_PREBUILT"] = "true"
-    status = 0
-    for mode in modes:
-        label = (
-            f"Playwright in {mode}-host mode"
-            if mode else "Playwright against backend and private DinD"
-        )
-        mode_env = {**env, HOST_MODE_ENV: mode}
-        if len(modes) > 1:
-            output_dir = Path(env.get("PLAYWRIGHT_OUTPUT_DIR", "test-results"))
-            mode_env["PLAYWRIGHT_OUTPUT_DIR"] = str(output_dir / mode)
-        result = run_step(
-            label,
-            [BACKEND_RUNNER, "playwright_frontend_e2e", "--ignored", "--exact", "--nocapture"],
-            mode_env, deadline, shutdown_timeout, mode="leader",
-        )
-        status = status or result
-    if status:
+    if run_step(
+        "Playwright against backend and private DinD",
+        [BACKEND_RUNNER, "playwright_frontend_e2e", "--ignored", "--exact", "--nocapture"],
+        env, deadline, shutdown_timeout, mode="leader",
+    ):
         raise ValueError("frontend browser E2E failed")
+    if not args and not os.environ.get("PLAYWRIGHT_ARGS"):
+        if run_step(
+            "Playwright host filter against two isolated Docker Engines",
+            [BACKEND_RUNNER, "playwright_multi_host_host_filter_e2e", "--ignored", "--exact", "--nocapture"],
+            env, deadline, shutdown_timeout, mode="leader",
+        ):
+            raise ValueError("multi-host browser regression failed")
     if coverage and subprocess.run([*npm, "report:e2e-coverage"], env=env).returncode:
         raise ValueError("frontend E2E coverage report failed")
     return 0
