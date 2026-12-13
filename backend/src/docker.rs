@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 
 use bollard::models::{ContainerSummary, PortTypeEnum};
@@ -47,6 +48,7 @@ struct EngineClient {
     lan_address: Option<String>,
     lan_subnets: Vec<String>,
     connection: EngineConnection,
+    named: bool,
 }
 
 impl EngineClient {
@@ -104,6 +106,7 @@ impl DockerClient {
                     config.docker_timeout_seconds,
                     &version,
                 )?),
+                named: false,
             }]
         } else {
             config
@@ -130,6 +133,7 @@ impl DockerClient {
                         lan_address: host.lan_address.clone(),
                         lan_subnets: host.lan_subnets.clone(),
                         connection,
+                        named: true,
                     })
                 })
                 .collect::<Result<Vec<_>, bollard::errors::Error>>()?
@@ -222,14 +226,14 @@ impl DockerClient {
 
     async fn fetch_containers(engine: &EngineClient) -> Result<Vec<ContainerSummary>, DockerError> {
         let client = engine.client().await?;
-        Self::fetch_containers_with_client(&client).await
+        Self::fetch_containers_with_client(engine, &client).await
     }
 
     async fn fetch_networks(
         engine: &EngineClient,
     ) -> Result<Vec<bollard::models::Network>, DockerError> {
         let client = engine.client().await?;
-        Self::fetch_networks_with_client(&client).await
+        Self::fetch_networks_with_client(engine, &client).await
     }
 
     /// Fetch a complete container and network snapshot for every reachable engine.
@@ -241,8 +245,8 @@ impl DockerClient {
             let result = match engine.client().await {
                 Ok(client) => {
                     let (containers, networks) = tokio::join!(
-                        Self::fetch_containers_with_client(&client),
-                        Self::fetch_networks_with_client(&client),
+                        Self::fetch_containers_with_client(engine, &client),
+                        Self::fetch_networks_with_client(engine, &client),
                     );
                     containers
                         .and_then(|containers| networks.map(|networks| (containers, networks)))
@@ -311,30 +315,41 @@ impl DockerClient {
     }
 
     async fn fetch_containers_with_client(
+        engine: &EngineClient,
         client: &Docker,
     ) -> Result<Vec<ContainerSummary>, DockerError> {
-        match tokio::time::timeout(
-            ENGINE_REFRESH_TIMEOUT,
+        Self::data_read(
+            engine,
+            client,
             client.list_containers(Some(ListContainersOptionsBuilder::new().all(true).build())),
         )
         .await
-        {
-            Ok(result) => result.map_err(Into::into),
-            Err(_) => Err(DockerError::NoEnginesReachable),
-        }
     }
 
     async fn fetch_networks_with_client(
+        engine: &EngineClient,
         client: &Docker,
     ) -> Result<Vec<bollard::models::Network>, DockerError> {
-        match tokio::time::timeout(
-            ENGINE_REFRESH_TIMEOUT,
+        Self::data_read(
+            engine,
+            client,
             client.list_networks(Some(ListNetworksOptions::default())),
         )
         .await
-        {
+    }
+
+    async fn data_read<T>(
+        engine: &EngineClient,
+        client: &Docker,
+        operation: impl Future<Output = Result<T, bollard::errors::Error>>,
+    ) -> Result<T, DockerError> {
+        if !engine.named {
+            return operation.await.map_err(Into::into);
+        }
+        // Bollard's client timeout ends at response headers, so this deadline also bounds body decoding.
+        match tokio::time::timeout(client.timeout().min(ENGINE_REFRESH_TIMEOUT), operation).await {
             Ok(result) => result.map_err(Into::into),
-            Err(_) => Err(DockerError::NoEnginesReachable),
+            Err(_) => Err(bollard::errors::Error::RequestTimeoutError.into()),
         }
     }
 

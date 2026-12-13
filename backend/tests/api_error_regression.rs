@@ -4,8 +4,9 @@ use std::{
     os::unix::net::UnixListener,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use actix_web::{App, HttpResponse, HttpServer, http::StatusCode, test, web};
@@ -18,10 +19,12 @@ use docker_web::{
 struct FakeDockerApi {
     id: &'static str,
     fail_networks: Arc<AtomicBool>,
+    delay_containers_ms: Arc<AtomicU64>,
 }
 
 struct FakeDockerServer {
     fail_networks: Arc<AtomicBool>,
+    delay_containers_ms: Arc<AtomicU64>,
     handle: actix_web::dev::ServerHandle,
 }
 
@@ -30,8 +33,10 @@ async fn start_fault_engine(socket_path: &std::path::Path, id: &'static str) -> 
     let state = FakeDockerApi {
         id,
         fail_networks: Arc::new(AtomicBool::new(false)),
+        delay_containers_ms: Arc::new(AtomicU64::new(0)),
     };
     let fail_networks = Arc::clone(&state.fail_networks);
+    let delay_containers_ms = Arc::clone(&state.delay_containers_ms);
     let server = HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(state.clone()))
@@ -39,6 +44,7 @@ async fn start_fault_engine(socket_path: &std::path::Path, id: &'static str) -> 
             .route("/v1.44/networks", web::get().to(fake_networks))
             .route("/containers/json", web::get().to(fake_containers))
             .route("/networks", web::get().to(fake_networks))
+            .route("/_ping", web::get().to(fake_ping))
     })
     .workers(1)
     .listen_uds(listener)
@@ -48,11 +54,16 @@ async fn start_fault_engine(socket_path: &std::path::Path, id: &'static str) -> 
     tokio::spawn(server);
     FakeDockerServer {
         fail_networks,
+        delay_containers_ms,
         handle,
     }
 }
 
 async fn fake_containers(state: web::Data<FakeDockerApi>) -> HttpResponse {
+    let delay = state.delay_containers_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     HttpResponse::Ok().json(vec![serde_json::json!({
         "Id": format!("{}-container", state.id),
         "Names": [format!("/{}-container", state.id)],
@@ -62,6 +73,10 @@ async fn fake_containers(state: web::Data<FakeDockerApi>) -> HttpResponse {
         "Created": 1_700_000_000,
         "Ports": []
     })])
+}
+
+async fn fake_ping() -> HttpResponse {
+    HttpResponse::Ok().body("OK")
 }
 
 async fn fake_networks(state: web::Data<FakeDockerApi>) -> HttpResponse {
@@ -333,6 +348,83 @@ async fn topology_keeps_only_complete_engine_refresh_and_recovers_after_partial_
             .all(|host| host["online"] == true)
     );
     assert!(!alpha_server.fail_networks.load(Ordering::SeqCst));
+    alpha_server.handle.stop(true).await;
+    beta_server.handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn configured_data_timeout_preserves_legacy_reads_and_bounds_named_host_refreshes() {
+    // GIVEN two isolated Docker API fixtures and a configured timeout longer than the named-host cap
+    let socket_dir = tempfile::tempdir().expect("create fake Docker socket directory");
+    let alpha_server = start_fault_engine(&socket_dir.path().join("alpha.sock"), "alpha").await;
+    let beta_server = start_fault_engine(&socket_dir.path().join("beta.sock"), "beta").await;
+    let mut named_config = multi_engine_config(socket_dir.path());
+    named_config.docker_timeout_seconds = 7;
+    let named_client = DockerClient::new(&named_config).expect("construct named-engine client");
+    beta_server
+        .delay_containers_ms
+        .store(5_200, Ordering::SeqCst);
+
+    // WHEN a named engine takes longer than five seconds but remains within the configured timeout
+    let started = Instant::now();
+    let (containers, networks, hosts) = named_client
+        .refresh_topology()
+        .await
+        .expect("healthy engine retains a complete topology");
+
+    // THEN named-host fan-out stays bounded at five seconds and drops the timed-out host's partial data
+    assert!(started.elapsed() >= Duration::from_millis(4_800));
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(
+        containers
+            .iter()
+            .all(|container| container.host_id.as_deref() == Some("alpha"))
+    );
+    assert!(
+        networks
+            .iter()
+            .all(|network| network.host_id.as_deref() == Some("alpha"))
+    );
+    assert!(!hosts.iter().find(|host| host.id == "beta").unwrap().online);
+
+    // GIVEN the same Docker daemon configured as a legacy single host with a seven-second timeout
+    let mut legacy_config = named_config;
+    legacy_config.docker_hosts.clear();
+    legacy_config.docker_socket_path = socket_dir
+        .path()
+        .join("beta.sock")
+        .to_string_lossy()
+        .into_owned();
+    let legacy_client = DockerClient::new(&legacy_config).expect("construct legacy client");
+    beta_server
+        .delay_containers_ms
+        .store(5_200, Ordering::SeqCst);
+
+    // WHEN the legacy data read takes more than five seconds but less than its configured budget
+    let started = Instant::now();
+    let containers = legacy_client
+        .list_containers()
+        .await
+        .expect("legacy read honors the configured Bollard timeout");
+
+    // THEN the legacy request completes, and health still reports the quickly reachable daemon healthy
+    assert_eq!(containers.len(), 1);
+    assert!(started.elapsed() >= Duration::from_millis(5_000));
+    assert!(started.elapsed() < Duration::from_secs(7));
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(legacy_client))
+            .route("/health", web::get().to(api::health)),
+    )
+    .await;
+    let started = Instant::now();
+    let response =
+        test::call_service(&app, test::TestRequest::get().uri("/health").to_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(body["status"], "healthy");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
     alpha_server.handle.stop(true).await;
     beta_server.handle.stop(true).await;
 }
