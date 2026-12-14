@@ -85,8 +85,11 @@ function App() {
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
+  const authStatusRequestRef = useRef(0);
+  const checkAuthStatusRef = useRef<() => void>(() => {});
 
   const invalidateSession = useCallback(() => {
+    authStatusRequestRef.current += 1;
     authenticatedRef.current = false;
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
@@ -120,10 +123,7 @@ function App() {
         status.expires_in_seconds * 1000 + 250,
         2_147_000_000,
       );
-      authExpiryTimerRef.current = window.setTimeout(
-        () => window.dispatchEvent(new Event('docker-web-auth-check')),
-        wakeAfter,
-      );
+      authExpiryTimerRef.current = window.setTimeout(() => checkAuthStatusRef.current(), wakeAfter);
     }
   }, []);
 
@@ -146,6 +146,10 @@ function App() {
         nextConfig = await fetchRuntimeConfig(controller.signal);
       } catch (error) {
         if (controller.signal.aborted) {
+          return;
+        }
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
           return;
         }
         nextInterval = normalizeDiscoveryInterval(configRef.current);
@@ -181,6 +185,10 @@ function App() {
         if (controller.signal.aborted) {
           return;
         }
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
+          return;
+        }
         setTopologyError(describeError(error));
       }
     } finally {
@@ -201,28 +209,28 @@ function App() {
         }, nextInterval * 1000);
       }
     }
-  }, []);
+  }, [invalidateSession]);
+
+  const checkAuthStatus = useCallback(async () => {
+    const request = ++authStatusRequestRef.current;
+    try {
+      const status = await fetchAuthStatus();
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return;
+      setAuthStatus(status);
+      scheduleAuthExpiry(status);
+      if (status.enabled && !status.authenticated) invalidateSession();
+      else if (status.authenticated) void runRefreshCycle();
+    } catch (error) {
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return;
+      invalidateSession();
+      setAuthError(describeError(error));
+    }
+  }, [invalidateSession, runRefreshCycle, scheduleAuthExpiry]);
+  checkAuthStatusRef.current = () => void checkAuthStatus();
 
   useEffect(() => {
     mountedRef.current = true;
-    window.addEventListener('docker-web-auth-required', invalidateSession);
-    const recheckSession = () => {
-      void fetchAuthStatus().then((status) => {
-        setAuthStatus(status);
-        scheduleAuthExpiry(status);
-        if (status.enabled && !status.authenticated) invalidateSession();
-      }).catch((error: unknown) => {
-        invalidateSession();
-        setAuthError(describeError(error));
-      });
-    };
-    window.addEventListener('docker-web-auth-check', recheckSession);
-    void fetchAuthStatus().then((status) => {
-      if (!mountedRef.current) return;
-      setAuthStatus(status);
-      scheduleAuthExpiry(status);
-      if (status.authenticated) void runRefreshCycle();
-    }).catch((error: unknown) => setAuthError(describeError(error)));
+    void checkAuthStatus();
 
     return () => {
       mountedRef.current = false;
@@ -232,10 +240,9 @@ function App() {
       }
       abortRef.current?.abort();
       if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
-      window.removeEventListener('docker-web-auth-required', invalidateSession);
-      window.removeEventListener('docker-web-auth-check', recheckSession);
+      authStatusRequestRef.current += 1;
     };
-  }, [runRefreshCycle, invalidateSession, scheduleAuthExpiry]);
+  }, [checkAuthStatus]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -343,37 +350,34 @@ function App() {
   const handleSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setAuthError(null);
+    invalidateSession();
     try {
       await signIn(password);
-      const status = await fetchAuthStatus();
-      setAuthStatus(status);
-      scheduleAuthExpiry(status);
+      await checkAuthStatus();
       setPassword('');
-      if (status.enabled && !status.authenticated) {
+      if (!authenticatedRef.current) {
         throw new Error(
           'Sign-in did not establish a session. Check that cookies are enabled for this origin.',
         );
       }
-      if (status.authenticated) handleRefresh();
+      handleRefresh();
     } catch (error) {
       setAuthError(describeError(error));
     }
   };
   const handleSignOut = async () => {
+    invalidateSession();
     try {
       await signOut();
-      invalidateSession();
     } catch (error) {
       setAuthError(describeError(error));
+      void checkAuthStatus();
     }
   };
   const handleAuthRetry = async () => {
     setAuthError(null);
     try {
-      const status = await fetchAuthStatus();
-      setAuthStatus(status);
-      scheduleAuthExpiry(status);
-      if (status.authenticated) handleRefresh();
+      await checkAuthStatus();
     } catch (error) { setAuthError(describeError(error)); }
   };
 

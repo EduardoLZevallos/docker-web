@@ -1,6 +1,7 @@
 import * as v from 'valibot';
 import {
   runtimeConfigSchema,
+  authStatusSchema,
   topologySchema,
   validationMessage,
 } from '../apiSchemas';
@@ -8,20 +9,10 @@ import type { RuntimeConfig, Topology } from '../types';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
-export type AuthStatus = { enabled: boolean; authenticated: boolean; expires_in_seconds?: number | null };
+export type AuthStatus = v.InferOutput<typeof authStatusSchema>;
 
-export async function fetchAuthStatus(): Promise<AuthStatus> {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timeoutId = window.setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
-  try {
-    const response = await fetch('/api/auth/status', { cache: 'no-store', headers: { Accept: 'application/json' }, signal: controller.signal });
-    if (!response.ok) throw new ApiError(`Auth status failed with HTTP ${response.status}.`, response.status);
-    return await response.json() as AuthStatus;
-  } catch (error) {
-    if (error instanceof ApiError) throw error;
-    throw new ApiError(timedOut ? `Auth status timed out after ${REQUEST_TIMEOUT_MS / 1000} seconds.` : 'Unable to check authentication status.');
-  } finally { window.clearTimeout(timeoutId); }
+export async function fetchAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
+  return parseResponse(authStatusSchema, await fetchJson('/api/auth/status', signal), 'auth status');
 }
 
 export async function signIn(password: string): Promise<void> {
@@ -70,7 +61,6 @@ async function fetchJson(path: string, callerSignal?: AbortSignal): Promise<unkn
     });
 
     if (!response.ok) {
-      if (response.status === 401) window.dispatchEvent(new Event('docker-web-auth-required'));
       throw new ApiError(
         `GET ${path} failed with HTTP ${response.status}${response.statusText ? ` ${response.statusText}` : ''}.`,
         response.status,
