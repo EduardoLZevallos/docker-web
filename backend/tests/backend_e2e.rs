@@ -161,6 +161,47 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
 }
 
 #[tokio::test]
+async fn backend_authenticates_password_file_secret_in_isolated_fixture() {
+    // GIVEN a backend configured through deployment environment variables and a mounted password file
+    let overrides = HarnessOverrides::new().password_file_from_environment("file-secret");
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // WHEN the password from the mounted file is submitted at the configured origin
+            let response = h
+                .http
+                .post(format!("{}/api/auth/login", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "http://localhost")
+                .json(&serde_json::json!({"password":"file-secret"}))
+                .send()
+                .await
+                .unwrap();
+
+            // THEN the backend accepts it and provides an authenticated inventory session
+            assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            let cookie = response
+                .headers()
+                .get(reqwest::header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let response = h
+                .http
+                .get(format!("{}/api/topology", h.base_url))
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn backend_serves_http_against_an_isolated_docker_engine() {
     let overrides = HarnessOverrides::new()
         .config("frontend_theme", "dark")

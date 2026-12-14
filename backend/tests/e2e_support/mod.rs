@@ -74,6 +74,10 @@ pub enum StartupFault {
     ImageBuildFailure,
     /// Start the backend with an invalid config so the binary exits during startup.
     InvalidBackendConfig,
+    /// Start the backend with a syntactically valid config and an invalid password hash.
+    InvalidPasswordHashConfig,
+    /// Start the backend with a valid auth config that names a missing password file.
+    MissingPasswordFileConfig,
     /// Start the backend with a missing image so Testcontainers panics during creation.
     MissingBackendImage,
 }
@@ -88,6 +92,8 @@ impl StartupFault {
             }
             Self::ImageBuildFailure => None,
             Self::InvalidBackendConfig => None,
+            Self::InvalidPasswordHashConfig => None,
+            Self::MissingPasswordFileConfig => None,
             Self::MissingBackendImage => None,
         }
     }
@@ -102,6 +108,7 @@ pub struct HarnessOverrides {
     config: Vec<(String, String)>,
     engine_count: usize,
     missing_second_socket_at_startup: bool,
+    password_file: Option<String>,
 }
 
 impl HarnessOverrides {
@@ -114,6 +121,11 @@ impl HarnessOverrides {
 
     pub fn config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.config.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn password_file_from_environment(mut self, contents: impl Into<String>) -> Self {
+        self.password_file = Some(contents.into());
         self
     }
 
@@ -262,6 +274,10 @@ impl E2eHarness {
             &config_path,
         )
         .map_err(|e| format!("copy backend config: {e}"))?;
+        if let Some(contents) = &overrides.password_file {
+            std::fs::write(config_dir.path().join("password.txt"), contents)
+                .map_err(|error| format!("write password file fixture: {error}"))?;
+        }
 
         let outer_docker = Docker::connect_with_socket_defaults()
             .map_err(|e| format!("connect to outer Docker: {e}"))?;
@@ -448,12 +464,33 @@ impl E2eHarness {
         if let Err(error) = ensure_suite_image().await {
             return Self::fail_startup(harness, error).await;
         }
-        if fault == StartupFault::InvalidBackendConfig {
-            std::fs::write(
-                harness._config_dir.path().join("config.yaml"),
-                "discovery_interval: [invalid\n",
-            )
-            .map_err(|error| format!("write invalid test config: {error}"))?;
+        match fault {
+            StartupFault::InvalidBackendConfig => {
+                std::fs::write(
+                    harness._config_dir.path().join("config.yaml"),
+                    "discovery_interval: [invalid\n",
+                )
+                .map_err(|error| format!("write invalid test config: {error}"))?;
+            }
+            StartupFault::InvalidPasswordHashConfig => {
+                apply_config_overrides(
+                    &harness._config_dir.path().join("config.yaml"),
+                    &HarnessOverrides::new().config(
+                        "auth",
+                        "password_hash: malformed\nsecure_cookie: false\npublic_origin: http://localhost",
+                    ),
+                )?;
+            }
+            StartupFault::MissingPasswordFileConfig => {
+                apply_config_overrides(
+                    &harness._config_dir.path().join("config.yaml"),
+                    &HarnessOverrides::new().config(
+                        "auth",
+                        "password_file: /app/config/missing-password\nsecure_cookie: false\npublic_origin: http://localhost",
+                    ),
+                )?;
+            }
+            _ => {}
         }
 
         let (repo, tag) = harness
@@ -472,6 +509,14 @@ impl E2eHarness {
             .with_env_var("DOCKER_SOCKET_PATH", SOCKET_PATH)
             .with_env_var("BIND_ADDRESS", "0.0.0.0:3000")
             .with_env_var("RUST_LOG", "info");
+        let backend_image = if overrides.password_file.is_some() {
+            backend_image
+                .with_env_var("DOCKER_WEB_PASSWORD_FILE", "/app/config/password.txt")
+                .with_env_var("DOCKER_WEB_SECURE_COOKIE", "false")
+                .with_env_var("DOCKER_WEB_PUBLIC_ORIGIN", "http://localhost")
+        } else {
+            backend_image
+        };
         let mut backend = backend_image
             .with_mount(Mount::bind_mount(
                 harness.socket_dir.path().to_string_lossy().into_owned(),
