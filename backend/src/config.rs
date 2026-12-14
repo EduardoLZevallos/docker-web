@@ -1,7 +1,6 @@
 use actix_web::http::{Uri, uri::Authority};
 use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::env::VarError;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -508,34 +507,24 @@ fn validate_password_hash(value: &str) -> bool {
         || parsed
             .salt
             .as_ref()
-            .is_none_or(|salt| salt.to_string().len() < 11)
+            .is_none_or(|salt| salt.as_ref().len() < 8)
         || parsed
             .hash
             .as_ref()
-            .is_none_or(|hash| hash.to_string().len() < 22)
+            .is_none_or(|hash| hash.as_ref().len() < 16)
+        || parsed.params.iter().count() != 3
+        || parsed
+            .params
+            .iter()
+            .any(|(name, _)| !matches!(name.as_str(), "m" | "t" | "p"))
     {
         return false;
     }
-    let mut memory = None;
-    let mut iterations = None;
-    let mut parallelism = None;
-    let mut seen = HashSet::new();
-    for parameter in parsed.params.to_string().split(',') {
-        let Some((key, value)) = parameter.split_once('=') else {
-            continue;
-        };
-        if !seen.insert(key) || !matches!(key, "m" | "t" | "p") {
-            return false;
-        }
-        match key {
-            "m" => memory = value.parse::<u32>().ok(),
-            "t" => iterations = value.parse::<u32>().ok(),
-            "p" => parallelism = value.parse::<u32>().ok(),
-            _ => {}
-        }
-    }
-    let (Some(memory), Some(iterations), Some(parallelism)) = (memory, iterations, parallelism)
-    else {
+    let (Some(memory), Some(iterations), Some(parallelism)) = (
+        parsed.params.get_decimal("m"),
+        parsed.params.get_decimal("t"),
+        parsed.params.get_decimal("p"),
+    ) else {
         return false;
     };
     (8192..=65536).contains(&memory)

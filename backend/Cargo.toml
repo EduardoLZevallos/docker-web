@@ -26,7 +26,6 @@ dotenvy = "0.15.7"
 actix-cors = "0.7.1"
 time = { version = "0.3.53", features = ["formatting"] }
 argon2 = "0.6.0"
-cookie = "0.18.3"
 rand = "0.10.5"
 url = "2.5.9"
 futures-util = "0.3.34"
