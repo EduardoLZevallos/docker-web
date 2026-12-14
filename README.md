@@ -37,6 +37,8 @@ documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy)
 Run `docker compose down` to stop the stack. Edit
 [`deploy/config/config.yaml`](deploy/config/config.yaml) to change the backend
 settings, then run `docker compose up -d --force-recreate backend`.
+For named Engines, LAN metadata, and authenticated read-only remote access, see
+the [multiple Docker hosts guide](docs/multi-host.md).
 
 ## Install from a release
 
