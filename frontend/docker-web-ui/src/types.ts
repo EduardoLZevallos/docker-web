@@ -1,4 +1,5 @@
 export type {
+  AuthStatus,
   Container,
   ContainerNetworkEndpoint,
   ContainerPort,

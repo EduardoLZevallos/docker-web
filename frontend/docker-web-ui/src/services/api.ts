@@ -1,15 +1,13 @@
 import * as v from 'valibot';
 import {
-  runtimeConfigSchema,
   authStatusSchema,
+  runtimeConfigSchema,
   topologySchema,
   validationMessage,
 } from '../apiSchemas';
-import type { RuntimeConfig, Topology } from '../types';
+import type { AuthStatus, RuntimeConfig, Topology } from '../types';
 
 const REQUEST_TIMEOUT_MS = 10_000;
-
-export type AuthStatus = v.InferOutput<typeof authStatusSchema>;
 
 export async function fetchAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
   return parseResponse(authStatusSchema, await fetchJson('/api/auth/status', signal), 'auth status');

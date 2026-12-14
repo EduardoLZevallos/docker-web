@@ -127,6 +127,7 @@ export const runtimeConfigSchema = v.pipe(
   })),
 );
 
+export type AuthStatus = v.InferOutput<typeof authStatusSchema>;
 export type ContainerNetworkEndpoint = v.InferOutput<typeof containerNetworkEndpointSchema>;
 export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;

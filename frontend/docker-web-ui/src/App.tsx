@@ -6,8 +6,8 @@ import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
 import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, signIn, signOut } from './services/api';
-import type { AuthStatus } from './services/api';
 import type {
+  AuthStatus,
   LastSuccess,
   NodeSelection,
   RuntimeConfig,
