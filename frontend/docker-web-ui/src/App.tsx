@@ -76,6 +76,7 @@ function App() {
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [isSigningOut, setIsSigningOut] = useState(false);
 
   const configRef = useRef<RuntimeConfig | null>(null);
   const intervalRef = useRef(FALLBACK_INTERVAL_SECONDS);
@@ -86,7 +87,6 @@ function App() {
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
   const authStatusRequestRef = useRef(0);
-  const checkAuthStatusRef = useRef<() => void>(() => {});
 
   const invalidateSession = useCallback(() => {
     authStatusRequestRef.current += 1;
@@ -107,24 +107,6 @@ function App() {
     setNetworkId('');
     setPublishedOnly(false);
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
-  }, []);
-
-  const scheduleAuthExpiry = useCallback((status: AuthStatus) => {
-    authenticatedRef.current = status.authenticated;
-    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
-    authExpiryTimerRef.current = null;
-    if (
-      status.enabled &&
-      status.authenticated &&
-      typeof status.expires_in_seconds === 'number' &&
-      Number.isFinite(status.expires_in_seconds)
-    ) {
-      const wakeAfter = Math.min(
-        status.expires_in_seconds * 1000 + 250,
-        2_147_000_000,
-      );
-      authExpiryTimerRef.current = window.setTimeout(() => checkAuthStatusRef.current(), wakeAfter);
-    }
   }, []);
 
   const runRefreshCycle = useCallback(async () => {
@@ -215,22 +197,40 @@ function App() {
     const request = ++authStatusRequestRef.current;
     try {
       const status = await fetchAuthStatus();
-      if (!mountedRef.current || authStatusRequestRef.current !== request) return;
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return null;
       setAuthStatus(status);
-      scheduleAuthExpiry(status);
+      authenticatedRef.current = status.authenticated;
       if (status.enabled && !status.authenticated) invalidateSession();
-      else if (status.authenticated) void runRefreshCycle();
+      return status;
     } catch (error) {
-      if (!mountedRef.current || authStatusRequestRef.current !== request) return;
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return null;
       invalidateSession();
       setAuthError(describeError(error));
+      throw error;
     }
-  }, [invalidateSession, runRefreshCycle, scheduleAuthExpiry]);
-  checkAuthStatusRef.current = () => void checkAuthStatus();
+  }, [invalidateSession]);
+
+  useEffect(() => {
+    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+    authExpiryTimerRef.current = null;
+    const expiry = authStatus?.expires_in_seconds;
+    if (authStatus?.enabled && authStatus.authenticated && typeof expiry === 'number' && Number.isFinite(expiry)) {
+      const wakeAfter = Math.min(expiry * 1000 + 250, 2_147_000_000);
+      authExpiryTimerRef.current = window.setTimeout(() => {
+        void checkAuthStatus().catch(() => {});
+      }, wakeAfter);
+    }
+    return () => {
+      if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+      authExpiryTimerRef.current = null;
+    };
+  }, [authStatus, checkAuthStatus]);
 
   useEffect(() => {
     mountedRef.current = true;
-    void checkAuthStatus();
+    void checkAuthStatus().then((status) => {
+      if (status?.authenticated) void runRefreshCycle();
+    }).catch(() => {});
 
     return () => {
       mountedRef.current = false;
@@ -239,10 +239,9 @@ function App() {
         timerRef.current = null;
       }
       abortRef.current?.abort();
-      if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
       authStatusRequestRef.current += 1;
     };
-  }, [checkAuthStatus]);
+  }, [checkAuthStatus, runRefreshCycle]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -353,9 +352,9 @@ function App() {
     invalidateSession();
     try {
       await signIn(password);
-      await checkAuthStatus();
+      const status = await checkAuthStatus();
       setPassword('');
-      if (!authenticatedRef.current) {
+      if (!status?.authenticated) {
         throw new Error(
           'Sign-in did not establish a session. Check that cookies are enabled for this origin.',
         );
@@ -366,18 +365,27 @@ function App() {
     }
   };
   const handleSignOut = async () => {
+    setIsSigningOut(true);
     invalidateSession();
     try {
       await signOut();
     } catch (error) {
       setAuthError(describeError(error));
-      void checkAuthStatus();
+      try {
+        const status = await checkAuthStatus();
+        if (status?.authenticated) handleRefresh();
+      } catch {
+        // The status check keeps the session invalidated and displays its own error.
+      }
+    } finally {
+      setIsSigningOut(false);
     }
   };
   const handleAuthRetry = async () => {
     setAuthError(null);
     try {
-      await checkAuthStatus();
+      const status = await checkAuthStatus();
+      if (status?.authenticated) handleRefresh();
     } catch (error) { setAuthError(describeError(error)); }
   };
 
@@ -387,9 +395,9 @@ function App() {
       <form className="auth-card" onSubmit={(event) => void handleSignIn(event)}>
         <h1>Docker Web</h1><p>Sign in to view Docker inventory.</p>
         <label htmlFor="auth-password">Password</label>
-        <input id="auth-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required autoFocus />
+        <input id="auth-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required autoFocus disabled={isSigningOut} />
         {authError && <p role="alert">{authError}</p>}
-        <button type="submit">Sign in</button>
+        <button type="submit" disabled={isSigningOut}>{isSigningOut ? 'Signing out…' : 'Sign in'}</button>
       </form>
     </main>
   );
