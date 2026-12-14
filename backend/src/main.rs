@@ -91,7 +91,10 @@ async fn main() -> std::io::Result<()> {
                     .route("/auth/status", web::get().to(auth::status))
                     .service(
                         web::resource("/auth/login")
-                            .app_data(web::JsonConfig::default().limit(1024))
+                            .app_data(
+                                web::JsonConfig::default()
+                                    .limit(docker_web::config::LOGIN_REQUEST_MAX_BYTES),
+                            )
                             .route(web::post().to(auth::login)),
                     )
                     .route("/auth/logout", web::post().to(auth::logout))

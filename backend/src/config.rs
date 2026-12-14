@@ -9,6 +9,8 @@ use std::str::FromStr;
 use thiserror::Error;
 use validator::{Validate, ValidationError};
 
+pub const LOGIN_REQUEST_MAX_BYTES: usize = 1024;
+
 // TODO(v0.2): Add reverse_proxy_url field as an alternative to docker_socket_path
 // for connecting to Docker via an HTTP reverse proxy instead of a Unix socket.
 
@@ -366,6 +368,20 @@ impl Config {
                 if password.trim().is_empty() {
                     return Err(ConfigError::ValidationError(
                         "Password file cannot be empty".into(),
+                    ));
+                }
+                let request_size = serde_json::to_vec(&serde_json::json!({
+                    "password": password.trim_end_matches(['\r', '\n'])
+                }))
+                .map_err(|_| {
+                    ConfigError::ValidationError(
+                        "Password file cannot be represented as a login request".into(),
+                    )
+                })?
+                .len();
+                if request_size > LOGIN_REQUEST_MAX_BYTES {
+                    return Err(ConfigError::ValidationError(
+                        "Password file exceeds the maximum login request size".into(),
                     ));
                 }
                 if let Some(auth) = config.auth.as_mut() {

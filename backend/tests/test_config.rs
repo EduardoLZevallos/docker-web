@@ -150,6 +150,33 @@ fn load_with_malformed_password_hash_returns_secret_free_error() {
 }
 
 #[test_log::test]
+fn load_with_oversized_password_file_rejects_login_incompatible_configuration() {
+    // GIVEN a configured password whose encoded login JSON exceeds the endpoint limit
+    let dir = tempdir().unwrap();
+    let password_path = dir.path().join("password");
+    std::fs::write(&password_path, "a".repeat(1010)).unwrap();
+    let config_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "discovery_interval: 30\ndocker_socket_path: /var/run/docker.sock\ndocker_timeout_seconds: 120\nbind_address: 127.0.0.1:8080\nfrontend_theme: light\nauth:\n  password_file: {}\n  secure_cookie: false\n  public_origin: http://localhost\n",
+            password_path.display()
+        ),
+    )
+    .unwrap();
+
+    // WHEN the configuration is loaded
+    let result = Config::load(config_path);
+
+    // THEN it fails with a secret-free size error
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected oversized password file to be rejected");
+    };
+    assert!(message.contains("maximum login request size"), "{message}");
+    assert!(!message.contains(&"a".repeat(1010)));
+}
+
+#[test_log::test]
 fn load_with_non_loopback_http_auth_origin_fails_closed() {
     // GIVEN authentication configured for a public HTTP origin
     let config_content = r#"
