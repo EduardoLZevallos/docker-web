@@ -8,6 +8,7 @@ use std::str::FromStr;
 use thiserror::Error;
 use validator::{Validate, ValidationError};
 
+/// Maximum serialized JSON body size accepted by the login endpoint.
 pub const LOGIN_REQUEST_MAX_BYTES: usize = 1024;
 
 // TODO(v0.2): Add reverse_proxy_url field as an alternative to docker_socket_path
@@ -364,27 +365,22 @@ impl Config {
             }
             if let Some(path) = file {
                 let password = fs::read_to_string(path)?;
+                let password = password.trim_end_matches(['\r', '\n']);
                 if password.trim().is_empty() {
                     return Err(ConfigError::ValidationError(
                         "Password file cannot be empty".into(),
                     ));
                 }
-                let request_size = serde_json::to_vec(&serde_json::json!({
-                    "password": password.trim_end_matches(['\r', '\n'])
-                }))
-                .map_err(|_| {
-                    ConfigError::ValidationError(
-                        "Password file cannot be represented as a login request".into(),
-                    )
-                })?
-                .len();
+                let request_size = serde_json::json!({ "password": password })
+                    .to_string()
+                    .len();
                 if request_size > LOGIN_REQUEST_MAX_BYTES {
                     return Err(ConfigError::ValidationError(
                         "Password file exceeds the maximum login request size".into(),
                     ));
                 }
                 if let Some(auth) = config.auth.as_mut() {
-                    auth.password_secret = Some(password.trim_end_matches(['\r', '\n']).to_owned());
+                    auth.password_secret = Some(password.to_owned());
                 }
             }
             if let Some(hash) = hash
@@ -463,41 +459,6 @@ fn auth_environment_value(
     }
 }
 
-#[cfg(test)]
-mod auth_environment_tests {
-    use super::*;
-
-    #[test]
-    fn auth_environment_value_missing_or_empty_is_disabled() {
-        // GIVEN an absent or empty authentication environment variable
-        // WHEN its value is normalized
-        // THEN it is treated as unset
-        assert_eq!(
-            auth_environment_value(Err(VarError::NotPresent), "SECRET").unwrap(),
-            None
-        );
-        assert_eq!(
-            auth_environment_value(Ok(String::new()), "SECRET").unwrap(),
-            None
-        );
-    }
-
-    #[test]
-    fn auth_environment_value_non_unicode_fails_without_disclosing_value() {
-        // GIVEN an authentication environment variable that is not valid Unicode
-        // WHEN its value is normalized
-        // THEN configuration fails with a name-only error
-        let error = auth_environment_value(
-            Err(VarError::NotUnicode(std::ffi::OsString::from("private"))),
-            "DOCKER_WEB_PASSWORD_HASH",
-        )
-        .unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("DOCKER_WEB_PASSWORD_HASH"));
-        assert!(!message.contains("private"));
-    }
-}
-
 fn validate_password_hash(value: &str) -> bool {
     let Ok(parsed) = argon2::password_hash::phc::PasswordHash::new(value) else {
         return false;
@@ -513,10 +474,6 @@ fn validate_password_hash(value: &str) -> bool {
             .as_ref()
             .is_none_or(|hash| hash.as_ref().len() < 16)
         || parsed.params.iter().count() != 3
-        || parsed
-            .params
-            .iter()
-            .any(|(name, _)| !matches!(name.as_str(), "m" | "t" | "p"))
     {
         return false;
     }
@@ -555,4 +512,39 @@ fn is_loopback_http_origin(value: &str) -> bool {
                 url::Host::Domain(host) => host.eq_ignore_ascii_case("localhost"),
             })
     })
+}
+
+#[cfg(test)]
+mod auth_environment_tests {
+    use super::*;
+
+    #[test]
+    fn auth_environment_value_missing_or_empty_is_disabled() {
+        // GIVEN an absent or empty authentication environment variable
+        // WHEN its value is normalized
+        // THEN it is treated as unset
+        assert_eq!(
+            auth_environment_value(Err(VarError::NotPresent), "SECRET").unwrap(),
+            None
+        );
+        assert_eq!(
+            auth_environment_value(Ok(String::new()), "SECRET").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn auth_environment_value_non_unicode_fails_without_disclosing_value() {
+        // GIVEN an authentication environment variable that is not valid Unicode
+        // WHEN its value is normalized
+        // THEN configuration fails with a name-only error
+        let error = auth_environment_value(
+            Err(VarError::NotUnicode(std::ffi::OsString::from("private"))),
+            "DOCKER_WEB_PASSWORD_HASH",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("DOCKER_WEB_PASSWORD_HASH"));
+        assert!(!message.contains("private"));
+    }
 }

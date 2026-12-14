@@ -177,6 +177,33 @@ fn load_with_oversized_password_file_rejects_login_incompatible_configuration() 
 }
 
 #[test_log::test]
+fn load_with_escaped_password_file_accounts_for_json_encoding() {
+    // GIVEN a password whose quote needs escaping in the JSON login body
+    let dir = tempdir().unwrap();
+    let password_path = dir.path().join("password");
+    let password = format!("{}\"", "a".repeat(1008));
+    std::fs::write(&password_path, password).unwrap();
+    let config_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "discovery_interval: 30\ndocker_socket_path: /var/run/docker.sock\ndocker_timeout_seconds: 120\nbind_address: 127.0.0.1:8080\nfrontend_theme: light\nauth:\n  password_file: {}\n  secure_cookie: false\n  public_origin: http://localhost\n",
+            password_path.display()
+        ),
+    )
+    .unwrap();
+
+    // WHEN the config checks the exact serialized login body size
+    let result = Config::load(config_path);
+
+    // THEN the extra JSON escape byte is included in the configured bound
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected escaped password to exceed the login body limit");
+    };
+    assert!(message.contains("maximum login request size"), "{message}");
+}
+
+#[test_log::test]
 fn load_with_non_loopback_http_auth_origin_fails_closed() {
     // GIVEN authentication configured for a public HTTP origin
     let config_content = r#"
