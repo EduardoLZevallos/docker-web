@@ -2,6 +2,7 @@ use actix_web::http::{Uri, uri::Authority};
 use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::env::VarError;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -264,12 +265,14 @@ impl Config {
             }
         };
 
-        let env_hash = std::env::var("DOCKER_WEB_PASSWORD_HASH")
-            .ok()
-            .filter(|v| !v.is_empty());
-        let env_file = std::env::var("DOCKER_WEB_PASSWORD_FILE")
-            .ok()
-            .filter(|v| !v.is_empty());
+        let env_hash = auth_environment_value(
+            std::env::var("DOCKER_WEB_PASSWORD_HASH"),
+            "DOCKER_WEB_PASSWORD_HASH",
+        )?;
+        let env_file = auth_environment_value(
+            std::env::var("DOCKER_WEB_PASSWORD_FILE"),
+            "DOCKER_WEB_PASSWORD_FILE",
+        )?;
         if env_hash.is_some() || env_file.is_some() {
             let session_ttl_seconds = match std::env::var("DOCKER_WEB_SESSION_TTL_SECONDS") {
                 Ok(value) if !value.is_empty() => value.parse().map_err(|_| {
@@ -429,6 +432,54 @@ impl Config {
 
         info!("Configuration loaded and validated successfully");
         Ok(config)
+    }
+}
+
+fn auth_environment_value(
+    value: Result<String, VarError>,
+    name: &str,
+) -> Result<Option<String>, ConfigError> {
+    match value {
+        Ok(value) => Ok((!value.is_empty()).then_some(value)),
+        Err(VarError::NotPresent) => Ok(None),
+        Err(VarError::NotUnicode(_)) => Err(ConfigError::ValidationError(format!(
+            "{name} must contain valid Unicode"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod auth_environment_tests {
+    use super::*;
+
+    #[test]
+    fn auth_environment_value_missing_or_empty_is_disabled() {
+        // GIVEN an absent or empty authentication environment variable
+        // WHEN its value is normalized
+        // THEN it is treated as unset
+        assert_eq!(
+            auth_environment_value(Err(VarError::NotPresent), "SECRET").unwrap(),
+            None
+        );
+        assert_eq!(
+            auth_environment_value(Ok(String::new()), "SECRET").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn auth_environment_value_non_unicode_fails_without_disclosing_value() {
+        // GIVEN an authentication environment variable that is not valid Unicode
+        // WHEN its value is normalized
+        // THEN configuration fails with a name-only error
+        let error = auth_environment_value(
+            Err(VarError::NotUnicode(std::ffi::OsString::from("private"))),
+            "DOCKER_WEB_PASSWORD_HASH",
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("DOCKER_WEB_PASSWORD_HASH"));
+        assert!(!message.contains("private"));
     }
 }
 
