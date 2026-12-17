@@ -178,7 +178,9 @@ test.describe('mocked topology overlap details', () => {
     await expect(overlap).toContainText('10.0.0.0/24');
     await expect(overlap).not.toContainText('fd00::/64');
     await expect(overlap).toContainText('does not indicate a routing or reachability problem');
-    await page.getByRole('button', { name: 'mock-beta' }).click();
+    await page.getByTestId(`details-network-overlap-${NETWORK_B_ID}`)
+      .getByRole('button', { name: 'mock-beta' })
+      .click();
     await expect(page.getByTestId('details-network-id')).toHaveText(NETWORK_B_ID);
     await expect(page.getByTestId('search-input')).toHaveValue('no-match');
   });
