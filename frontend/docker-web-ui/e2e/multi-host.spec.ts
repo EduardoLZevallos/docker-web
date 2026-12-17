@@ -48,6 +48,10 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'alpha:network-a')).toBeVisible();
   await expect(listButton(page, 'network', 'beta:network-b')).toHaveCount(0);
   await page.getByTestId('filter-reset').click();
+  await hostFilter.selectOption('beta');
+  await expect(projectFilter.locator('option')).toHaveCount(2);
+  await expect(projectFilter.locator('option').nth(1)).toHaveText('same-project');
+  await page.getByTestId('filter-reset').click();
 
   const grouped = await readGraphSnapshot(page);
   if (!grouped) throw new Error('graph snapshot unavailable for combined hosts');
