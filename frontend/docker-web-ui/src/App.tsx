@@ -257,12 +257,12 @@ function App() {
   }, [hostId, topology]);
 
   const projects = useMemo(() => {
-    const containers = topology?.containers ?? [];
+    const containers = (topology?.containers ?? []).filter((container) => !hostId || container.host_id === hostId);
     const namesByProject = new Map<string, { name: string; hostId: string | null }>();
     const hostsByName = new Map<string, Set<string | null>>();
     for (const container of containers) {
-      const name = container.compose_project?.trim();
-      if (!name) continue;
+      const name = container.compose_project;
+      if (!name?.trim()) continue;
       const key = composeProjectKey(container.host_id, name);
       namesByProject.set(key, { name, hostId: container.host_id ?? null });
       const hosts = hostsByName.get(name) ?? new Set<string | null>();
@@ -274,7 +274,7 @@ function App() {
       const duplicate = (hostsByName.get(name)?.size ?? 0) > 1;
       return { key, label: duplicate ? `${name} · ${host?.name ?? 'Legacy host'} (${projectHostId ?? 'local'})` : name };
     }).sort((left, right) => left.label.localeCompare(right.label));
-  }, [topology]);
+  }, [topology, hostId]);
 
   const networkOptions = useMemo(() => {
     if (!topology) return [];
