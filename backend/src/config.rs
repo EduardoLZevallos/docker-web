@@ -54,7 +54,7 @@ pub struct Config {
     #[serde(default)]
     pub demo_mode: bool,
 
-    /// Explicit read-only Compose model sources, keyed to a Compose project.
+    /// Explicit read-only Compose model sources, keyed to a Docker Engine and Compose project.
     #[serde(default)]
     pub compose_sources: Vec<ComposeSource>,
 
@@ -66,6 +66,9 @@ pub struct Config {
 /// One explicitly configured, pre-resolved Compose YAML file.
 #[derive(Debug, Serialize, Deserialize, Validate, Clone)]
 pub struct ComposeSource {
+    /// Docker Engine ID for this Compose project when multiple engines are configured.
+    #[serde(default)]
+    pub host_id: Option<String>,
     #[validate(length(min = 1))]
     pub project: String,
     #[validate(length(min = 1))]
@@ -141,12 +144,16 @@ impl Config {
         if let Ok(sources) = std::env::var("DOCKER_WEB_COMPOSE_SOURCES") {
             config.compose_sources = serde_json::from_str(&sources).map_err(|error| {
                 ConfigError::ValidationError(format!(
-                    "DOCKER_WEB_COMPOSE_SOURCES must be a JSON array of project/path objects: {error}"
+                    "DOCKER_WEB_COMPOSE_SOURCES must be a JSON array of project/path objects with an optional host_id: {error}"
                 ))
             })?;
         }
         if config.compose_sources.iter().any(|source| {
-            !valid_compose_identifier(&source.project)
+            source
+                .host_id
+                .as_ref()
+                .is_some_and(|host_id| host_id.trim().is_empty() || host_id.len() > 128)
+                || !valid_compose_identifier(&source.project)
                 || source.path.len() > 512
                 || !std::path::Path::new(&source.path).is_absolute()
                 || source.active_profiles.len() > 64
