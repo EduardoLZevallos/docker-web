@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import cytoscape from 'cytoscape';
 import type { NodeSelection, NodeKind, ThemeName, Topology } from '../types';
+import { composeServiceInstances } from '../utils/topology';
 import { installGraphBridge } from '../e2e/graphBridge';
 import { MAX_EDGE_WIDTH, MAX_NODE_BORDER_WIDTH, routeTopologyEdges } from './edgeRouting';
 import './GraphVisualization.css';
@@ -365,6 +366,7 @@ function buildGraphElements(
       data: {
         id: plannedGraphId(service.id), rawId: service.id, kind: 'planned-service',
         label: `${service.project}/${service.service}`, group: 'none', systemNetwork: false,
+        project: service.project, service: service.service,
       },
     });
   }
@@ -590,6 +592,7 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
 function applySelection(
   cy: cytoscape.Core,
   selection: NodeSelection | null,
+  topology: Topology,
 ): void {
   cy.elements().removeClass('selected highlighted focused dimmed');
 
@@ -605,10 +608,8 @@ function applySelection(
         : plannedGraphId(selection.id);
   let node: cytoscape.CollectionReturnValue = cy.$id(internalId);
   if (node.length === 0 && selection.kind === 'planned-service' && selection.project && selection.service) {
-    const replicas = cy.nodes().filter((candidate) =>
-      candidate.data('kind') === 'container' && candidate.data('project') === selection.project && candidate.data('service') === selection.service,
-    ).sort((left, right) => String(left.data('rawId')).localeCompare(String(right.data('rawId'))));
-    node = cy.collection(replicas.first());
+    const representative = composeServiceInstances(topology.containers, selection.project, selection.service)[0];
+    if (representative) node = cy.$id(containerGraphId(representative.id));
   }
 
   if (node.length === 0) {
@@ -804,7 +805,9 @@ function GraphVisualization({
         (kind === 'container' || kind === 'network' || kind === 'planned-service')
       ) {
         if (kind === 'planned-service') {
-          const [project, service] = rawId.split(/:(.*)/s, 2);
+          const project = node.data('project');
+          const service = node.data('service');
+          if (typeof project !== 'string' || typeof service !== 'string') return;
           onSelectRef.current({ kind, id: rawId, project, service });
         } else {
           onSelectRef.current({ kind, id: rawId });
@@ -882,7 +885,7 @@ function GraphVisualization({
     if (structuralChange || filtersChanged) {
       needsLayoutRef.current = true;
       if (filtersChanged) autoFitRef.current = true;
-      applySelection(cy, selection);
+      applySelection(cy, selection, topology);
       updateViewport(cy);
     }
     previousLayoutKeyRef.current = layoutKey;
@@ -890,8 +893,8 @@ function GraphVisualization({
 
   useEffect(() => {
     const cy = cyRef.current;
-    if (cy) applySelection(cy, selection);
-  }, [selection]);
+    if (cy && topology) applySelection(cy, selection, topology);
+  }, [selection, topology]);
 
   const handleFitGraph = () => {
     const cy = cyRef.current;

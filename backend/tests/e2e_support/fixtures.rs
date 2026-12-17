@@ -129,6 +129,34 @@ pub async fn create_compose_container(
     .await
 }
 
+/// Create a Compose `run`-style one-off container for service reconciliation tests.
+pub async fn create_compose_oneoff_container(
+    h: &E2eHarness,
+    name: &str,
+    network: &str,
+    project: &str,
+    service: &str,
+    category: &str,
+) -> FixtureContainer {
+    let mut labels = fixture_labels(h, category);
+    labels.insert("com.docker.compose.project".into(), project.into());
+    labels.insert("com.docker.compose.service".into(), service.into());
+    labels.insert("com.docker.compose.oneoff".into(), "True".into());
+    create_container_with_labels(
+        h,
+        name,
+        &["sh", "-c", "sleep 3600"],
+        HostConfig {
+            network_mode: Some(network.into()),
+            ..Default::default()
+        },
+        None,
+        None,
+        labels,
+    )
+    .await
+}
+
 async fn create_container_with_labels(
     h: &E2eHarness,
     name: &str,

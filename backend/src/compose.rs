@@ -2,11 +2,6 @@
 use std::{collections::HashSet, fs::OpenOptions, io::Read, path::Path};
 
 use serde::Serialize;
-use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
-use std::{fmt, marker::PhantomData};
 use yaml_rust2::parser::{Event, EventReceiver, Parser};
 
 use crate::{config::ComposeSource, docker::ContainerInfo};
@@ -44,6 +39,9 @@ pub fn planned_services(
     let identities: HashSet<(String, String)> = containers
         .iter()
         .filter_map(|container| {
+            if container.compose_oneoff {
+                return None;
+            }
             Some((
                 container.compose_project.clone()?,
                 container.compose_service.clone()?,
@@ -124,37 +122,51 @@ fn read_source(source: &ComposeSource) -> Result<Vec<(String, Vec<String>)>, Str
             "unsupported YAML anchors or aliases; provide a pre-resolved Compose file".into(),
         );
     }
-    let document: ComposeDocument = serde_yaml::from_str(contents)
+    let mut document: serde_yaml::Mapping = serde_yaml::from_str(contents)
         .map_err(|error| format!("invalid YAML or unsupported Compose model: {error}"))?;
-    if document.has_include {
+    if document.contains_key("include") {
         return Err("unsupported Compose include; provide a pre-resolved Compose file".into());
     }
-    if document.has_merge {
+    if document.contains_key("<<") {
         return Err("unsupported YAML merge; provide a pre-resolved Compose file".into());
     }
     let services = document
-        .services
+        .remove("services")
         .ok_or_else(|| "unsupported Compose input: expected a services mapping".to_string())?;
+    let serde_yaml::Value::Mapping(services) = services else {
+        return Err("unsupported Compose input: expected a services mapping".into());
+    };
     let mut result = Vec::with_capacity(services.len());
     for (name, definition) in services {
+        let name = name.as_str().ok_or_else(|| {
+            "unsupported Compose input: service names must be strings".to_string()
+        })?;
         reject_interpolation(&name)?;
-        if name == "<<" || !valid_service_identifier(&name) {
+        if name == "<<" || !valid_compose_identifier(name) {
             return Err(format!("unsupported Compose service identifier {name:?}"));
         }
-        if definition.extends {
+        let serde_yaml::Value::Mapping(mut definition) = definition else {
+            return Err(format!("unsupported service {name}: expected a mapping"));
+        };
+        if definition.remove("extends").is_some() {
             return Err(format!(
                 "unsupported service {name}: extends requires a pre-resolved Compose file"
             ));
         }
-        if definition.merge {
+        if definition.remove("<<").is_some() {
             return Err(format!(
                 "unsupported service {name}: YAML merge keys require a pre-resolved Compose file"
             ));
         }
-        let profiles = definition.profiles.unwrap_or_default();
+        let profiles = definition
+            .remove("profiles")
+            .map(serde_yaml::from_value::<Vec<String>>)
+            .transpose()
+            .map_err(|error| format!("unsupported service {name}: invalid profiles: {error}"))?
+            .unwrap_or_default();
         for profile in &profiles {
             reject_interpolation(profile)?;
-            if !valid_profile_identifier(profile) {
+            if !valid_compose_identifier(profile) {
                 return Err(format!(
                     "unsupported Compose profile identifier {profile:?}"
                 ));
@@ -173,15 +185,7 @@ fn reject_interpolation(value: &str) -> Result<(), String> {
     }
 }
 
-fn valid_service_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-fn valid_profile_identifier(value: &str) -> bool {
+fn valid_compose_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.as_bytes()[0].is_ascii_alphanumeric()
         && value
@@ -240,146 +244,4 @@ fn yaml_has_anchors_or_aliases(input: &str) -> Result<bool, String> {
         .load(&mut detector, false)
         .map_err(|error| format!("invalid YAML: {error}"))?;
     Ok(detector.0)
-}
-
-struct ComposeDocument {
-    services: Option<Vec<(String, ComposeService)>>,
-    has_include: bool,
-    has_merge: bool,
-}
-
-impl<'de> Deserialize<'de> for ComposeDocument {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct DocumentVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for DocumentVisitor {
-            type Value = ComposeDocument;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a pre-resolved Compose mapping")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let (mut services, mut has_include, mut has_merge) = (None, false, false);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "services" => {
-                            if services.is_some() {
-                                return Err(serde::de::Error::custom("duplicate services mapping"));
-                            }
-                            services = Some(map.next_value::<ComposeServices>()?.0);
-                        }
-                        "include" => {
-                            map.next_value::<IgnoredAny>()?;
-                            has_include = true;
-                        }
-                        "<<" => {
-                            map.next_value::<IgnoredAny>()?;
-                            has_merge = true;
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(ComposeDocument {
-                    services,
-                    has_include,
-                    has_merge,
-                })
-            }
-        }
-        deserializer.deserialize_map(DocumentVisitor(PhantomData))
-    }
-}
-
-struct ComposeServices(Vec<(String, ComposeService)>);
-
-impl<'de> Deserialize<'de> for ComposeServices {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ServicesVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for ServicesVisitor {
-            type Value = ComposeServices;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a mapping of service identifiers to service mappings")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut names = HashSet::new();
-                let mut services = Vec::new();
-                while let Some(name) = map.next_key::<String>()? {
-                    if !names.insert(name.clone()) {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate service key {name}"
-                        )));
-                    }
-                    services.push((name, map.next_value::<ComposeService>()?));
-                }
-                Ok(ComposeServices(services))
-            }
-        }
-        deserializer.deserialize_map(ServicesVisitor(PhantomData))
-    }
-}
-
-struct ComposeService {
-    profiles: Option<Vec<String>>,
-    extends: bool,
-    merge: bool,
-}
-
-impl<'de> Deserialize<'de> for ComposeService {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ServiceVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for ServiceVisitor {
-            type Value = ComposeService;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a service mapping")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let (mut profiles, mut extends, mut merge) = (None, false, false);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "profiles" => {
-                            if profiles.is_some() {
-                                return Err(serde::de::Error::custom("duplicate profiles key"));
-                            }
-                            profiles = Some(map.next_value::<Vec<String>>()?);
-                        }
-                        "extends" => {
-                            map.next_value::<IgnoredAny>()?;
-                            extends = true;
-                        }
-                        "<<" => {
-                            map.next_value::<IgnoredAny>()?;
-                            merge = true;
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(ComposeService {
-                    profiles,
-                    extends,
-                    merge,
-                })
-            }
-        }
-        deserializer.deserialize_map(ServiceVisitor(PhantomData))
-    }
 }

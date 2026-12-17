@@ -215,10 +215,6 @@ function App() {
         : null,
     [topology, query, networkId, projectName, publishedOnly, profileStateFilter, pinnedNetworkId],
   );
-  const visibleContainerIds = useMemo(
-    () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
-    [display],
-  );
 
   const publishedCount = useMemo(
     () =>
@@ -511,7 +507,7 @@ function App() {
             {selection && (
               <DetailsPanel
                 topology={topology}
-                visibleContainerIds={visibleContainerIds}
+                visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectName={projectName || null}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}

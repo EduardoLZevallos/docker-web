@@ -171,7 +171,7 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
 
 #[tokio::test]
 async fn compose_services_reconcile_missing_profile_and_existing_instances() {
-    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running: {image: alpine}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n";
+    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running: {image: alpine}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n  oneoff: {image: alpine}\n";
     let overrides = HarnessOverrides::new()
         .compose_source("planned-project", compose, &["debug"])
         .additional_compose_source(
@@ -228,6 +228,15 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                 "compose-planned",
             )
             .await;
+            let oneoff = fixtures::create_compose_oneoff_container(
+                h,
+                &h.unique_name("planned-oneoff"),
+                &network.name,
+                "planned-project",
+                "oneoff",
+                "compose-planned",
+            )
+            .await;
             fixtures::start_container(h, &running.id).await;
             fixtures::start_container(h, &stopped.id).await;
             h.docker
@@ -269,6 +278,7 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                     .any(|service| service["service"] == "optional"
                         && service["profile_state"] == "inactive")
             );
+            assert!(planned.iter().any(|service| service["service"] == "oneoff"));
             assert!(
                 !planned.iter().any(|service| service["service"] == "stopped"
                     || service["service"] == "replica"
@@ -283,6 +293,15 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                         .any(|container| container["id"] == *id)
                 );
             }
+            assert!(
+                before["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| {
+                        container["id"] == oneoff.id && container["compose_oneoff"] == true
+                    })
+            );
             assert!(before["compose_diagnostics"].as_array().unwrap().is_empty());
 
             // WHEN a container appears with the planned service identity
@@ -368,6 +387,11 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
             "alias-project",
             "services:\n  base: &service {image: alpine}\n  alias: *service\n",
             &[],
+        )
+        .additional_compose_source(
+            "duplicate-project",
+            "services:\n  same: {image: alpine}\n  same: {image: nginx}\n",
+            &[],
         );
     E2eHarness::run_with_overrides(overrides, |h| {
         Box::pin(async move {
@@ -422,6 +446,19 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
                                 .as_str()
                                 .unwrap_or_default()
                                 .contains("anchors or aliases")
+                    })
+            );
+            assert!(
+                body["compose_diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["project"] == "duplicate-project"
+                            && diagnostic["error"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .contains("duplicate")
                     })
             );
         })

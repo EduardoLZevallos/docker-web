@@ -9,6 +9,7 @@ import {
   getContainerNetworkAttachments,
   getNetworkIpamConfigs,
   getNetworkMembersWithAttachments,
+  composeServiceInstances,
   isCurrentBindingState,
   isInactiveState,
   textOrDash,
@@ -37,32 +38,34 @@ function configuredNamespaceParent(
 
 interface DetailsPanelProps {
   topology: Topology | null;
-  visibleContainerIds: Set<string>;
+  visibleContainers: Topology['containers'];
   selection: NodeSelection | null;
   projectName: string | null;
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, visibleContainerIds, selection, projectName, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, visibleContainers, selection, projectName, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'planned-service') {
     const service = topology.planned_services.find((candidate) => candidate.id === selection.id);
-    const instances = topology.containers.filter((container) =>
-      container.compose_project === selection.project && container.compose_service === selection.service,
-    ).sort((left, right) => left.id.localeCompare(right.id));
+    const project = selection.project ?? service?.project ?? '';
+    const serviceName = selection.service ?? service?.service ?? '';
+    const instances = composeServiceInstances(topology.containers, project, serviceName);
+    const visibleInstances = composeServiceInstances(visibleContainers, project, serviceName);
+    const representative = visibleInstances[0] ?? instances[0];
     return <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel">
       <p className="details-kind">{instances.length ? 'Compose service instance' : 'Planned Compose service'}</p>
-      <h2 id="details-heading">{service?.service ?? selection.service ?? 'Service no longer present'}</h2>
-      {(service || instances.length > 0) && <dl className="details-grid"><div><dt>Project</dt><dd>{service?.project ?? selection.project}</dd></div>
+      <h2 id="details-heading">{service?.service ?? serviceName ?? 'Service no longer present'}</h2>
+      {(service || instances.length > 0) && <dl className="details-grid"><div><dt>Project</dt><dd>{service?.project ?? project}</dd></div>
         {service && <><div><dt>Profile state</dt><dd>{service.profile_state}</dd></div>
           <div><dt>Profiles</dt><dd>{service.profiles.join(', ') || 'Default'}</dd></div>
           <div><dt>Compose source</dt><dd className="mono">{service.source}</dd></div></>}
-        {instances.length > 0 ? <><div><dt>Selected container</dt><dd className="mono">{instances[0].id}</dd></div>
-          <div><dt>Docker state</dt><dd>{instances[0].state ?? instances[0].status}</dd></div>
+        {instances.length > 0 && representative ? <><div><dt>Selected container</dt><dd className="mono">{representative.id}</dd></div>
+          <div><dt>Docker state</dt><dd>{representative.state ?? representative.status}</dd></div>
           <div><dt>Replicas</dt><dd>{instances.length}</dd></div></>
           : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}</dl>}
-      {instances.length > 0 && !visibleContainerIds.has(instances[0].id) && <p role="status" data-testid="planned-selection-filtered">
+      {instances.length > 0 && visibleInstances.length === 0 && <p role="status" data-testid="planned-selection-filtered">
         The deterministic representative is hidden by current filters. The logical service selection is retained.
       </p>}
     </section>;

@@ -51,6 +51,7 @@ const containerSchema = v.object({
   image: v.string(),
   compose_project: optionalNullableString,
   compose_service: optionalNullableString,
+  compose_oneoff: v.optional(v.boolean(), false),
   status: v.string(),
   state: optionalNullableString,
   network_mode: v.optional(nullableString),

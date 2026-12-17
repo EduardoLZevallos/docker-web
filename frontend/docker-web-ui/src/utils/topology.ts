@@ -401,6 +401,16 @@ export function sortContainers(containers: Container[]): Container[] {
   );
 }
 
+export function composeServiceInstances(
+  containers: Container[],
+  project: string,
+  service: string,
+): Container[] {
+  return containers
+    .filter((container) => container.compose_project === project && container.compose_service === service)
+    .sort((left, right) => left.id.localeCompare(right.id));
+}
+
 export function sortNetworks(networks: Network[]): Network[] {
   return [...networks].sort(
     (left, right) =>
