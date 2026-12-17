@@ -1,0 +1,106 @@
+import { expect, test } from './support/test';
+import { runDocker } from './support/docker';
+import { listButton, openApp, readGraphSnapshot } from './support/ui';
+
+test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ page, docker }) => {
+  test.skip(process.env.E2E_HOST_MODE !== 'multi', 'requires the two-engine backend fixture');
+  const betaDocker = docker.env.secondDockerHost;
+  if (!betaDocker) throw new Error('multi-host browser fixture requires the beta Docker socket');
+
+  // GIVEN each isolated Docker engine has a real, uniquely named fixture.
+  const alphaNetwork = await docker.createNetwork('host-filter-alpha');
+  const alphaContainer = await docker.createContainer('host-filter-alpha-container', {
+    networks: [alphaNetwork.name],
+  });
+  const alphaNetworkNodeId = `alpha:${alphaNetwork.id}`;
+  const alphaContainerNodeId = `alpha:${alphaContainer.id}`;
+  const suffix = docker.env.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-12);
+  const betaNetwork = `host-filter-beta-${suffix}`;
+  const betaContainer = `host-filter-beta-container-${suffix}`;
+  let betaNetworkId = '';
+  let betaContainerId = '';
+
+  try {
+    runDocker(betaDocker, ['pull', 'alpine:3.20']);
+    betaNetworkId = runDocker(betaDocker, [
+      'network', 'create', '--label', `${docker.env.runLabel}=${docker.env.runId}`, betaNetwork,
+    ]);
+    betaContainerId = runDocker(betaDocker, [
+      'run', '-d', '--name', betaContainer, '--network', betaNetwork,
+      '--label', `${docker.env.runLabel}=${docker.env.runId}`, 'alpine:3.20', 'sh', '-c', 'sleep 3600',
+    ]);
+    const betaNetworkNodeId = `beta:${betaNetworkId}`;
+    const betaContainerNodeId = `beta:${betaContainerId}`;
+
+    await openApp(page);
+    const hostFilter = page.getByTestId('host-filter');
+    await expect(hostFilter).toBeVisible();
+    await expect(hostFilter.locator('option')).toHaveCount(3);
+    const combined = await readGraphSnapshot(page);
+    if (!combined) throw new Error('graph snapshot unavailable for both engines');
+    const alphaNodes = combined.nodes.filter((node) => node.rawId.startsWith('alpha:'));
+    const betaNodes = combined.nodes.filter((node) => node.rawId.startsWith('beta:'));
+    expect(alphaNodes.length).toBeGreaterThan(0);
+    expect(betaNodes.length).toBeGreaterThan(0);
+    expect(Math.max(...alphaNodes.map((node) => node.modelPosition.y)))
+      .toBeLessThan(Math.min(...betaNodes.map((node) => node.modelPosition.y)));
+
+    // WHEN beta is selected.
+    await hostFilter.selectOption('beta');
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .toContain(betaContainerNodeId);
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .toContain(betaNetworkNodeId);
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .not.toContain(alphaContainerNodeId);
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .not.toContain(alphaNetworkNodeId);
+
+    // THEN selecting alpha exposes only alpha's independent fixtures.
+    await hostFilter.selectOption('alpha');
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .toContain(alphaContainerNodeId);
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .toContain(alphaNetworkNodeId);
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .not.toContain(betaContainerNodeId);
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .not.toContain(betaNetworkNodeId);
+
+    // WHEN the host-only filter is cleared.
+    await expect(page.getByTestId('filter-reset')).toBeVisible();
+    await page.getByTestId('filter-reset').click();
+    await expect(hostFilter).toHaveValue('');
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .toContain(betaContainerNodeId);
+    await hostFilter.selectOption('beta');
+    const canvas = page.getByTestId('topology-graph');
+    const bounds = await canvas.boundingBox();
+    if (!bounds) throw new Error('graph canvas has no bounds');
+    const beforePan = await readGraphSnapshot(page);
+    if (!beforePan) throw new Error('graph snapshot unavailable before pan');
+    await page.mouse.move(bounds.x + 8, bounds.y + 8);
+    await page.mouse.down();
+    await page.mouse.move(bounds.x + 88, bounds.y + 58, { steps: 4 });
+    await page.mouse.up();
+    const panned = await readGraphSnapshot(page);
+    if (!panned) throw new Error('graph snapshot unavailable after pan');
+    expect(panned.pan).not.toEqual(beforePan.pan);
+
+    // THEN changing hosts refits the visible graph and either host can be selected.
+    await hostFilter.selectOption('alpha');
+    await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
+      .toContain(alphaContainerNodeId);
+    const alphaFit = await readGraphSnapshot(page);
+    if (!alphaFit) throw new Error('graph snapshot unavailable after host switch');
+    expect(alphaFit.pan).not.toEqual(panned.pan);
+    await hostFilter.selectOption('beta');
+    await listButton(page, 'container', betaContainerNodeId).click();
+    await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
+    await page.getByTestId('filter-reset').click();
+    await expect(hostFilter).toHaveValue('');
+  } finally {
+    if (betaContainerId) runDocker(betaDocker, ['rm', '-f', betaContainerId]);
+    if (betaNetworkId) runDocker(betaDocker, ['network', 'rm', betaNetworkId]);
+  }
+});

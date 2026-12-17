@@ -32,8 +32,10 @@ use tokio::{process::Command as TokioCommand, time::Instant};
 pub mod browser;
 pub mod fixtures;
 pub mod lifecycle;
+pub mod multi_host;
 pub mod resilience;
 pub mod shutdown;
+pub mod tls;
 pub mod topology;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -72,6 +74,10 @@ pub enum StartupFault {
     ImageBuildFailure,
     /// Start the backend with an invalid config so the binary exits during startup.
     InvalidBackendConfig,
+    /// Start the backend with a syntactically valid config and an invalid password hash.
+    InvalidPasswordHashConfig,
+    /// Start the backend with a valid auth config that names a missing password file.
+    MissingPasswordFileConfig,
     /// Start the backend with a missing image so Testcontainers panics during creation.
     MissingBackendImage,
 }
@@ -86,6 +92,8 @@ impl StartupFault {
             }
             Self::ImageBuildFailure => None,
             Self::InvalidBackendConfig => None,
+            Self::InvalidPasswordHashConfig => None,
+            Self::MissingPasswordFileConfig => None,
             Self::MissingBackendImage => None,
         }
     }
@@ -98,12 +106,18 @@ impl StartupFault {
 #[derive(Clone, Debug, Default)]
 pub struct HarnessOverrides {
     config: Vec<(String, String)>,
-    compose_sources: Vec<(String, String, Vec<String>)>,
+    engine_count: usize,
+    missing_second_socket_at_startup: bool,
+    password_file: Option<String>,
+    compose_sources: Vec<(Option<String>, String, String, Vec<String>)>,
 }
 
 impl HarnessOverrides {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            engine_count: 1,
+            ..Self::default()
+        }
     }
 
     pub fn config(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -111,37 +125,63 @@ impl HarnessOverrides {
         self
     }
 
-    pub fn compose_source(
+    pub fn password_file_from_environment(mut self, contents: impl Into<String>) -> Self {
+        self.password_file = Some(contents.into());
+        self
+    }
+
+    pub fn compose_source(self, project: &str, contents: &str, active_profiles: &[&str]) -> Self {
+        self.add_compose_source(None, project, contents, active_profiles)
+    }
+
+    pub fn additional_compose_source(
+        self,
+        project: &str,
+        contents: &str,
+        active_profiles: &[&str],
+    ) -> Self {
+        self.compose_source(project, contents, active_profiles)
+    }
+
+    pub fn compose_source_on_engine(
+        self,
+        host_id: &str,
+        project: &str,
+        contents: &str,
+        active_profiles: &[&str],
+    ) -> Self {
+        self.add_compose_source(Some(host_id), project, contents, active_profiles)
+    }
+
+    fn add_compose_source(
         mut self,
+        host_id: Option<&str>,
         project: &str,
         contents: &str,
         active_profiles: &[&str],
     ) -> Self {
         self.compose_sources.push((
+            host_id.map(str::to_owned),
             project.to_owned(),
             contents.to_owned(),
             active_profiles
                 .iter()
-                .map(|value| (*value).to_owned())
+                .map(|profile| (*profile).to_owned())
                 .collect(),
         ));
         self
     }
 
-    pub fn additional_compose_source(
-        mut self,
-        project: &str,
-        contents: &str,
-        active_profiles: &[&str],
-    ) -> Self {
-        self.compose_sources.push((
-            project.to_owned(),
-            contents.to_owned(),
-            active_profiles
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
-        ));
+    /// Starts the requested number of isolated Testcontainers Docker engines.
+    pub fn with_engine_count(mut self, count: usize) -> Self {
+        self.engine_count = count.clamp(1, 3);
+        self
+    }
+
+    /// Configures the second named engine to use a socket alias created after backend startup.
+    pub fn with_missing_second_socket_at_startup(mut self) -> Self {
+        self.engine_count = 2;
+        self.missing_second_socket_at_startup = true;
         self
     }
 }
@@ -155,6 +195,8 @@ pub struct CleanupProof {
 
 pub struct E2eHarness {
     pub docker: Docker,
+    pub second_docker: Option<Docker>,
+    pub third_docker: Option<Docker>,
     pub http: reqwest::Client,
     pub base_url: String,
     pub run_id: String,
@@ -162,6 +204,8 @@ pub struct E2eHarness {
     socket_dir: TempDir,
     _config_dir: TempDir,
     dind: Option<ContainerAsync<GenericImage>>,
+    second_dind: Option<ContainerAsync<GenericImage>>,
+    third_dind: Option<ContainerAsync<GenericImage>>,
     backend: Option<ContainerAsync<GenericImage>>,
     outer_docker: Docker,
     backend_image_tag: String,
@@ -255,7 +299,7 @@ impl E2eHarness {
         overrides: &HarnessOverrides,
     ) -> Result<Self, String> {
         let run_id = unique_run_id();
-        let root = workspace_root();
+        let backend_root = backend_root();
         let dind_volume_name = format!("docker-web-e2e-dind-data-{run_id}");
         let backend_image_tag = suite_image_tag();
         let http = reqwest::Client::builder()
@@ -269,39 +313,14 @@ impl E2eHarness {
             tempfile::tempdir().map_err(|e| format!("create config directory: {e}"))?;
         let config_path = config_dir.path().join("config.yaml");
         std::fs::copy(
-            root.join("backend/tests/e2e_assets/config.yaml"),
+            backend_root.join("tests/e2e_assets/config.yaml"),
             &config_path,
         )
         .map_err(|e| format!("copy backend config: {e}"))?;
-        let compose_source_paths = if !overrides.compose_sources.is_empty() {
-            let mut source_config = Vec::new();
-            let mut source_paths = Vec::new();
-            for (index, (project, contents, active_profiles)) in
-                overrides.compose_sources.iter().enumerate()
-            {
-                let target_path = format!("/app/compose-input-{index}.yaml");
-                let host_path = config_dir
-                    .path()
-                    .join(format!("compose-input-{index}.yaml"));
-                std::fs::write(&host_path, contents)
-                    .map_err(|error| format!("write private Compose fixture: {error}"))?;
-                source_config.push(serde_json::json!({
-                    "project": project, "path": target_path, "active_profiles": active_profiles
-                }));
-                source_paths.push(host_path);
-            }
-            let config_value = serde_yaml::to_string(&source_config)
-                .map_err(|error| format!("serialize Compose source override: {error}"))?;
-            let source_overrides = HarnessOverrides {
-                config: vec![("compose_sources".into(), config_value)],
-                ..Default::default()
-            };
-            apply_config_overrides(&config_path, &source_overrides)?;
-            Some(source_paths)
-        } else {
-            None
-        };
-        apply_config_overrides(&config_path, overrides)?;
+        if let Some(contents) = &overrides.password_file {
+            std::fs::write(config_dir.path().join("password.txt"), contents)
+                .map_err(|error| format!("write password file fixture: {error}"))?;
+        }
 
         let outer_docker = Docker::connect_with_socket_defaults()
             .map_err(|e| format!("connect to outer Docker: {e}"))?;
@@ -322,7 +341,7 @@ impl E2eHarness {
             .map_err(|e| format!("create DinD data volume {dind_volume_name}: {e}"))?;
         let mut startup_guard = StartupGuard::new(run_id.clone(), dind_volume_name.clone());
 
-        let dind_script = root.join("backend/tests/e2e_assets/dind_entrypoint.sh");
+        let dind_script = backend_root.join("tests/e2e_assets/dind_entrypoint.sh");
         let dind_image = GenericImage::new("docker", "26.1.4-dind")
             .with_entrypoint("/bin/sh")
             .with_mount(Mount::bind_mount(
@@ -371,8 +390,119 @@ impl E2eHarness {
             }
         };
 
+        let start_additional_dind = |role: &'static str, socket_name: &'static str| {
+            let dind_script = &dind_script;
+            let socket_dir = socket_dir.path();
+            let socket_owner = container_user.as_str();
+            let fixture_labels = &fixture_labels;
+            let owner = (uid, gid);
+            let outer_docker = &outer_docker;
+            let run_id = run_id.as_str();
+            async move {
+                let container = GenericImage::new("docker", "26.1.4-dind")
+                    .with_entrypoint("/bin/sh")
+                    .with_mount(Mount::bind_mount(
+                        dind_script.to_string_lossy().into_owned(),
+                        "/e2e-entrypoint.sh",
+                    ))
+                    .with_container_name(format!("docker-web-e2e-dind-{role}-{run_id}"))
+                    .with_privileged(true)
+                    .with_labels(fixture_labels.clone())
+                    .with_env_var(SOCKET_OWNER_ENV, socket_owner)
+                    .with_env_var("E2E_SOCKET_NAME", socket_name)
+                    .with_mount(Mount::bind_mount(
+                        socket_dir.to_string_lossy().into_owned(),
+                        "/e2e",
+                    ))
+                    .with_cmd(["/e2e-entrypoint.sh"])
+                    .start()
+                    .await
+                    .map_err(|error| format!("start {role} DinD fixture: {error}"))?;
+                let socket_path = socket_dir.join(socket_name);
+                let client = wait_for_inner_docker(
+                    &socket_path,
+                    owner,
+                    STARTUP_TIMEOUT,
+                    outer_docker,
+                    container.id(),
+                )
+                .await?;
+                Ok::<_, String>((container, client))
+            }
+        };
+
+        let (second_dind, second_docker) = if overrides.engine_count >= 2 {
+            let (container, client) = start_additional_dind("second", "docker-second.sock").await?;
+            (Some(container), Some(client))
+        } else {
+            apply_config_overrides(&config_path, overrides)?;
+            (None, None)
+        };
+
+        let (third_dind, third_docker) = if overrides.engine_count >= 3 {
+            let (container, client) = start_additional_dind("third", "docker-third.sock").await?;
+            (Some(container), Some(client))
+        } else {
+            (None, None)
+        };
+
+        if overrides.engine_count >= 2 {
+            let mut hosts = vec![
+                "- id: alpha\n  name: Alpha\n  endpoint: unix:///e2e/docker.sock".to_owned(),
+                format!(
+                    "- id: beta\n  name: Beta\n  endpoint: unix:///e2e/{}\n  lan_address: 192.0.2.11\n  lan_subnets: [192.0.2.0/24]",
+                    if overrides.missing_second_socket_at_startup {
+                        "docker-late.sock"
+                    } else {
+                        "docker-second.sock"
+                    }
+                ),
+            ];
+            if overrides.engine_count >= 3 {
+                hosts.push("- id: gamma\n  name: Gamma\n  endpoint: unix:///e2e/docker-third.sock\n  lan_address: 192.0.2.12\n  lan_subnets: [192.0.2.0/24]".to_owned());
+            }
+            let mut config = overrides.clone();
+            config
+                .config
+                .push(("docker_hosts".into(), hosts.join("\n")));
+            apply_config_overrides(&config_path, &config)?;
+        }
+
+        if !overrides.compose_sources.is_empty() {
+            let mut sources = Vec::new();
+            for (index, (host_id, project, contents, active_profiles)) in
+                overrides.compose_sources.iter().enumerate()
+            {
+                let path = format!("/app/config/compose-input-{index}.yaml");
+                std::fs::write(
+                    config_dir
+                        .path()
+                        .join(format!("compose-input-{index}.yaml")),
+                    contents,
+                )
+                .map_err(|error| format!("write private Compose fixture: {error}"))?;
+                let mut source = serde_json::json!({
+                    "project": project,
+                    "path": path,
+                    "active_profiles": active_profiles,
+                });
+                if let Some(host_id) = host_id {
+                    source["host_id"] = serde_json::Value::String(host_id.clone());
+                }
+                sources.push(source);
+            }
+            let compose_sources = serde_yaml::to_string(&sources)
+                .map_err(|error| format!("serialize Compose source fixture: {error}"))?;
+            apply_config_overrides(
+                &config_path,
+                &HarnessOverrides::new().config("compose_sources", compose_sources),
+            )?;
+        }
+
         let mut harness = Self {
             docker,
+            second_docker,
+            third_docker,
             http,
             base_url: String::new(),
             run_id,
@@ -380,6 +510,8 @@ impl E2eHarness {
             socket_dir,
             _config_dir: config_dir,
             dind: Some(dind),
+            second_dind,
+            third_dind,
             backend: None,
             outer_docker,
             backend_image_tag,
@@ -397,8 +529,8 @@ impl E2eHarness {
             .await;
         }
         if fault == StartupFault::ImageBuildFailure {
-            let missing = root.join("backend/tests/e2e_assets/missing-Dockerfile");
-            let error = build_backend_image(&root, &harness.backend_image_tag, &missing)
+            let missing = backend_root.join("tests/e2e_assets/missing-Dockerfile");
+            let error = build_backend_image(&backend_root, &harness.backend_image_tag, &missing)
                 .await
                 .expect_err("missing Dockerfile must fail the image build");
             return Self::fail_startup(harness, error).await;
@@ -406,12 +538,33 @@ impl E2eHarness {
         if let Err(error) = ensure_suite_image().await {
             return Self::fail_startup(harness, error).await;
         }
-        if fault == StartupFault::InvalidBackendConfig {
-            std::fs::write(
-                harness._config_dir.path().join("config.yaml"),
-                "discovery_interval: [invalid\n",
-            )
-            .map_err(|error| format!("write invalid test config: {error}"))?;
+        match fault {
+            StartupFault::InvalidBackendConfig => {
+                std::fs::write(
+                    harness._config_dir.path().join("config.yaml"),
+                    "discovery_interval: [invalid\n",
+                )
+                .map_err(|error| format!("write invalid test config: {error}"))?;
+            }
+            StartupFault::InvalidPasswordHashConfig => {
+                apply_config_overrides(
+                    &harness._config_dir.path().join("config.yaml"),
+                    &HarnessOverrides::new().config(
+                        "auth",
+                        "password_hash: malformed\nsecure_cookie: false\npublic_origin: http://localhost",
+                    ),
+                )?;
+            }
+            StartupFault::MissingPasswordFileConfig => {
+                apply_config_overrides(
+                    &harness._config_dir.path().join("config.yaml"),
+                    &HarnessOverrides::new().config(
+                        "auth",
+                        "password_file: /app/config/missing-password\nsecure_cookie: false\npublic_origin: http://localhost",
+                    ),
+                )?;
+            }
+            _ => {}
         }
 
         let (repo, tag) = harness
@@ -430,6 +583,14 @@ impl E2eHarness {
             .with_env_var("DOCKER_SOCKET_PATH", SOCKET_PATH)
             .with_env_var("BIND_ADDRESS", "0.0.0.0:3000")
             .with_env_var("RUST_LOG", "info");
+        let backend_image = if overrides.password_file.is_some() {
+            backend_image
+                .with_env_var("DOCKER_WEB_PASSWORD_FILE", "/app/config/password.txt")
+                .with_env_var("DOCKER_WEB_SECURE_COOKIE", "false")
+                .with_env_var("DOCKER_WEB_PUBLIC_ORIGIN", "http://localhost")
+        } else {
+            backend_image
+        };
         let mut backend = backend_image
             .with_mount(Mount::bind_mount(
                 harness.socket_dir.path().to_string_lossy().into_owned(),
@@ -440,17 +601,6 @@ impl E2eHarness {
                 "/app/config",
             ))
             .with_container_name(format!("docker-web-e2e-backend-{}", harness.run_id));
-        if let Some(source_paths) = compose_source_paths {
-            for (index, source_path) in source_paths.iter().enumerate() {
-                backend = backend.with_mount(
-                    Mount::bind_mount(
-                        source_path.to_string_lossy().into_owned(),
-                        format!("/app/compose-input-{index}.yaml"),
-                    )
-                    .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
-                );
-            }
-        }
         if let Some(coverage_dir) = std::env::var_os("DOCKER_WEB_E2E_COVERAGE_DIR") {
             let coverage_dir = std::path::PathBuf::from(coverage_dir);
             backend = backend.with_env_var(
@@ -591,6 +741,24 @@ impl E2eHarness {
 
     pub fn inner_socket_path(&self) -> PathBuf {
         self.socket_dir.path().join("docker.sock")
+    }
+
+    /// Path to the second private DinD socket when the harness has a second engine.
+    pub fn second_inner_socket_path(&self) -> Option<PathBuf> {
+        self.second_docker
+            .as_ref()
+            .map(|_| self.socket_dir.path().join("docker-second.sock"))
+    }
+
+    /// Creates the delayed alias for the second isolated Docker Engine socket.
+    pub fn make_second_socket_available(&self) {
+        use std::os::unix::fs::symlink;
+
+        symlink(
+            "docker-second.sock",
+            self.socket_dir.path().join("docker-late.sock"),
+        )
+        .expect("create delayed alias for isolated second Docker socket");
     }
 
     /// Exact outer Docker container ID owned by this harness's private DinD fixture.
@@ -825,10 +993,48 @@ impl E2eHarness {
                 .backend
                 .iter()
                 .chain(self.dind.iter())
+                .chain(self.second_dind.iter())
+                .chain(self.third_dind.iter())
                 .map(|container| container.id().to_owned())
                 .collect(),
             image_tag: self.backend_image_tag.clone(),
             volume_name: self.dind_volume_name.clone(),
+        }
+    }
+
+    pub async fn pause_second_dind(&self) {
+        let dind = self
+            .second_dind
+            .as_ref()
+            .expect("second DinD fixture exists");
+        self.outer_docker
+            .pause_container(dind.id())
+            .await
+            .expect("pause second DinD");
+    }
+
+    pub async fn unpause_second_dind(&self) {
+        let dind = self
+            .second_dind
+            .as_ref()
+            .expect("second DinD fixture exists");
+        self.outer_docker
+            .unpause_container(dind.id())
+            .await
+            .expect("unpause second DinD");
+        let deadline = Instant::now() + RECOVERY_TIMEOUT;
+        loop {
+            if let Some(docker) = &self.second_docker
+                && docker.ping().await.is_ok()
+            {
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.print_dind_failure("second DinD did not recover after unpause", dind.id())
+                    .await;
+                panic!("second Docker engine did not recover within {RECOVERY_TIMEOUT:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -860,7 +1066,7 @@ impl E2eHarness {
                 && response.status().is_success()
                 && let Ok(body) = response.json::<Value>().await
                 && body["status"] == "healthy"
-                && body["docker"] == true
+                && (body["docker"] == true || body.get("docker").is_none())
             {
                 return Ok(());
             }
@@ -986,6 +1192,14 @@ impl E2eHarness {
             .dind
             .as_ref()
             .map(|container| container.id().to_owned());
+        let second_dind_id = self
+            .second_dind
+            .as_ref()
+            .map(|container| container.id().to_owned());
+        let third_dind_id = self
+            .third_dind
+            .as_ref()
+            .map(|container| container.id().to_owned());
         if std::env::var_os("DOCKER_WEB_E2E_COVERAGE_DIR").is_some()
             && let Some(backend) = &self.backend
             && let Ok(info) = self
@@ -1016,7 +1230,28 @@ impl E2eHarness {
                 panic_message(payload.as_ref())
             ));
         }
-        for (label, id) in [("backend", backend_id), ("DinD", dind_id)] {
+        if let Some(dind) = self.second_dind.take()
+            && let Err(payload) = AssertUnwindSafe(dind.rm()).catch_unwind().await
+        {
+            errors.push(format!(
+                "remove second DinD fixture container: panicked: {}",
+                panic_message(payload.as_ref())
+            ));
+        }
+        if let Some(dind) = self.third_dind.take()
+            && let Err(payload) = AssertUnwindSafe(dind.rm()).catch_unwind().await
+        {
+            errors.push(format!(
+                "remove third DinD fixture container: panicked: {}",
+                panic_message(payload.as_ref())
+            ));
+        }
+        for (label, id) in [
+            ("backend", backend_id),
+            ("DinD", dind_id),
+            ("second DinD", second_dind_id),
+            ("third DinD", third_dind_id),
+        ] {
             if let Some(id) = id
                 && self
                     .outer_docker
@@ -1388,22 +1623,26 @@ async fn wait_for_inner_docker(
     }
 }
 
-async fn build_backend_image(root: &Path, tag: &str, dockerfile: &Path) -> Result<(), String> {
+async fn build_backend_image(
+    backend_root: &Path,
+    tag: &str,
+    dockerfile: &Path,
+) -> Result<(), String> {
     let context = tempfile::tempdir().map_err(|e| format!("create backend build context: {e}"))?;
     let backend_dir = context.path().join("backend");
     std::fs::create_dir(&backend_dir)
         .map_err(|e| format!("create context backend directory: {e}"))?;
     std::fs::copy(
-        root.join("backend/Cargo.toml"),
+        backend_root.join("Cargo.toml"),
         backend_dir.join("Cargo.toml"),
     )
     .map_err(|e| format!("copy backend manifest into build context: {e}"))?;
     std::fs::copy(
-        root.join("backend/Cargo.lock"),
+        backend_root.join("Cargo.lock"),
         backend_dir.join("Cargo.lock"),
     )
     .map_err(|e| format!("copy backend lockfile into build context: {e}"))?;
-    copy_tree(&root.join("backend/src"), &backend_dir.join("src"))?;
+    copy_tree(&backend_root.join("src"), &backend_dir.join("src"))?;
     let output = tokio::time::timeout(Duration::from_secs(300), async {
         TokioCommand::new("docker")
             .kill_on_drop(true)
@@ -1507,11 +1746,8 @@ fn apply_config_overrides(path: &Path, overrides: &HarnessOverrides) -> Result<(
     Ok(())
 }
 
-fn workspace_root() -> PathBuf {
+fn backend_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("backend has workspace parent")
-        .to_path_buf()
 }
 
 fn unique_run_id() -> String {

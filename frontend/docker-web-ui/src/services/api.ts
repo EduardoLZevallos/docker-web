@@ -1,12 +1,27 @@
 import * as v from 'valibot';
 import {
+  authStatusSchema,
   runtimeConfigSchema,
   topologySchema,
   validationMessage,
 } from '../apiSchemas';
-import type { RuntimeConfig, Topology } from '../types';
+import type { AuthStatus, RuntimeConfig, Topology } from '../types';
 
 const REQUEST_TIMEOUT_MS = 10_000;
+
+export async function fetchAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
+  return parseResponse(authStatusSchema, await fetchJson('/api/auth/status', signal), 'auth status');
+}
+
+export async function signIn(password: string): Promise<void> {
+  const response = await fetch('/api/auth/login', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ password }) });
+  if (!response.ok) throw new ApiError(response.status === 401 ? 'Incorrect password.' : `Sign in failed with HTTP ${response.status}.`, response.status);
+}
+
+export async function signOut(): Promise<void> {
+  const response = await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+  if (!response.ok) throw new ApiError(`Sign out failed with HTTP ${response.status}.`, response.status);
+}
 
 export class ApiError extends Error {
   readonly status?: number;

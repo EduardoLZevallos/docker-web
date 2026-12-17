@@ -2,11 +2,6 @@
 use std::{collections::HashSet, fs::OpenOptions, io::Read, path::Path};
 
 use serde::Serialize;
-use serde::{
-    Deserialize, Deserializer,
-    de::{IgnoredAny, MapAccess, Visitor},
-};
-use std::{fmt, marker::PhantomData};
 use yaml_rust2::parser::{Event, EventReceiver, Parser};
 
 use crate::{config::ComposeSource, docker::ContainerInfo};
@@ -20,6 +15,7 @@ type ParsedService = (String, Vec<String>, Vec<ServiceDependency>);
 #[derive(Debug, Clone, Serialize)]
 pub struct PlannedService {
     pub id: String,
+    pub host_id: String,
     pub project: String,
     pub service: String,
     pub profiles: Vec<String>,
@@ -30,14 +26,16 @@ pub struct PlannedService {
 /// A source-specific diagnostic; valid Docker inventory remains available.
 #[derive(Debug, Clone, Serialize)]
 pub struct ComposeDiagnostic {
+    pub host_id: Option<String>,
     pub project: String,
     pub source: String,
     pub error: String,
 }
 
-/// A configured service dependency in one Compose project.
+/// A configured service dependency scoped to one Docker Engine and Compose project.
 #[derive(Debug, Clone, Serialize)]
 pub struct ComposeDependency {
+    pub host_id: String,
     pub project: String,
     pub source: String,
     pub source_service: String,
@@ -49,38 +47,55 @@ pub struct ComposeDependency {
 pub fn planned_services(
     sources: &[ComposeSource],
     containers: &[ContainerInfo],
+    online_host_ids: &HashSet<String>,
 ) -> (
     Vec<PlannedService>,
     Vec<ComposeDependency>,
     Vec<ComposeDiagnostic>,
 ) {
     let mut planned = Vec::new();
-    let mut diagnostics = Vec::new();
     let mut dependencies = Vec::new();
+    let mut diagnostics = Vec::new();
     let mut configured_projects = HashSet::new();
-    let identities: HashSet<(String, String)> = containers
+    let identities: HashSet<(&str, &str, &str)> = containers
         .iter()
         .filter_map(|container| {
+            if container.compose_oneoff {
+                return None;
+            }
             Some((
-                container.compose_project.clone()?,
-                container.compose_service.clone()?,
+                container.host_id.as_deref()?,
+                container.compose_project.as_deref()?,
+                container.compose_service.as_deref()?,
             ))
         })
         .collect();
     if sources.len() > MAX_SOURCES {
         diagnostics.push(ComposeDiagnostic {
             project: String::new(),
+            host_id: None,
             source: String::new(),
             error: format!("too many Compose sources (maximum {MAX_SOURCES})"),
         });
         return (planned, dependencies, diagnostics);
     }
     for source in sources {
-        if !configured_projects.insert(source.project.as_str()) {
+        let host_id = source.host_id.as_deref().unwrap_or("local");
+        if !configured_projects.insert((host_id, source.project.as_str())) {
             diagnostics.push(ComposeDiagnostic {
+                host_id: Some(host_id.to_owned()),
                 project: source.project.clone(),
                 source: source.path.clone(),
                 error: "duplicate Compose source project".into(),
+            });
+            continue;
+        }
+        if !online_host_ids.contains(host_id) {
+            diagnostics.push(ComposeDiagnostic {
+                host_id: Some(host_id.to_owned()),
+                project: source.project.clone(),
+                source: source.path.clone(),
+                error: "Docker Engine is offline; planned services are withheld until its inventory is available".into(),
             });
             continue;
         }
@@ -90,6 +105,7 @@ pub fn planned_services(
                 for (service, profiles, service_dependencies) in services {
                     dependencies.extend(service_dependencies.into_iter().map(
                         |(dependency, condition, _required)| ComposeDependency {
+                            host_id: host_id.to_owned(),
                             project: source.project.clone(),
                             source: source.path.clone(),
                             source_service: service.clone(),
@@ -97,7 +113,8 @@ pub fn planned_services(
                             condition,
                         },
                     ));
-                    let exists = identities.contains(&(source.project.clone(), service.clone()));
+                    let exists =
+                        identities.contains(&(host_id, source.project.as_str(), service.as_str()));
                     if !exists {
                         let active = profiles.iter().any(|profile| {
                             source.active_profiles.contains(profile)
@@ -111,7 +128,8 @@ pub fn planned_services(
                             "inactive"
                         };
                         planned.push(PlannedService {
-                            id: format!("{}:{}", source.project, service),
+                            id: serde_json::json!([host_id, source.project, service]).to_string(),
+                            host_id: host_id.to_owned(),
                             project: source.project.clone(),
                             service,
                             profiles,
@@ -122,19 +140,29 @@ pub fn planned_services(
                 }
             }
             Err(error) => diagnostics.push(ComposeDiagnostic {
+                host_id: Some(host_id.to_owned()),
                 project: source.project.clone(),
                 source: source.path.clone(),
                 error,
             }),
         }
     }
-    planned.sort_by(|a, b| (&a.project, &a.service).cmp(&(&b.project, &b.service)));
-    dependencies.sort_by(|a, b| {
-        (&a.project, &a.source_service, &a.target_service).cmp(&(
-            &b.project,
-            &b.source_service,
-            &b.target_service,
-        ))
+    planned.sort_by(|a, b| {
+        (&a.host_id, &a.project, &a.service).cmp(&(&b.host_id, &b.project, &b.service))
+    });
+    dependencies.sort_by(|left, right| {
+        (
+            &left.host_id,
+            &left.project,
+            &left.source_service,
+            &left.target_service,
+        )
+            .cmp(&(
+                &right.host_id,
+                &right.project,
+                &right.source_service,
+                &right.target_service,
+            ))
     });
     (planned, dependencies, diagnostics)
 }
@@ -157,56 +185,76 @@ fn read_source(source: &ComposeSource) -> Result<Vec<ParsedService>, String> {
             "unsupported YAML anchors or aliases; provide a pre-resolved Compose file".into(),
         );
     }
-    let document: ComposeDocument = serde_yaml::from_str(contents)
+    let mut document: serde_yaml::Mapping = serde_yaml::from_str(contents)
         .map_err(|error| format!("invalid YAML or unsupported Compose model: {error}"))?;
-    if document.has_include {
+    if document.contains_key("include") {
         return Err("unsupported Compose include; provide a pre-resolved Compose file".into());
     }
-    if document.has_merge {
+    if document.contains_key("<<") {
         return Err("unsupported YAML merge; provide a pre-resolved Compose file".into());
     }
     let services = document
-        .services
+        .remove("services")
         .ok_or_else(|| "unsupported Compose input: expected a services mapping".to_string())?;
+    let serde_yaml::Value::Mapping(services) = services else {
+        return Err("unsupported Compose input: expected a services mapping".into());
+    };
     let mut result = Vec::with_capacity(services.len());
     for (name, definition) in services {
-        reject_interpolation(&name)?;
-        if name == "<<" || !valid_service_identifier(&name) {
+        let name = name.as_str().ok_or_else(|| {
+            "unsupported Compose input: service names must be strings".to_string()
+        })?;
+        reject_interpolation(name)?;
+        if name == "<<" || !valid_compose_identifier(name) {
             return Err(format!("unsupported Compose service identifier {name:?}"));
         }
-        if definition.extends {
+        let serde_yaml::Value::Mapping(mut definition) = definition else {
+            return Err(format!("unsupported service {name}: expected a mapping"));
+        };
+        if definition.remove("extends").is_some() {
             return Err(format!(
                 "unsupported service {name}: extends requires a pre-resolved Compose file"
             ));
         }
-        if definition.merge {
+        if definition.remove("<<").is_some() {
             return Err(format!(
                 "unsupported service {name}: YAML merge keys require a pre-resolved Compose file"
             ));
         }
-        let profiles = definition.profiles.unwrap_or_default();
+        let profiles = definition
+            .remove("profiles")
+            .map(serde_yaml::from_value::<Vec<String>>)
+            .transpose()
+            .map_err(|error| format!("unsupported service {name}: invalid profiles: {error}"))?
+            .unwrap_or_default();
+        let dependencies = definition
+            .remove("depends_on")
+            .map(parse_dependencies)
+            .transpose()
+            .map_err(|error| format!("unsupported service {name}: invalid depends_on: {error}"))?
+            .unwrap_or_default();
+        let mut dependencies = dependencies;
+        for (dependency, condition, _) in &dependencies {
+            reject_interpolation(dependency)?;
+            if !valid_compose_identifier(dependency) {
+                return Err(format!(
+                    "unsupported dependency service identifier {dependency:?}"
+                ));
+            }
+            if let Some(condition) = condition {
+                reject_interpolation(condition)?;
+            }
+        }
+        dependencies.sort_by(|left, right| left.0.cmp(&right.0));
+        dependencies.dedup_by(|left, right| left.0 == right.0);
         for profile in &profiles {
             reject_interpolation(profile)?;
-            if !valid_profile_identifier(profile) {
+            if !valid_compose_identifier(profile) {
                 return Err(format!(
                     "unsupported Compose profile identifier {profile:?}"
                 ));
             }
         }
-        let mut dependencies = definition.depends_on.unwrap_or_default();
-        for (dependency, condition, _) in &dependencies {
-            reject_interpolation(dependency)?;
-            if let Some(condition) = condition {
-                reject_interpolation(condition)?;
-            }
-            if !valid_service_identifier(dependency) {
-                return Err(format!(
-                    "unsupported dependency service identifier {dependency:?}"
-                ));
-            }
-        }
-        dependencies.sort_by(|a, b| a.0.cmp(&b.0));
-        dependencies.dedup_by(|a, b| a.0 == b.0);
         result.push((name.to_owned(), profiles, dependencies));
     }
     let service_names: HashSet<&str> = result.iter().map(|(name, _, _)| name.as_str()).collect();
@@ -222,6 +270,56 @@ fn read_source(source: &ComposeSource) -> Result<Vec<ParsedService>, String> {
     Ok(result)
 }
 
+fn parse_dependencies(value: serde_yaml::Value) -> Result<Vec<ServiceDependency>, String> {
+    match value {
+        serde_yaml::Value::Sequence(names) => names
+            .into_iter()
+            .map(|name| {
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| "short-form dependencies must be service names".to_string())?;
+                Ok((name.to_owned(), None, true))
+            })
+            .collect(),
+        serde_yaml::Value::Mapping(entries) => entries
+            .into_iter()
+            .map(|(name, options)| {
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| "dependency names must be strings".to_string())?
+                    .to_owned();
+                let options = match options {
+                    serde_yaml::Value::Mapping(options) => options,
+                    _ => return Err(format!("options for dependency {name} must be a mapping")),
+                };
+                let condition = options
+                    .get("condition")
+                    .map(|value| serde_yaml::from_value::<String>(value.clone()))
+                    .transpose()
+                    .map_err(|error| format!("invalid condition for {name}: {error}"))?;
+                if condition.as_deref().is_some_and(|condition| {
+                    !matches!(
+                        condition,
+                        "service_started" | "service_healthy" | "service_completed_successfully"
+                    )
+                }) {
+                    return Err(format!(
+                        "unsupported Compose dependency condition for {name}"
+                    ));
+                }
+                let required = options
+                    .get("required")
+                    .map(|value| serde_yaml::from_value::<bool>(value.clone()))
+                    .transpose()
+                    .map_err(|error| format!("invalid required flag for {name}: {error}"))?
+                    .unwrap_or(true);
+                Ok((name, condition, required))
+            })
+            .collect(),
+        _ => Err("depends_on must be a list or mapping".into()),
+    }
+}
+
 fn reject_interpolation(value: &str) -> Result<(), String> {
     if value.contains('$') {
         Err("unsupported Compose interpolation; provide a pre-resolved file".into())
@@ -230,15 +328,7 @@ fn reject_interpolation(value: &str) -> Result<(), String> {
     }
 }
 
-fn valid_service_identifier(value: &str) -> bool {
-    !value.is_empty()
-        && value.as_bytes()[0].is_ascii_alphanumeric()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-fn valid_profile_identifier(value: &str) -> bool {
+fn valid_compose_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.as_bytes()[0].is_ascii_alphanumeric()
         && value
@@ -297,223 +387,4 @@ fn yaml_has_anchors_or_aliases(input: &str) -> Result<bool, String> {
         .load(&mut detector, false)
         .map_err(|error| format!("invalid YAML: {error}"))?;
     Ok(detector.0)
-}
-
-struct ComposeDocument {
-    services: Option<Vec<(String, ComposeService)>>,
-    has_include: bool,
-    has_merge: bool,
-}
-
-impl<'de> Deserialize<'de> for ComposeDocument {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct DocumentVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for DocumentVisitor {
-            type Value = ComposeDocument;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a pre-resolved Compose mapping")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let (mut services, mut has_include, mut has_merge) = (None, false, false);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "services" => {
-                            if services.is_some() {
-                                return Err(serde::de::Error::custom("duplicate services mapping"));
-                            }
-                            services = Some(map.next_value::<ComposeServices>()?.0);
-                        }
-                        "include" => {
-                            map.next_value::<IgnoredAny>()?;
-                            has_include = true;
-                        }
-                        "<<" => {
-                            map.next_value::<IgnoredAny>()?;
-                            has_merge = true;
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(ComposeDocument {
-                    services,
-                    has_include,
-                    has_merge,
-                })
-            }
-        }
-        deserializer.deserialize_map(DocumentVisitor(PhantomData))
-    }
-}
-
-struct ComposeServices(Vec<(String, ComposeService)>);
-
-impl<'de> Deserialize<'de> for ComposeServices {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ServicesVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for ServicesVisitor {
-            type Value = ComposeServices;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a mapping of service identifiers to service mappings")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut names = HashSet::new();
-                let mut services = Vec::new();
-                while let Some(name) = map.next_key::<String>()? {
-                    if !names.insert(name.clone()) {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate service key {name}"
-                        )));
-                    }
-                    services.push((name, map.next_value::<ComposeService>()?));
-                }
-                Ok(ComposeServices(services))
-            }
-        }
-        deserializer.deserialize_map(ServicesVisitor(PhantomData))
-    }
-}
-
-struct ComposeService {
-    profiles: Option<Vec<String>>,
-    depends_on: Option<Vec<ServiceDependency>>,
-    extends: bool,
-    merge: bool,
-}
-
-impl<'de> Deserialize<'de> for ComposeService {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct ServiceVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for ServiceVisitor {
-            type Value = ComposeService;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a service mapping")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let (mut profiles, mut depends_on, mut extends, mut merge) =
-                    (None, None, false, false);
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "profiles" => {
-                            if profiles.is_some() {
-                                return Err(serde::de::Error::custom("duplicate profiles key"));
-                            }
-                            profiles = Some(map.next_value::<Vec<String>>()?);
-                        }
-                        "depends_on" => {
-                            if depends_on.is_some() {
-                                return Err(serde::de::Error::custom("duplicate depends_on key"));
-                            }
-                            depends_on = Some(map.next_value::<DependsOn>()?.0);
-                        }
-                        "extends" => {
-                            map.next_value::<IgnoredAny>()?;
-                            extends = true;
-                        }
-                        "<<" => {
-                            map.next_value::<IgnoredAny>()?;
-                            merge = true;
-                        }
-                        _ => {
-                            map.next_value::<IgnoredAny>()?;
-                        }
-                    }
-                }
-                Ok(ComposeService {
-                    profiles,
-                    depends_on,
-                    extends,
-                    merge,
-                })
-            }
-        }
-        deserializer.deserialize_map(ServiceVisitor(PhantomData))
-    }
-}
-
-struct DependsOn(Vec<ServiceDependency>);
-
-impl<'de> Deserialize<'de> for DependsOn {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct DependsVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for DependsVisitor {
-            type Value = DependsOn;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a dependency list or mapping")
-            }
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<String>()? {
-                    values.push((value, None, true));
-                }
-                Ok(DependsOn(values))
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut values = Vec::new();
-                let mut seen = HashSet::new();
-                while let Some(name) = map.next_key::<String>()? {
-                    if !seen.insert(name.clone()) {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate dependency key {name}"
-                        )));
-                    }
-                    let options = map.next_value::<DependencyOptions>()?;
-                    if options.condition.as_deref().is_some_and(|value| {
-                        !matches!(
-                            value,
-                            "service_started"
-                                | "service_healthy"
-                                | "service_completed_successfully"
-                        )
-                    }) {
-                        return Err(serde::de::Error::custom(
-                            "unsupported Compose dependency condition",
-                        ));
-                    }
-                    values.push((name, options.condition, options.required));
-                }
-                Ok(DependsOn(values))
-            }
-        }
-        deserializer.deserialize_any(DependsVisitor(PhantomData))
-    }
-}
-
-#[derive(Default, Deserialize)]
-struct DependencyOptions {
-    condition: Option<String>,
-    #[serde(default = "dependency_required")]
-    required: bool,
-}
-
-fn dependency_required() -> bool {
-    true
 }

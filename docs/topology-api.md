@@ -243,6 +243,7 @@ as previously exposed. `ipam_configs` is the complete structured view.
   ],
   "compose_dependencies": [
     {
+      "host_id": "beta",
       "project": "storefront",
       "source": "/app/compose-inputs/storefront.yaml",
       "source_service": "backend",
@@ -308,22 +309,26 @@ the limits of list-only data clear.
 ### Configured Compose dependencies
 
 Each configured source produces logical service dependency records in
-`compose_dependencies`. A record carries the Compose project, source file,
-dependent `source_service`, prerequisite `target_service`, and optional
+`compose_dependencies`. A record carries the Docker Engine `host_id`, Compose
+project, source file, dependent `source_service`, prerequisite `target_service`, and optional
 `condition` (`service_started`, `service_healthy`, or
-`service_completed_successfully`). Both short list syntax and long mapping
+`service_completed_successfully`). Records are scoped by `(host_id, project,
+source_service, target_service)`. Older payloads may omit `host_id`; the UI
+interprets that as the legacy local engine. Both short list syntax and long mapping
 syntax are supported. Repeated short-form names are deduplicated. A dependency
 marked `required: false` may reference a service absent from the source and is
 omitted from the graph when no endpoint exists. An undefined required target
 is reported in `compose_diagnostics` and produces no partial services or
-dependencies. Only one Compose source may be
-configured per project; duplicate project sources produce a diagnostic.
+dependencies. Only one Compose source may be configured per `(host_id,
+project)`; duplicate sources for the same engine and project produce a
+diagnostic.
 
 These records do not add physical entries to the API `edges` array. The UI
-projects one directed `compose_dependency` graph edge per logical pair, using
-the lowest full-ID visible replica for each endpoint, or the corresponding
-planned-service node when no visible replica exists. If an endpoint is absent
-from the visible topology, that pair has no rendered edge. This keeps configured
+projects one directed `compose_dependency` graph edge per logical pair on the
+same host. It uses the lowest full-ID visible replica for each endpoint, or
+the corresponding planned-service node when no visible replica exists. It
+never resolves a dependency through a matching service on another host. If an
+endpoint is absent from the visible topology, that pair has no rendered edge. This keeps configured
 ordering distinct from Docker network membership, namespace configuration,
 runtime health, and traffic. The UI shows conditions and source file in service
 and container details.
