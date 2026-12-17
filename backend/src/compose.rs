@@ -13,7 +13,7 @@ use crate::{config::ComposeSource, docker::ContainerInfo};
 
 const MAX_SOURCES: usize = 32;
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
-type ServiceDependency = (String, Option<String>);
+type ServiceDependency = (String, Option<String>, bool);
 type ParsedService = (String, Vec<String>, Vec<ServiceDependency>);
 
 /// A Compose service which has no matching Docker container in this snapshot.
@@ -89,7 +89,7 @@ pub fn planned_services(
             Ok(services) => {
                 for (service, profiles, service_dependencies) in services {
                     dependencies.extend(service_dependencies.into_iter().map(
-                        |(dependency, condition)| ComposeDependency {
+                        |(dependency, condition, _required)| ComposeDependency {
                             project: source.project.clone(),
                             source: source.path.clone(),
                             source_service: service.clone(),
@@ -194,7 +194,7 @@ fn read_source(source: &ComposeSource) -> Result<Vec<ParsedService>, String> {
             }
         }
         let mut dependencies = definition.depends_on.unwrap_or_default();
-        for (dependency, condition) in &dependencies {
+        for (dependency, condition, _) in &dependencies {
             reject_interpolation(dependency)?;
             if let Some(condition) = condition {
                 reject_interpolation(condition)?;
@@ -211,10 +211,9 @@ fn read_source(source: &ComposeSource) -> Result<Vec<ParsedService>, String> {
     }
     let service_names: HashSet<&str> = result.iter().map(|(name, _, _)| name.as_str()).collect();
     for (service, _, dependencies) in &result {
-        if let Some((missing, _)) = dependencies
-            .iter()
-            .find(|(dependency, _)| !service_names.contains(dependency.as_str()))
-        {
+        if let Some((missing, _, _)) = dependencies.iter().find(|(dependency, _, required)| {
+            *required && !service_names.contains(dependency.as_str())
+        }) {
             return Err(format!(
                 "unsupported dependency in service {service}: service {missing} is not defined"
             ));
@@ -470,7 +469,7 @@ impl<'de> Deserialize<'de> for DependsOn {
             {
                 let mut values = Vec::new();
                 while let Some(value) = seq.next_element::<String>()? {
-                    values.push((value, None));
+                    values.push((value, None, true));
                 }
                 Ok(DependsOn(values))
             }
@@ -487,7 +486,19 @@ impl<'de> Deserialize<'de> for DependsOn {
                         )));
                     }
                     let options = map.next_value::<DependencyOptions>()?;
-                    values.push((name, options.condition));
+                    if options.condition.as_deref().is_some_and(|value| {
+                        !matches!(
+                            value,
+                            "service_started"
+                                | "service_healthy"
+                                | "service_completed_successfully"
+                        )
+                    }) {
+                        return Err(serde::de::Error::custom(
+                            "unsupported Compose dependency condition",
+                        ));
+                    }
+                    values.push((name, options.condition, options.required));
                 }
                 Ok(DependsOn(values))
             }
@@ -496,51 +507,13 @@ impl<'de> Deserialize<'de> for DependsOn {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize)]
 struct DependencyOptions {
     condition: Option<String>,
+    #[serde(default = "dependency_required")]
+    required: bool,
 }
-impl<'de> Deserialize<'de> for DependencyOptions {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct OptionsVisitor(PhantomData<()>);
-        impl<'de> Visitor<'de> for OptionsVisitor {
-            type Value = DependencyOptions;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("dependency options")
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut condition = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "condition" {
-                        if condition.is_some() {
-                            return Err(serde::de::Error::custom(
-                                "duplicate dependency condition key",
-                            ));
-                        }
-                        condition = Some(map.next_value::<String>()?);
-                    } else {
-                        map.next_value::<IgnoredAny>()?;
-                    }
-                }
-                if condition.as_deref().is_some_and(|value| {
-                    !matches!(
-                        value,
-                        "service_started" | "service_healthy" | "service_completed_successfully"
-                    )
-                }) {
-                    return Err(serde::de::Error::custom(
-                        "unsupported Compose dependency condition",
-                    ));
-                }
-                Ok(DependencyOptions { condition })
-            }
-        }
-        deserializer.deserialize_map(OptionsVisitor(PhantomData))
-    }
+
+fn dependency_required() -> bool {
+    true
 }

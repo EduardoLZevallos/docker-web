@@ -171,7 +171,7 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
 
 #[tokio::test]
 async fn compose_services_reconcile_missing_profile_and_existing_instances() {
-    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running:\n    image: alpine\n    depends_on:\n      pending: {condition: service_healthy}\n      diagnostics: {condition: service_started}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n";
+    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running:\n    image: alpine\n    depends_on:\n      pending: {condition: service_healthy}\n      diagnostics: {condition: service_started}\n      external-optional: {required: false}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n";
     let overrides = HarnessOverrides::new()
         .compose_source("planned-project", compose, &["debug"])
         .additional_compose_source(
@@ -270,10 +270,12 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                         && service["profile_state"] == "inactive")
             );
             assert!(
-                !planned.iter().any(|service| service["project"] == "planned-project"
-                    && (service["service"] == "stopped"
-                        || service["service"] == "replica"
-                        || service["service"] == "running"))
+                !planned
+                    .iter()
+                    .any(|service| service["project"] == "planned-project"
+                        && (service["service"] == "stopped"
+                            || service["service"] == "replica"
+                            || service["service"] == "running"))
             );
             for id in [&stopped.id, &replica_a.id, &replica_b.id] {
                 assert!(
@@ -322,7 +324,7 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
             );
             assert_eq!(
                 dependency_edges.len(),
-                3,
+                4,
                 "one edge per configured service pair: {before}"
             );
 

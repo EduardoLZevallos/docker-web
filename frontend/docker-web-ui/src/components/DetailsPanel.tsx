@@ -39,8 +39,27 @@ function composeDependencies(topology: Topology, project?: string | null, servic
   if (!project || !service) return [];
   return topology.compose_dependencies.filter((dependency) =>
     dependency.project === project && dependency.source_service === service,
-  ).map((dependency) => ({ service: dependency.target_service, condition: dependency.condition ?? null, source: dependency.source }))
-    .sort((left, right) => left.service.localeCompare(right.service));
+  ).sort((left, right) => left.target_service.localeCompare(right.target_service));
+}
+
+function ComposeDependencyDetails({
+  dependencies,
+  title,
+}: {
+  dependencies: ReturnType<typeof composeDependencies>;
+  title: string;
+}) {
+  if (dependencies.length === 0) return null;
+  return <div className="details-grid-wide">
+    <dt>{title}</dt>
+    <dd data-testid="details-compose-dependencies">
+      <ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.target_service}:${dependency.condition ?? ''}`}>
+        <strong>{dependency.target_service}</strong>
+        <span>{dependency.condition ?? 'condition unspecified'}</span>
+        <span className="mono">{dependency.source}</span>
+      </li>)}</ul>
+    </dd>
+  </div>;
 }
 
 interface DetailsPanelProps {
@@ -73,13 +92,8 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
           <div><dt>Docker state</dt><dd>{representative.state ?? representative.status}</dd></div>
           <div><dt>Replicas</dt><dd>{instances.length}</dd></div></>
           : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}
-        {dependencies.length > 0 && <div className="details-grid-wide"><dt>Depends on</dt><dd data-testid="details-compose-dependencies">
-          <ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.service}:${dependency.condition ?? ''}`}>
-            <strong>{dependency.service}</strong>
-            <span>{dependency.condition ?? 'condition unspecified'}</span>
-            <span className="mono">{dependency.source}</span>
-          </li>)}</ul>
-        </dd></div>}</dl>}
+        <ComposeDependencyDetails dependencies={dependencies} title="Depends on" />
+      </dl>}
       {instances.length > 0 && !visibleInstance && <p role="status" data-testid="planned-selection-filtered">
         The deterministic representative is hidden by current filters. The logical service selection is retained.
       </p>}
@@ -293,14 +307,7 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
               )}
             </dd>
           </div>
-          {dependencies.length > 0 && <div className="details-grid-wide">
-            <dt>Compose dependencies</dt>
-            <dd data-testid="details-compose-dependencies"><ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.service}:${dependency.condition ?? ''}`}>
-              <strong>{dependency.service}</strong>
-              <span>{dependency.condition ?? 'condition unspecified'}</span>
-              <span className="mono">{dependency.source}</span>
-            </li>)}</ul></dd>
-          </div>}
+          <ComposeDependencyDetails dependencies={dependencies} title="Compose dependencies" />
           <div className="details-grid-wide">
             <p className="details-note" data-testid="details-container-membership-note">
               Membership edges show Docker network attachment. A namespace edge

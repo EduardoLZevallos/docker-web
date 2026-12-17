@@ -312,9 +312,11 @@ Each configured source produces logical service dependency records in
 dependent `source_service`, prerequisite `target_service`, and optional
 `condition` (`service_started`, `service_healthy`, or
 `service_completed_successfully`). Both short list syntax and long mapping
-syntax are supported. Repeated short-form names are deduplicated. A source with
-an undefined dependency target is reported in `compose_diagnostics` and
-produces no partial services or dependencies. Only one Compose source may be
+syntax are supported. Repeated short-form names are deduplicated. A dependency
+marked `required: false` may reference a service absent from the source and is
+omitted from the graph when no endpoint exists. An undefined required target
+is reported in `compose_diagnostics` and produces no partial services or
+dependencies. Only one Compose source may be
 configured per project; duplicate project sources produce a diagnostic.
 
 These records do not add physical entries to the API `edges` array. The UI

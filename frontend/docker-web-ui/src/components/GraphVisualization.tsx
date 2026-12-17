@@ -387,7 +387,9 @@ function buildGraphElements(
     }
 
     const kind = edge.kind ?? 'membership';
-    const id = `edge:${kind}:${source}->${target}`;
+    const id = kind === 'membership'
+      ? `edge:${source}->${target}`
+      : `edge:${kind}:${source}->${target}`;
     if (seenEdges.has(id)) {
       continue;
     }
