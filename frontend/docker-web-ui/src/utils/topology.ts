@@ -257,13 +257,13 @@ export function filterTopology(
   const directNetworkIds = new Set<string>();
   if (normalizedQuery) {
     for (const network of scopedTopology.networks) {
-      if (!network.name.toLowerCase().includes(normalizedQuery)) continue;
-      if (networkId && network.id !== networkId) continue;
-      const hasEligibleMember = eligibleContainers.some((container) =>
-        containerIsMemberOfNetwork(scopedTopology, container.id, network.id),
-      );
-      const unrestrictedEmptyNetwork = !projectKey && !networkId && !publishedOnly;
-      if (hasEligibleMember || unrestrictedEmptyNetwork) {
+      if (
+        network.name.toLowerCase().includes(normalizedQuery) &&
+        (!networkId || network.id === networkId) &&
+        (!projectKey && !publishedOnly && !networkId || eligibleContainers.some((container) =>
+          containerIsMemberOfNetwork(scopedTopology, container.id, network.id),
+        ))
+      ) {
         directNetworkIds.add(network.id);
         networkMatchReasons[network.id] = [`Network name: ${network.name}`];
       }
