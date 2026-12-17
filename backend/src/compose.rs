@@ -162,7 +162,7 @@ fn read_source(source: &ComposeSource) -> Result<Vec<(String, Vec<String>)>, Str
         let name = name.as_str().ok_or_else(|| {
             "unsupported Compose input: service names must be strings".to_string()
         })?;
-        reject_interpolation(&name)?;
+        reject_interpolation(name)?;
         if name == "<<" || !valid_compose_identifier(name) {
             return Err(format!("unsupported Compose service identifier {name:?}"));
         }
