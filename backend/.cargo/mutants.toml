@@ -1,0 +1,13 @@
+# Manual mutation testing for the backend.
+#
+# Run only the fast, Docker-free test targets. The isolated DinD E2E suite is
+# too expensive to run once per mutant and remains the primary integration gate.
+additional_cargo_args = ["--locked"]
+additional_cargo_test_args = [
+  "--lib",
+  "--test", "test_config",
+  "--test", "api_error_regression",
+]
+
+# The binary entrypoint only wires configuration, logging, and signals.
+exclude_globs = ["src/main.rs"]

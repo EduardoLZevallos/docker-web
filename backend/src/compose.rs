@@ -13,6 +13,7 @@ const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone, Serialize)]
 pub struct PlannedService {
     pub id: String,
+    pub host_id: String,
     pub project: String,
     pub service: String,
     pub profiles: Vec<String>,
@@ -23,6 +24,7 @@ pub struct PlannedService {
 /// A source-specific diagnostic; valid Docker inventory remains available.
 #[derive(Debug, Clone, Serialize)]
 pub struct ComposeDiagnostic {
+    pub host_id: Option<String>,
     pub project: String,
     pub source: String,
     pub error: String,
@@ -32,36 +34,50 @@ pub struct ComposeDiagnostic {
 pub fn planned_services(
     sources: &[ComposeSource],
     containers: &[ContainerInfo],
+    online_host_ids: &HashSet<String>,
 ) -> (Vec<PlannedService>, Vec<ComposeDiagnostic>) {
     let mut planned = Vec::new();
     let mut diagnostics = Vec::new();
     let mut configured_projects = HashSet::new();
-    let identities: HashSet<(String, String)> = containers
+    let identities: HashSet<(&str, &str, &str)> = containers
         .iter()
         .filter_map(|container| {
             if container.compose_oneoff {
                 return None;
             }
             Some((
-                container.compose_project.clone()?,
-                container.compose_service.clone()?,
+                container.host_id.as_deref()?,
+                container.compose_project.as_deref()?,
+                container.compose_service.as_deref()?,
             ))
         })
         .collect();
     if sources.len() > MAX_SOURCES {
         diagnostics.push(ComposeDiagnostic {
             project: String::new(),
+            host_id: None,
             source: String::new(),
             error: format!("too many Compose sources (maximum {MAX_SOURCES})"),
         });
         return (planned, diagnostics);
     }
     for source in sources {
-        if !configured_projects.insert(source.project.as_str()) {
+        let host_id = source.host_id.as_deref().unwrap_or("local");
+        if !configured_projects.insert((host_id, source.project.as_str())) {
             diagnostics.push(ComposeDiagnostic {
+                host_id: Some(host_id.to_owned()),
                 project: source.project.clone(),
                 source: source.path.clone(),
                 error: "duplicate Compose source project".into(),
+            });
+            continue;
+        }
+        if !online_host_ids.contains(host_id) {
+            diagnostics.push(ComposeDiagnostic {
+                host_id: Some(host_id.to_owned()),
+                project: source.project.clone(),
+                source: source.path.clone(),
+                error: "Docker Engine is offline; planned services are withheld until its inventory is available".into(),
             });
             continue;
         }
@@ -69,7 +85,8 @@ pub fn planned_services(
         match result {
             Ok(services) => {
                 for (service, profiles) in services {
-                    let exists = identities.contains(&(source.project.clone(), service.clone()));
+                    let exists =
+                        identities.contains(&(host_id, source.project.as_str(), service.as_str()));
                     if !exists {
                         let active = profiles.iter().any(|profile| {
                             source.active_profiles.contains(profile)
@@ -83,7 +100,8 @@ pub fn planned_services(
                             "inactive"
                         };
                         planned.push(PlannedService {
-                            id: format!("{}:{}", source.project, service),
+                            id: serde_json::json!([host_id, source.project, service]).to_string(),
+                            host_id: host_id.to_owned(),
                             project: source.project.clone(),
                             service,
                             profiles,
@@ -94,13 +112,16 @@ pub fn planned_services(
                 }
             }
             Err(error) => diagnostics.push(ComposeDiagnostic {
+                host_id: Some(host_id.to_owned()),
                 project: source.project.clone(),
                 source: source.path.clone(),
                 error,
             }),
         }
     }
-    planned.sort_by(|a, b| (&a.project, &a.service).cmp(&(&b.project, &b.service)));
+    planned.sort_by(|a, b| {
+        (&a.host_id, &a.project, &a.service).cmp(&(&b.host_id, &b.project, &b.service))
+    });
     (planned, diagnostics)
 }
 

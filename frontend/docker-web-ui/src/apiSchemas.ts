@@ -4,6 +4,12 @@ const nullableString = v.nullable(v.string());
 const optionalNullableString = v.optional(nullableString, null);
 const RECORD_KEY_PREFIX = 'docker-network-key:';
 
+export const authStatusSchema = v.object({
+  enabled: v.boolean(),
+  authenticated: v.boolean(),
+  expires_in_seconds: v.optional(v.nullable(v.number())),
+});
+
 const containerNetworkEndpointSchema = v.object({
   network_id: optionalNullableString,
   ipv4_address: optionalNullableString,
@@ -46,6 +52,7 @@ const containerPortSchema = v.object({
 });
 
 const containerSchema = v.object({
+  host_id: v.optional(nullableString, null),
   id: v.string(),
   name: v.string(),
   image: v.string(),
@@ -66,6 +73,7 @@ const ipamConfigSchema = v.object({
 });
 
 const networkSchema = v.object({
+  host_id: v.optional(nullableString, null),
   id: v.string(),
   name: v.string(),
   driver: v.string(),
@@ -82,15 +90,25 @@ const topologyEdgeSchema = v.object({
   kind: v.optional(v.picklist(['membership', 'namespace_share'])),
 });
 
+const engineSchema = v.object({
+  id: v.string(),
+  name: v.string(),
+  online: v.boolean(),
+  lan_address: optionalNullableString,
+  lan_subnets: v.array(v.string()),
+  last_successful_refresh: optionalNullableString,
+});
+
 export const topologySchema = v.object({
   containers: v.array(containerSchema),
   planned_services: v.optional(v.array(v.object({
-    id: v.string(), project: v.string(), service: v.string(), profiles: v.array(v.string()),
+    id: v.string(), host_id: v.string(), project: v.string(), service: v.string(), profiles: v.array(v.string()),
     profile_state: v.picklist(['default', 'active', 'inactive']), source: v.string(),
   })), []),
-  compose_diagnostics: v.optional(v.array(v.object({ project: v.string(), source: v.string(), error: v.string() })), []),
+  compose_diagnostics: v.optional(v.array(v.object({ host_id: optionalNullableString, project: v.string(), source: v.string(), error: v.string() })), []),
   networks: v.array(networkSchema),
   edges: v.array(topologyEdgeSchema),
+  hosts: v.optional(v.array(engineSchema), []),
   timestamp: v.string(),
 });
 
@@ -117,14 +135,17 @@ export const runtimeConfigSchema = v.pipe(
   })),
 );
 
+export type AuthStatus = v.InferOutput<typeof authStatusSchema>;
 export type ContainerNetworkEndpoint = v.InferOutput<typeof containerNetworkEndpointSchema>;
 export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;
 export type IpamConfig = v.InferOutput<typeof ipamConfigSchema>;
 export type Network = v.InferOutput<typeof networkSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
+export type EngineStatus = v.InferOutput<typeof engineSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;
 export type PlannedService = Topology['planned_services'][number];
+export type ComposeDiagnostic = Topology['compose_diagnostics'][number];
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {

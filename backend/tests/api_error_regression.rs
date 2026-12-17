@@ -1,19 +1,134 @@
 #![cfg(unix)]
 
-use std::os::unix::net::UnixListener;
+use std::{
+    os::unix::net::UnixListener,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
-use actix_web::{App, http::StatusCode, test, web};
-use docker_web::{api, config::Config, docker::DockerClient};
+use actix_web::{App, HttpResponse, HttpServer, http::StatusCode, test, web};
+use docker_web::{
+    api,
+    config::{Config, DockerHostConfig},
+    docker::{DockerClient, DockerError},
+};
+#[derive(Clone)]
+struct FakeDockerApi {
+    id: &'static str,
+    fail_networks: Arc<AtomicBool>,
+    delay_containers_ms: Arc<AtomicU64>,
+}
 
-#[actix_web::test]
-async fn list_networks_broken_socket_returns_generic_service_unavailable() {
-    // GIVEN a Docker client created while a temporary Unix socket exists
+struct FakeDockerServer {
+    fail_networks: Arc<AtomicBool>,
+    delay_containers_ms: Arc<AtomicU64>,
+    handle: actix_web::dev::ServerHandle,
+}
+
+async fn start_fault_engine(socket_path: &std::path::Path, id: &'static str) -> FakeDockerServer {
+    let listener = UnixListener::bind(socket_path).expect("bind fake Docker Engine socket");
+    let state = FakeDockerApi {
+        id,
+        fail_networks: Arc::new(AtomicBool::new(false)),
+        delay_containers_ms: Arc::new(AtomicU64::new(0)),
+    };
+    let fail_networks = Arc::clone(&state.fail_networks);
+    let delay_containers_ms = Arc::clone(&state.delay_containers_ms);
+    let server = HttpServer::new(move || {
+        App::new()
+            .app_data(web::Data::new(state.clone()))
+            .route("/v1.44/containers/json", web::get().to(fake_containers))
+            .route("/v1.44/networks", web::get().to(fake_networks))
+            .route("/containers/json", web::get().to(fake_containers))
+            .route("/networks", web::get().to(fake_networks))
+            .route("/_ping", web::get().to(fake_ping))
+    })
+    .workers(1)
+    .listen_uds(listener)
+    .expect("listen on fake Docker Engine socket")
+    .run();
+    let handle = server.handle();
+    tokio::spawn(server);
+    FakeDockerServer {
+        fail_networks,
+        delay_containers_ms,
+        handle,
+    }
+}
+
+async fn fake_containers(state: web::Data<FakeDockerApi>) -> HttpResponse {
+    let delay = state.delay_containers_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    HttpResponse::Ok().json(vec![serde_json::json!({
+        "Id": format!("{}-container", state.id),
+        "Names": [format!("/{}-container", state.id)],
+        "Image": "alpine",
+        "State": "running",
+        "Status": "Up",
+        "Created": 1_700_000_000,
+        "Ports": []
+    })])
+}
+
+async fn fake_ping() -> HttpResponse {
+    HttpResponse::Ok().body("OK")
+}
+
+async fn fake_networks(state: web::Data<FakeDockerApi>) -> HttpResponse {
+    if state.fail_networks.load(Ordering::SeqCst) {
+        return HttpResponse::InternalServerError()
+            .json(serde_json::json!({"message": "fixture failure"}));
+    }
+    HttpResponse::Ok().json(vec![serde_json::json!({
+        "Id": format!("{}-network", state.id),
+        "Name": format!("{}-network", state.id),
+        "Driver": "bridge",
+        "Scope": "local",
+        "Internal": false,
+        "IPAM": { "Config": [] }
+    })])
+}
+
+fn multi_engine_config(socket_dir: &std::path::Path) -> Config {
+    Config {
+        discovery_interval: 30,
+        docker_socket_path: socket_dir
+            .join("unused.sock")
+            .to_string_lossy()
+            .into_owned(),
+        docker_hosts: ["alpha", "beta"]
+            .into_iter()
+            .map(|id| DockerHostConfig {
+                id: id.into(),
+                name: id.to_uppercase(),
+                endpoint: format!("unix://{}", socket_dir.join(format!("{id}.sock")).display()),
+                lan_address: None,
+                lan_subnets: Vec::new(),
+                tls: None,
+            })
+            .collect(),
+        docker_timeout_seconds: 1,
+        bind_address: "127.0.0.1:0".into(),
+        frontend_theme: "light".into(),
+        demo_mode: false,
+        compose_sources: Vec::new(),
+        auth: None,
+    }
+}
+
+fn broken_socket_client() -> (tempfile::TempDir, DockerClient) {
     let socket_dir = tempfile::tempdir().expect("create temporary socket directory");
     let socket_path = socket_dir.path().join("docker.sock");
     let listener = UnixListener::bind(&socket_path).expect("bind temporary socket");
     let config = Config {
         discovery_interval: 30,
         docker_socket_path: socket_path.to_string_lossy().into_owned(),
+        docker_hosts: Vec::new(),
         docker_timeout_seconds: 1,
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
@@ -23,8 +138,15 @@ async fn list_networks_broken_socket_returns_generic_service_unavailable() {
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
     drop(listener);
+    (socket_dir, client)
+}
 
-    // WHEN the networks endpoint is requested after the socket has closed
+#[actix_web::test]
+async fn list_networks_broken_socket_returns_generic_service_unavailable() {
+    // GIVEN a Docker client whose socket has closed
+    let (_socket_dir, client) = broken_socket_client();
+
+    // WHEN the networks endpoint is requested
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(client))
@@ -37,15 +159,277 @@ async fn list_networks_broken_socket_returns_generic_service_unavailable() {
     )
     .await;
 
-    // THEN the response hides socket details and remains explicitly uncached
+    // THEN the response hides socket details, remains uncached, and has a valid timestamp
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
     let body: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(body["error"], "Docker connection failed");
     assert_eq!(body["message"], "Docker connection failed");
-    assert!(
-        body["timestamp"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
+    let timestamp = body["timestamp"]
+        .as_str()
+        .expect("response timestamp is a string");
+    time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .expect("response timestamp is RFC3339");
+}
+
+#[actix_web::test]
+async fn configure_routes_registers_runtime_config_endpoint() {
+    // GIVEN an app using the production route registration
+    let config = Config {
+        discovery_interval: 30,
+        docker_socket_path: "/var/run/docker.sock".into(),
+        docker_hosts: Vec::new(),
+        docker_timeout_seconds: 1,
+        bind_address: "127.0.0.1:0".into(),
+        frontend_theme: "light".into(),
+        demo_mode: false,
+        compose_sources: Vec::new(),
+        auth: None,
+    };
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(config))
+            .service(web::scope("/api").configure(api::configure_routes)),
+    )
+    .await;
+
+    // WHEN the runtime config endpoint is requested
+    let response = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/api/config").to_request(),
+    )
+    .await;
+
+    // THEN the registered route returns the runtime configuration
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(body["theme"], "light");
+    assert_eq!(body["discovery_interval"], 30);
+}
+
+#[actix_web::test]
+async fn ping_broken_socket_returns_connection_error() {
+    // GIVEN a Docker client whose socket has closed
+    let (_socket_dir, client) = broken_socket_client();
+
+    // WHEN the client pings the daemon
+    let result = client.ping().await;
+
+    // THEN the connection failure is reported
+    assert!(matches!(result, Err(DockerError::ConnectionError(_))));
+}
+
+#[actix_web::test]
+async fn list_containers_broken_socket_returns_connection_error() {
+    // GIVEN a Docker client whose socket has closed
+    let (_socket_dir, client) = broken_socket_client();
+
+    // WHEN the client lists containers
+    let result = client.list_containers().await;
+
+    // THEN the connection failure is reported
+    assert!(matches!(result, Err(DockerError::ConnectionError(_))));
+}
+
+#[actix_web::test]
+async fn topology_keeps_only_complete_engine_refresh_and_recovers_after_partial_failure() {
+    // GIVEN two isolated Unix-socket Docker API fixtures that initially return complete data
+    let socket_dir = tempfile::tempdir().expect("create fake Docker socket directory");
+    let alpha_server = start_fault_engine(&socket_dir.path().join("alpha.sock"), "alpha").await;
+    let beta_server = start_fault_engine(&socket_dir.path().join("beta.sock"), "beta").await;
+    let client = DockerClient::new(&multi_engine_config(socket_dir.path()))
+        .expect("construct multi-engine client");
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(client))
+            .app_data(web::Data::new(multi_engine_config(socket_dir.path())))
+            .route("/api/topology", web::get().to(api::get_network_topology))
+            .route("/api/containers", web::get().to(api::get_containers)),
+    )
+    .await;
+
+    let initial_response = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/api/topology").to_request(),
+    )
+    .await;
+    assert_eq!(initial_response.status(), StatusCode::OK);
+    let initial: serde_json::Value = test::read_body_json(initial_response).await;
+    assert_eq!(initial["containers"].as_array().unwrap().len(), 2);
+    assert_eq!(initial["networks"].as_array().unwrap().len(), 2);
+    let beta_initial_refresh = initial["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["id"] == "beta")
+        .expect("beta status")
+        .get("last_successful_refresh")
+        .and_then(serde_json::Value::as_str)
+        .expect("beta completed refresh timestamp")
+        .to_owned();
+
+    // WHEN beta returns containers but fails its network list in one topology request
+    beta_server.fail_networks.store(true, Ordering::SeqCst);
+    let partial_response = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/api/topology").to_request(),
+    )
+    .await;
+
+    // THEN alpha remains visible while beta publishes no partial data and retains its last complete timestamp
+    assert_eq!(partial_response.status(), StatusCode::OK);
+    let partial: serde_json::Value = test::read_body_json(partial_response).await;
+    assert_eq!(partial["containers"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["containers"][0]["host_id"], "alpha");
+    assert_eq!(partial["networks"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["networks"][0]["host_id"], "alpha");
+    let hosts = partial["hosts"].as_array().unwrap();
+    assert_eq!(
+        hosts.iter().find(|host| host["id"] == "alpha").unwrap()["online"],
+        true
     );
+    let beta = hosts.iter().find(|host| host["id"] == "beta").unwrap();
+    assert_eq!(beta["online"], false);
+    assert_eq!(beta["last_successful_refresh"], beta_initial_refresh);
+
+    // WHEN the containers endpoint independently succeeds for beta's partial response
+    let containers_response = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/api/containers").to_request(),
+    )
+    .await;
+    assert_eq!(containers_response.status(), StatusCode::OK);
+    let listed_containers: serde_json::Value = test::read_body_json(containers_response).await;
+    assert_eq!(listed_containers.as_array().unwrap().len(), 2);
+    assert!(
+        listed_containers
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|container| container["host_id"] == "beta")
+    );
+
+    // THEN that separate aggregation does not alter topology completeness or beta's timestamp
+    let still_partial_response = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/api/topology").to_request(),
+    )
+    .await;
+    assert_eq!(still_partial_response.status(), StatusCode::OK);
+    let still_partial: serde_json::Value = test::read_body_json(still_partial_response).await;
+    assert_eq!(still_partial["containers"].as_array().unwrap().len(), 1);
+    assert_eq!(still_partial["networks"].as_array().unwrap().len(), 1);
+    let beta_still_partial = still_partial["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|host| host["id"] == "beta")
+        .unwrap();
+    assert_eq!(beta_still_partial["online"], false);
+    assert_eq!(
+        beta_still_partial["last_successful_refresh"],
+        beta_initial_refresh
+    );
+
+    // WHEN beta's network endpoint recovers
+    beta_server.fail_networks.store(false, Ordering::SeqCst);
+    let recovered_response = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/api/topology").to_request(),
+    )
+    .await;
+
+    // THEN both engines return complete data and online status
+    assert_eq!(recovered_response.status(), StatusCode::OK);
+    let recovered: serde_json::Value = test::read_body_json(recovered_response).await;
+    assert_eq!(recovered["containers"].as_array().unwrap().len(), 2);
+    assert_eq!(recovered["networks"].as_array().unwrap().len(), 2);
+    assert!(
+        recovered["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|host| host["online"] == true)
+    );
+    assert!(!alpha_server.fail_networks.load(Ordering::SeqCst));
+    alpha_server.handle.stop(true).await;
+    beta_server.handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn configured_data_timeout_preserves_legacy_reads_and_bounds_named_host_refreshes() {
+    // GIVEN two isolated Docker API fixtures and a configured timeout longer than the named-host cap
+    let socket_dir = tempfile::tempdir().expect("create fake Docker socket directory");
+    let alpha_server = start_fault_engine(&socket_dir.path().join("alpha.sock"), "alpha").await;
+    let beta_server = start_fault_engine(&socket_dir.path().join("beta.sock"), "beta").await;
+    let mut named_config = multi_engine_config(socket_dir.path());
+    named_config.docker_timeout_seconds = 7;
+    let named_client = DockerClient::new(&named_config).expect("construct named-engine client");
+    beta_server
+        .delay_containers_ms
+        .store(5_200, Ordering::SeqCst);
+
+    // WHEN a named engine takes longer than five seconds but remains within the configured timeout
+    let started = Instant::now();
+    let (containers, networks, hosts) = named_client
+        .refresh_topology()
+        .await
+        .expect("healthy engine retains a complete topology");
+
+    // THEN named-host fan-out stays bounded at five seconds and drops the timed-out host's partial data
+    assert!(started.elapsed() >= Duration::from_millis(4_800));
+    assert!(started.elapsed() < Duration::from_secs(6));
+    assert!(
+        containers
+            .iter()
+            .all(|container| container.host_id.as_deref() == Some("alpha"))
+    );
+    assert!(
+        networks
+            .iter()
+            .all(|network| network.host_id.as_deref() == Some("alpha"))
+    );
+    assert!(!hosts.iter().find(|host| host.id == "beta").unwrap().online);
+
+    // GIVEN the same Docker daemon configured as a legacy single host with a seven-second timeout
+    let mut legacy_config = named_config;
+    legacy_config.docker_hosts.clear();
+    legacy_config.docker_socket_path = socket_dir
+        .path()
+        .join("beta.sock")
+        .to_string_lossy()
+        .into_owned();
+    let legacy_client = DockerClient::new(&legacy_config).expect("construct legacy client");
+    beta_server
+        .delay_containers_ms
+        .store(5_200, Ordering::SeqCst);
+
+    // WHEN the legacy data read takes more than five seconds but less than its configured budget
+    let started = Instant::now();
+    let containers = legacy_client
+        .list_containers()
+        .await
+        .expect("legacy read honors the configured Bollard timeout");
+
+    // THEN the legacy request completes, and health still reports the quickly reachable daemon healthy
+    assert_eq!(containers.len(), 1);
+    assert!(started.elapsed() >= Duration::from_millis(5_000));
+    assert!(started.elapsed() < Duration::from_secs(7));
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(legacy_client))
+            .app_data(web::Data::new(legacy_config))
+            .route("/health", web::get().to(api::health)),
+    )
+    .await;
+    let started = Instant::now();
+    let response =
+        test::call_service(&app, test::TestRequest::get().uri("/health").to_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(body["status"], "healthy");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    alpha_server.handle.stop(true).await;
+    beta_server.handle.stop(true).await;
 }

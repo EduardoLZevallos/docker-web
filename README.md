@@ -28,8 +28,12 @@ Start the stack from a checkout.
 docker compose up --build -d --wait
 ```
 
-Open <http://127.0.0.1:8080>. The UI displays the daemon's inventory and has
-no built-in authentication. Keep it bound to loopback.
+Open <http://127.0.0.1:8080>. Authentication is off by default for this
+loopback-only deployment. To enable password sign-in, set either
+`DOCKER_WEB_PASSWORD_FILE` or `DOCKER_WEB_PASSWORD_HASH` in the backend
+environment. Keep password files outside the repository and mount them
+read-only; see the [password and embed deployment guide](docs/homepage-embed.md#password-authentication).
+Use HTTPS and secure cookies when exposing the UI beyond loopback.
 
 The Docker socket proxy allowlist, request limits, and environment settings are
 documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy).
@@ -61,7 +65,13 @@ compose_sources:
   - project: storefront
     path: /app/compose-inputs/storefront.yaml
     active_profiles: [debug]
+    # Required only when more than one Docker Engine is configured:
+    # host_id: production
 ```
+
+`host_id` may be omitted for a single Engine (legacy Engine ID `local` or the
+one configured named Engine). Multi-Engine setups must select a configured ID
+for every source. Service reconciliation uses `(host_id, project, service)`.
 
 The configured file is a single Compose YAML model. Compose interpolation,
 anchors/aliases, `include`, YAML merges, and `extends` are unsupported; provide a pre-resolved
@@ -73,8 +83,9 @@ Services without profiles are default services; profile services are inactive
 unless one of their profiles appears in `active_profiles`. Use `"*"` to mark
 every profile active. A source error is shown in the UI while Docker inventory
 continues to display. In `/api/topology`, these appear as `planned_services`
-with project, service, profile state, profiles, and source fields; per-source
-failures appear in `compose_diagnostics`.
+with host ID, project, service, profile state, profiles, and source fields;
+per-source and offline-Engine failures appear in `compose_diagnostics` with the
+same host identity.
 
 Project and text search filters include planned entries. Network and published
 port filters exclude them because they have no network attachment or port.
@@ -90,11 +101,14 @@ If its source is unavailable, the logical selection is retained and the source
 diagnostic explains the gap.
 
 `DOCKER_WEB_COMPOSE_SOURCES` can also supply the same source list as a JSON
-array of objects with `project`, `path`, and optional `active_profiles` fields.
+array of objects with `project`, `path`, optional `host_id`, and optional
+`active_profiles` fields.
 
 Run `docker compose down` to stop the stack. Edit
 [`deploy/config/config.yaml`](deploy/config/config.yaml) to change the backend
 settings, then run `docker compose up -d --force-recreate backend`.
+For named Engines, LAN metadata, and authenticated read-only remote access, see
+the [multiple Docker hosts guide](docs/multi-host.md).
 
 ## Install from a release
 

@@ -1,24 +1,82 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
 
 use bollard::models::{ContainerSummary, PortTypeEnum};
 use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOptions};
 use bollard::{ClientVersion, Docker};
+use futures_util::future::join_all;
 use thiserror::Error;
+use tokio::sync::{Mutex, OnceCell};
 
-use crate::config::Config;
+use crate::config::{Config, ConfigError, DockerEndpoint, parse_docker_endpoint};
+
+const ENGINE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
 pub enum DockerError {
+    /// The Docker host configuration uses an unsupported or malformed endpoint.
+    #[error(transparent)]
+    ConfigError(#[from] ConfigError),
     /// The Docker daemon is unreachable or the connection was lost.
     #[error("Failed to connect to Docker daemon: {0}")]
     ConnectionError(#[from] bollard::errors::Error),
+    /// Every configured Docker Engine timed out during the operation.
+    #[error("No configured Docker Engine is reachable")]
+    NoEnginesReachable,
 }
 
 /// Client for querying the local Docker daemon via its Unix socket.
 #[derive(Clone)]
 pub struct DockerClient {
-    client: Docker,
+    engines: Vec<EngineClient>,
+    last_successful_refresh: Arc<Mutex<HashMap<String, time::OffsetDateTime>>>,
+}
+
+#[derive(Clone)]
+enum EngineConnection {
+    Ready(Docker),
+    DeferredUnix {
+        path: String,
+        timeout: u64,
+        client: Arc<OnceCell<Docker>>,
+    },
+}
+
+#[derive(Clone)]
+struct EngineClient {
+    id: String,
+    name: String,
+    lan_address: Option<String>,
+    lan_subnets: Vec<String>,
+    connection: EngineConnection,
+    named: bool,
+}
+
+impl EngineClient {
+    async fn client(&self) -> Result<Docker, bollard::errors::Error> {
+        match &self.connection {
+            EngineConnection::Ready(client) => Ok(client.clone()),
+            EngineConnection::DeferredUnix {
+                path,
+                timeout,
+                client,
+            } => client
+                .get_or_try_init(|| async {
+                    Docker::connect_with_socket(path, *timeout, &docker_api_version())
+                })
+                .await
+                .cloned(),
+        }
+    }
+}
+
+fn docker_api_version() -> ClientVersion {
+    ClientVersion {
+        major_version: 1,
+        minor_version: 44,
+    }
 }
 
 fn normalize_optional_string(value: Option<String>) -> Option<String> {
@@ -39,33 +97,303 @@ impl DockerClient {
     /// Create a new Docker client connected to the socket path from `config`.
     pub fn new(config: &Config) -> Result<Self, DockerError> {
         // API 1.44 is supported by both the Docker 26 fixture and Docker 29.
-        let client = Docker::connect_with_socket(
-            &config.docker_socket_path,
-            config.docker_timeout_seconds,
-            &ClientVersion {
-                major_version: 1,
-                minor_version: 44,
-            },
-        )?;
-        Ok(DockerClient { client })
+        let version = docker_api_version();
+        let engines = if config.docker_hosts.is_empty() {
+            vec![EngineClient {
+                id: "local".into(),
+                name: "Local Docker Engine".into(),
+                lan_address: None,
+                lan_subnets: Vec::new(),
+                connection: EngineConnection::Ready(Docker::connect_with_socket(
+                    &config.docker_socket_path,
+                    config.docker_timeout_seconds,
+                    &version,
+                )?),
+                named: false,
+            }]
+        } else {
+            config
+                .docker_hosts
+                .iter()
+                .map(|host| {
+                    let connection = Self::connect_endpoint(
+                        parse_docker_endpoint(host)?,
+                        config.docker_timeout_seconds,
+                        &version,
+                    )?;
+                    Ok(EngineClient {
+                        id: host.id.clone(),
+                        name: host.name.clone(),
+                        lan_address: host.lan_address.clone(),
+                        lan_subnets: host.lan_subnets.clone(),
+                        connection,
+                        named: true,
+                    })
+                })
+                .collect::<Result<Vec<_>, DockerError>>()?
+        };
+        Ok(DockerClient {
+            engines,
+            last_successful_refresh: Arc::default(),
+        })
+    }
+
+    fn connect_endpoint(
+        endpoint: DockerEndpoint<'_>,
+        timeout: u64,
+        version: &ClientVersion,
+    ) -> Result<EngineConnection, DockerError> {
+        match endpoint {
+            DockerEndpoint::MutualTls {
+                authority,
+                credentials: tls,
+            } => Ok(EngineConnection::Ready(Docker::connect_with_ssl(
+                authority.as_str(),
+                &tls.client_key,
+                &tls.client_cert,
+                &tls.ca_cert,
+                timeout,
+                version,
+            )?)),
+            DockerEndpoint::Unix { path } => {
+                match Docker::connect_with_socket(path, timeout, version) {
+                    Ok(client) => Ok(EngineConnection::Ready(client)),
+                    Err(bollard::errors::Error::SocketNotFoundError(_)) => {
+                        Ok(EngineConnection::DeferredUnix {
+                            path: path.to_owned(),
+                            timeout,
+                            client: Arc::new(OnceCell::new()),
+                        })
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            }
+        }
     }
 
     /// Ping the Docker daemon to verify connectivity.
     pub async fn ping(&self) -> Result<(), DockerError> {
-        self.client.ping().await?;
-        Ok(())
+        let statuses = join_all(self.engines.iter().map(|engine| async move {
+            match engine.client().await {
+                Ok(client) => tokio::time::timeout(ENGINE_REFRESH_TIMEOUT, client.ping()).await,
+                Err(error) => Ok(Err(error)),
+            }
+        }))
+        .await;
+        let mut failure = DockerError::NoEnginesReachable;
+        for status in statuses {
+            match status {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => failure = error.into(),
+                Err(_) => {}
+            }
+        }
+        Err(failure)
     }
 
     /// List all containers, including inactive ones, with their ports and network attachments.
     pub async fn list_containers(&self) -> Result<Vec<ContainerInfo>, DockerError> {
-        let options = Some(ListContainersOptionsBuilder::new().all(true).build());
+        let scope_ids = self.engines.len() > 1;
+        let mut all = Vec::new();
+        let mut available = false;
+        let mut failure = DockerError::NoEnginesReachable;
+        for (engine, result) in join_all(
+            self.engines
+                .iter()
+                .map(|engine| async move { (engine, Self::fetch_containers(engine).await) }),
+        )
+        .await
+        {
+            match result {
+                Ok(items) => {
+                    available = true;
+                    all.extend(
+                        items
+                            .into_iter()
+                            .map(Self::container_info_from_summary)
+                            .map(|item| Self::scope_container(item, engine, scope_ids)),
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during container refresh: {error}",
+                        engine.id
+                    );
+                    failure = error;
+                }
+            }
+        }
+        if available { Ok(all) } else { Err(failure) }
+    }
 
-        let containers = self.client.list_containers(options).await?;
+    async fn fetch_containers(engine: &EngineClient) -> Result<Vec<ContainerSummary>, DockerError> {
+        let client = engine.client().await?;
+        Self::fetch_containers_with_client(engine, &client).await
+    }
 
-        Ok(containers
-            .into_iter()
-            .map(Self::container_info_from_summary)
-            .collect())
+    async fn fetch_networks(
+        engine: &EngineClient,
+    ) -> Result<Vec<bollard::models::Network>, DockerError> {
+        let client = engine.client().await?;
+        Self::fetch_networks_with_client(engine, &client).await
+    }
+
+    /// Fetch a complete container and network snapshot for every reachable engine.
+    pub async fn refresh_topology(
+        &self,
+    ) -> Result<(Vec<ContainerInfo>, Vec<NetworkInfo>, Vec<EngineStatus>), DockerError> {
+        let scope_ids = self.engines.len() > 1;
+        let results = join_all(self.engines.iter().map(|engine| async move {
+            let result = match engine.client().await {
+                Ok(client) => {
+                    let (containers, networks) = tokio::join!(
+                        Self::fetch_containers_with_client(engine, &client),
+                        Self::fetch_networks_with_client(engine, &client),
+                    );
+                    containers
+                        .and_then(|containers| networks.map(|networks| (containers, networks)))
+                }
+                Err(error) => Err(error.into()),
+            };
+            (engine, result)
+        }))
+        .await;
+
+        let mut containers = Vec::new();
+        let mut networks = Vec::new();
+        let mut hosts = Vec::with_capacity(results.len());
+        let mut any_available = false;
+        let mut failure = DockerError::NoEnginesReachable;
+        for (engine, result) in results {
+            let (online, last_successful_refresh) = match result {
+                Ok((engine_containers, engine_networks)) => {
+                    any_available = true;
+                    let last_successful_refresh = self
+                        .record_refresh(&engine.id, true)
+                        .await
+                        .map(format_timestamp);
+                    containers.extend(
+                        engine_containers
+                            .into_iter()
+                            .map(Self::container_info_from_summary)
+                            .map(|item| Self::scope_container(item, engine, scope_ids)),
+                    );
+                    networks.extend(
+                        engine_networks
+                            .into_iter()
+                            .map(Self::network_info_from_response)
+                            .map(|item| Self::scope_network(item, engine, scope_ids)),
+                    );
+                    (true, last_successful_refresh)
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during topology refresh: {error}",
+                        engine.id
+                    );
+                    failure = error;
+                    (
+                        false,
+                        self.record_refresh(&engine.id, false)
+                            .await
+                            .map(format_timestamp),
+                    )
+                }
+            };
+            hosts.push(EngineStatus {
+                id: engine.id.clone(),
+                name: engine.name.clone(),
+                online,
+                lan_address: engine.lan_address.clone(),
+                lan_subnets: engine.lan_subnets.clone(),
+                last_successful_refresh,
+            });
+        }
+        if any_available {
+            Ok((containers, networks, hosts))
+        } else {
+            Err(failure)
+        }
+    }
+
+    async fn fetch_containers_with_client(
+        engine: &EngineClient,
+        client: &Docker,
+    ) -> Result<Vec<ContainerSummary>, DockerError> {
+        Self::data_read(
+            engine,
+            client,
+            client.list_containers(Some(ListContainersOptionsBuilder::new().all(true).build())),
+        )
+        .await
+    }
+
+    async fn fetch_networks_with_client(
+        engine: &EngineClient,
+        client: &Docker,
+    ) -> Result<Vec<bollard::models::Network>, DockerError> {
+        Self::data_read(
+            engine,
+            client,
+            client.list_networks(Some(ListNetworksOptions::default())),
+        )
+        .await
+    }
+
+    async fn data_read<T>(
+        engine: &EngineClient,
+        client: &Docker,
+        operation: impl Future<Output = Result<T, bollard::errors::Error>>,
+    ) -> Result<T, DockerError> {
+        if !engine.named {
+            return operation.await.map_err(Into::into);
+        }
+        // Bollard's client timeout ends at response headers, so this deadline also bounds body decoding.
+        match tokio::time::timeout(client.timeout().min(ENGINE_REFRESH_TIMEOUT), operation).await {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Err(bollard::errors::Error::RequestTimeoutError.into()),
+        }
+    }
+
+    fn scope_container(
+        mut item: ContainerInfo,
+        engine: &EngineClient,
+        scope_ids: bool,
+    ) -> ContainerInfo {
+        item.host_id = Some(engine.id.clone());
+        if scope_ids {
+            item.id = format!("{}:{}", engine.id, item.id);
+            item.network_mode =
+                item.network_mode
+                    .take()
+                    .map(|mode| match mode.strip_prefix("container:") {
+                        Some(parent) => format!("container:{}:{parent}", engine.id),
+                        None => mode,
+                    });
+        }
+        for endpoint in item.networks.values_mut() {
+            endpoint.network_id = endpoint.network_id.take().map(|id| {
+                if scope_ids {
+                    format!("{}:{id}", engine.id)
+                } else {
+                    id
+                }
+            });
+        }
+        item
+    }
+
+    fn scope_network(mut item: NetworkInfo, engine: &EngineClient, scope_ids: bool) -> NetworkInfo {
+        item.host_id = Some(engine.id.clone());
+        if scope_ids {
+            item.id = format!("{}:{}", engine.id, item.id);
+            item.containers = item
+                .containers
+                .into_iter()
+                .map(|id| format!("{}:{id}", engine.id))
+                .collect();
+        }
+        item
     }
 
     fn container_info_from_summary(c: ContainerSummary) -> ContainerInfo {
@@ -77,6 +405,7 @@ impl DockerClient {
             .as_deref()
             .is_some_and(|mode| mode.starts_with("container:"));
         ContainerInfo {
+            host_id: None,
             id: c.id.unwrap_or_default(),
             name: c
                 .names
@@ -149,14 +478,51 @@ impl DockerClient {
 
     /// List all Docker networks with subnet information and attached containers.
     pub async fn list_networks(&self) -> Result<Vec<NetworkInfo>, DockerError> {
-        let options = Some(ListNetworksOptions::default());
+        let scope_ids = self.engines.len() > 1;
+        let mut all = Vec::new();
+        let mut available = false;
+        let mut failure = DockerError::NoEnginesReachable;
+        for (engine, result) in join_all(
+            self.engines
+                .iter()
+                .map(|engine| async move { (engine, Self::fetch_networks(engine).await) }),
+        )
+        .await
+        {
+            match result {
+                Ok(items) => {
+                    available = true;
+                    all.extend(
+                        items
+                            .into_iter()
+                            .map(Self::network_info_from_response)
+                            .map(|item| Self::scope_network(item, engine, scope_ids)),
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during network refresh: {error}",
+                        engine.id
+                    );
+                    failure = error;
+                }
+            }
+        }
+        if available { Ok(all) } else { Err(failure) }
+    }
 
-        let networks = self.client.list_networks(options).await?;
-
-        Ok(networks
-            .into_iter()
-            .map(Self::network_info_from_response)
-            .collect())
+    async fn record_refresh(&self, id: &str, succeeded: bool) -> Option<time::OffsetDateTime> {
+        let mut timestamps = self.last_successful_refresh.lock().await;
+        if succeeded {
+            let refreshed_at = time::OffsetDateTime::now_utc();
+            if timestamps
+                .get(id)
+                .is_none_or(|previous| refreshed_at > *previous)
+            {
+                timestamps.insert(id.to_owned(), refreshed_at);
+            }
+        }
+        timestamps.get(id).copied()
     }
 
     fn network_info_from_response(n: bollard::models::Network) -> NetworkInfo {
@@ -187,6 +553,7 @@ impl DockerClient {
             ipam_configs,
             internal: n.internal.unwrap_or(false),
             containers: n.containers.unwrap_or_default().into_keys().collect(),
+            host_id: None,
         }
     }
 }
@@ -207,6 +574,23 @@ pub struct PortInfo {
     pub host_ip: Option<String>,
 }
 
+/// Current configured engine status and its host network metadata.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EngineStatus {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    pub lan_address: Option<String>,
+    pub lan_subnets: Vec<String>,
+    pub last_successful_refresh: Option<String>,
+}
+
+fn format_timestamp(timestamp: time::OffsetDateTime) -> String {
+    timestamp
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Network attachment details for a container.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContainerNetworkInfo {
@@ -225,6 +609,9 @@ pub struct ContainerNetworkInfo {
 /// A Docker container with its metadata.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContainerInfo {
+    /// Stable configured Docker Engine ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub id: String,
     pub name: String,
     pub image: String,
@@ -557,6 +944,9 @@ pub struct IpamConfigInfo {
 /// A Docker network with its configuration and member containers.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NetworkInfo {
+    /// Stable configured Docker Engine ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub id: String,
     pub name: String,
     pub driver: String,

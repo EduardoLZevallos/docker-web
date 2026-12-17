@@ -30,7 +30,7 @@ test.describe('network membership and published-binding filters', () => {
 
     // WHEN project, network, text, and published-port filters are combined
     await openApp(page);
-    await page.getByTestId('project-filter').selectOption('project-one');
+    await page.getByTestId('project-filter').selectOption({ label: 'project-one' });
     await page.getByTestId('network-filter').selectOption(shared.id);
     await page.getByTestId('search-input').fill('project-two-private');
     await page.getByTestId('search-input').fill('project-shared');

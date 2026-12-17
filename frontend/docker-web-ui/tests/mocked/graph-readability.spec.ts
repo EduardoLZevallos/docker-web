@@ -72,6 +72,10 @@ const topology = {
 async function mockApi(page: Page): Promise<void> {
   await page.route('**/api/**', async (route) => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/auth/status') {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: false, authenticated: true }) });
+      return;
+    }
     const body = pathname === '/api/config'
       ? { theme: 'light', demo_mode: false, discovery_interval: 30 }
       : pathname === '/api/topology'

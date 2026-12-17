@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     future::Future,
     panic::AssertUnwindSafe,
     pin::Pin,
@@ -12,7 +12,9 @@ use bollard::{
 };
 use futures_util::FutureExt;
 
-use super::super::{BACKEND_STARTUP_FAILURE_CATEGORY, CleanupProof, E2eHarness, StartupFault};
+use super::super::{
+    BACKEND_STARTUP_FAILURE_CATEGORY, CleanupProof, E2eHarness, StartupFault, suite_labels,
+};
 
 const OWNED_PREFIX: &str = "docker-web-e2e";
 const SUITE_IMAGE_PREFIX: &str = "docker-web-e2e:suite-";
@@ -25,9 +27,16 @@ struct OuterResources {
 }
 
 async fn outer_resources(outer: &Docker) -> OuterResources {
+    // The browser and backend runners can share Docker. Check the resources
+    // owned by this suite so another isolated runner cannot change the result.
+    let filters = suite_labels()
+        .into_iter()
+        .map(|(key, value)| ("label".to_owned(), vec![format!("{key}={value}")]))
+        .collect::<HashMap<_, _>>();
     let containers = outer
         .list_containers(Some(ListContainersOptions::<String> {
             all: true,
+            filters: filters.clone(),
             ..Default::default()
         }))
         .await
@@ -46,7 +55,7 @@ async fn outer_resources(outer: &Docker) -> OuterResources {
         .filter(|tag| tag.starts_with(OWNED_PREFIX) && !tag.starts_with(SUITE_IMAGE_PREFIX))
         .collect();
     let volumes = outer
-        .list_volumes(Some(ListVolumesOptions::<String>::default()))
+        .list_volumes(Some(ListVolumesOptions { filters }))
         .await
         .expect("list outer volumes")
         .volumes
@@ -235,6 +244,30 @@ async fn given_image_build_failure_when_startup_runs_then_owned_resources_are_re
 async fn given_invalid_backend_config_when_startup_runs_then_owned_resources_are_removed() {
     assert_startup_fault_cleanup(
         StartupFault::InvalidBackendConfig,
+        BACKEND_STARTUP_FAILURE_CATEGORY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn given_malformed_password_hash_when_backend_starts_then_owned_resources_are_removed() {
+    // GIVEN a real fixture config with an unsupported Argon2 password hash
+    // WHEN the backend starts and validates authentication settings
+    // THEN startup fails and the isolated resources are removed
+    assert_startup_fault_cleanup(
+        StartupFault::InvalidPasswordHashConfig,
+        BACKEND_STARTUP_FAILURE_CATEGORY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn given_missing_password_file_when_backend_starts_then_owned_resources_are_removed() {
+    // GIVEN a real fixture config naming a password file that is not mounted
+    // WHEN the backend starts and reads authentication settings
+    // THEN startup fails and the isolated resources are removed
+    assert_startup_fault_cleanup(
+        StartupFault::MissingPasswordFileConfig,
         BACKEND_STARTUP_FAILURE_CATEGORY,
     )
     .await;

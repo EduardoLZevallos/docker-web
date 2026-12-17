@@ -26,6 +26,12 @@
   transition: background-color 0.2s ease, color 0.2s ease;
 }
 
+.auth-shell { justify-content: center; align-items: center; padding: 24px; }
+.auth-card { width: min(100%, 380px); display: grid; gap: 14px; padding: 28px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel-bg); box-shadow: var(--shadow); }
+.auth-card h1, .auth-card p { margin: 0; }
+.auth-card input { min-height: 42px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--panel-bg); color: var(--text); }
+.auth-card button { min-height: 42px; border: 0; border-radius: 6px; background: var(--accent); color: var(--accent-contrast); font-weight: 700; }
+
 .app.dark-mode {
   --page-bg: #191917;
   --panel-bg: #222220;
@@ -98,6 +104,46 @@
 .notice-stack:empty {
   display: none;
 }
+
+.host-filter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 0.86rem;
+}
+
+.host-filter select {
+  min-height: 38px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0 10px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.engine-statuses {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.engine-status {
+  display: flex;
+  flex: 1 1 240px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-muted);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  overflow-wrap: anywhere;
+}
+
+.engine-status strong { color: var(--text); font-size: 0.9rem; }
 
 .notice {
   display: flex;
