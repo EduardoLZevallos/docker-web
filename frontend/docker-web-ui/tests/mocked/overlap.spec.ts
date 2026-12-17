@@ -173,6 +173,11 @@ test.describe('mocked topology overlap details', () => {
     await page.getByTestId('search-input').fill('no-match');
 
     // THEN overlap details show the counterpart and shared CIDR, with navigation retaining context
+    await expect(page.getByTestId('container-list-empty')).toBeVisible();
+    await expect(page.getByTestId(`node-select-container-${CONTAINER_A_ID}`)).toHaveCount(0);
+    await expect(page.getByTestId(`node-select-container-${CONTAINER_B_ID}`)).toHaveCount(0);
+    await expect(page.getByTestId(`node-select-network-${NETWORK_B_ID}`)).toHaveCount(0);
+    await expect(page.getByTestId(`node-select-network-${NETWORK_A_ID}`)).toBeVisible();
     const overlap = page.getByTestId('details-network-overlaps');
     await expect(overlap).toContainText('mock-beta');
     await expect(overlap).toContainText('10.0.0.0/24');

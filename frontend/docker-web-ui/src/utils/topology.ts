@@ -246,10 +246,11 @@ export function filterTopology(
       if (
         network.name.toLowerCase().includes(normalizedQuery) &&
         (!networkId || network.id === networkId) &&
-        (!projectKey && !publishedOnly) || projectContainers.some((container) =>
-          containerIsMemberOfNetwork(topology, container.id, network.id) &&
-          (!publishedOnly || hasCurrentPublishedBinding(container)),
-        )
+        ((!projectKey && !publishedOnly) ||
+          projectContainers.some((container) =>
+            containerIsMemberOfNetwork(topology, container.id, network.id) &&
+            (!publishedOnly || hasCurrentPublishedBinding(container)),
+          ))
       ) {
         directNetworkIds.add(network.id);
         networkMatchReasons[network.id] = [`Network name: ${network.name}`];
