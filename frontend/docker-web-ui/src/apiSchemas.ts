@@ -4,6 +4,12 @@ const nullableString = v.nullable(v.string());
 const optionalNullableString = v.optional(nullableString, null);
 const RECORD_KEY_PREFIX = 'docker-network-key:';
 
+export const authStatusSchema = v.object({
+  enabled: v.boolean(),
+  authenticated: v.boolean(),
+  expires_in_seconds: v.optional(v.nullable(v.number())),
+});
+
 const containerNetworkEndpointSchema = v.object({
   network_id: optionalNullableString,
   ipv4_address: optionalNullableString,
@@ -121,6 +127,7 @@ export const runtimeConfigSchema = v.pipe(
   })),
 );
 
+export type AuthStatus = v.InferOutput<typeof authStatusSchema>;
 export type ContainerNetworkEndpoint = v.InferOutput<typeof containerNetworkEndpointSchema>;
 export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;

@@ -5,8 +5,9 @@ import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
-import { ApiError, fetchRuntimeConfig, fetchTopology } from './services/api';
+import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, signIn, signOut } from './services/api';
 import type {
+  AuthStatus,
   LastSuccess,
   NodeSelection,
   RuntimeConfig,
@@ -72,6 +73,10 @@ function App() {
   const [selection, setSelection] = useState<NodeSelection | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [password, setPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [isSigningOut, setIsSigningOut] = useState(false);
 
   const configRef = useRef<RuntimeConfig | null>(null);
   const intervalRef = useRef(FALLBACK_INTERVAL_SECONDS);
@@ -79,6 +84,30 @@ function App() {
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
   const mountedRef = useRef(false);
+  const authenticatedRef = useRef(false);
+  const authExpiryTimerRef = useRef<number | null>(null);
+  const authStatusRequestRef = useRef(0);
+
+  const invalidateSession = useCallback(() => {
+    authStatusRequestRef.current += 1;
+    authenticatedRef.current = false;
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+    timerRef.current = null;
+    authExpiryTimerRef.current = null;
+    abortRef.current?.abort();
+    configRef.current = null;
+    intervalRef.current = FALLBACK_INTERVAL_SECONDS;
+    setConfig(null);
+    setTopology(null);
+    setSelection(null);
+    setLastSuccess(null);
+    setQuery('');
+    setHostId('');
+    setNetworkId('');
+    setPublishedOnly(false);
+    setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
+  }, []);
 
   const runRefreshCycle = useCallback(async () => {
     if (refreshInFlightRef.current || !mountedRef.current) {
@@ -99,6 +128,10 @@ function App() {
         nextConfig = await fetchRuntimeConfig(controller.signal);
       } catch (error) {
         if (controller.signal.aborted) {
+          return;
+        }
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
           return;
         }
         nextInterval = normalizeDiscoveryInterval(configRef.current);
@@ -134,13 +167,17 @@ function App() {
         if (controller.signal.aborted) {
           return;
         }
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
+          return;
+        }
         setTopologyError(describeError(error));
       }
     } finally {
       abortRef.current = null;
       refreshInFlightRef.current = false;
 
-      if (mountedRef.current) {
+      if (mountedRef.current && !controller.signal.aborted && authenticatedRef.current) {
         setIsInitialLoad(false);
         setIsRefreshing(false);
         intervalRef.current = nextInterval;
@@ -154,11 +191,46 @@ function App() {
         }, nextInterval * 1000);
       }
     }
-  }, []);
+  }, [invalidateSession]);
+
+  const checkAuthStatus = useCallback(async () => {
+    const request = ++authStatusRequestRef.current;
+    try {
+      const status = await fetchAuthStatus();
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return null;
+      setAuthStatus(status);
+      authenticatedRef.current = status.authenticated;
+      if (status.enabled && !status.authenticated) invalidateSession();
+      return status;
+    } catch (error) {
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return null;
+      invalidateSession();
+      setAuthError(describeError(error));
+      throw error;
+    }
+  }, [invalidateSession]);
+
+  useEffect(() => {
+    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+    authExpiryTimerRef.current = null;
+    const expiry = authStatus?.expires_in_seconds;
+    if (authStatus?.enabled && authStatus.authenticated && typeof expiry === 'number' && Number.isFinite(expiry)) {
+      const wakeAfter = Math.min(expiry * 1000 + 250, 2_147_000_000);
+      authExpiryTimerRef.current = window.setTimeout(() => {
+        void checkAuthStatus().catch(() => {});
+      }, wakeAfter);
+    }
+    return () => {
+      if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+      authExpiryTimerRef.current = null;
+    };
+  }, [authStatus, checkAuthStatus]);
 
   useEffect(() => {
     mountedRef.current = true;
-    void runRefreshCycle();
+    void checkAuthStatus().then((status) => {
+      if (status?.authenticated) void runRefreshCycle();
+    }).catch(() => {});
 
     return () => {
       mountedRef.current = false;
@@ -167,8 +239,9 @@ function App() {
         timerRef.current = null;
       }
       abortRef.current?.abort();
+      authStatusRequestRef.current += 1;
     };
-  }, [runRefreshCycle]);
+  }, [checkAuthStatus, runRefreshCycle]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -273,6 +346,62 @@ function App() {
     setHostId('');
   }, []);
 
+  const handleSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setAuthError(null);
+    invalidateSession();
+    try {
+      await signIn(password);
+      const status = await checkAuthStatus();
+      setPassword('');
+      if (!status?.authenticated) {
+        throw new Error(
+          'Sign-in did not establish a session. Check that cookies are enabled for this origin.',
+        );
+      }
+      handleRefresh();
+    } catch (error) {
+      setAuthError(describeError(error));
+    }
+  };
+  const handleSignOut = async () => {
+    setIsSigningOut(true);
+    invalidateSession();
+    try {
+      await signOut();
+    } catch (error) {
+      setAuthError(describeError(error));
+      try {
+        const status = await checkAuthStatus();
+        if (status?.authenticated) handleRefresh();
+      } catch {
+        // The status check keeps the session invalidated and displays its own error.
+      }
+    } finally {
+      setIsSigningOut(false);
+    }
+  };
+  const handleAuthRetry = async () => {
+    setAuthError(null);
+    try {
+      const status = await checkAuthStatus();
+      if (status?.authenticated) handleRefresh();
+    } catch (error) { setAuthError(describeError(error)); }
+  };
+
+  if (authStatus === null) return <main className="app auth-shell" aria-live="polite">{authError ?? 'Loading…'}{authError && <button type="button" onClick={() => void handleAuthRetry()}>Retry</button>}</main>;
+  if (authStatus.enabled && !authStatus.authenticated) return (
+    <main className={`app auth-shell ${theme === 'dark' ? 'dark-mode' : ''}`}>
+      <form className="auth-card" onSubmit={(event) => void handleSignIn(event)}>
+        <h1>Docker Web</h1><p>Sign in to view Docker inventory.</p>
+        <label htmlFor="auth-password">Password</label>
+        <input id="auth-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required autoFocus disabled={isSigningOut} />
+        {authError && <p role="alert">{authError}</p>}
+        <button type="submit" disabled={isSigningOut}>{isSigningOut ? 'Signing out…' : 'Sign in'}</button>
+      </form>
+    </main>
+  );
+
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
   const totalNetworks = display?.totalNetworks ?? topology?.networks.length ?? 0;
@@ -343,11 +472,13 @@ function App() {
             isDarkMode={theme === 'dark'}
             onToggle={handleThemeToggle}
           />
+          {authStatus.enabled && <button type="button" className="refresh-button" onClick={() => void handleSignOut()}>Sign out</button>}
         </div>
       </header>
 
       <main className="app-main">
         <div className="notice-stack">
+          {authError && <div className="notice notice-error" role="alert">{authError}</div>}
           {isInitialLoad && (
             <div
               className="notice notice-info"

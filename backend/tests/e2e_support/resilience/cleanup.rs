@@ -249,6 +249,30 @@ async fn given_invalid_backend_config_when_startup_runs_then_owned_resources_are
     .await;
 }
 
+#[tokio::test]
+async fn given_malformed_password_hash_when_backend_starts_then_owned_resources_are_removed() {
+    // GIVEN a real fixture config with an unsupported Argon2 password hash
+    // WHEN the backend starts and validates authentication settings
+    // THEN startup fails and the isolated resources are removed
+    assert_startup_fault_cleanup(
+        StartupFault::InvalidPasswordHashConfig,
+        BACKEND_STARTUP_FAILURE_CATEGORY,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn given_missing_password_file_when_backend_starts_then_owned_resources_are_removed() {
+    // GIVEN a real fixture config naming a password file that is not mounted
+    // WHEN the backend starts and reads authentication settings
+    // THEN startup fails and the isolated resources are removed
+    assert_startup_fault_cleanup(
+        StartupFault::MissingPasswordFileConfig,
+        BACKEND_STARTUP_FAILURE_CATEGORY,
+    )
+    .await;
+}
+
 // Given a missing backend image, when Testcontainers rejects backend creation, then the
 // startup resource guard removes every owned container and volume before reporting the error.
 #[tokio::test]

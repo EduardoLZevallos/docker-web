@@ -121,8 +121,8 @@ fn load_with_unsupported_or_malformed_host_endpoint_rejects_transport() {
 }
 
 #[test_log::test]
-fn load_with_unsupported_auth_returns_clear_secret_free_error() {
-    // GIVEN a config that requests unsupported authentication
+fn load_with_malformed_password_hash_returns_secret_free_error() {
+    // GIVEN a config with an invalid stored password hash
     let config_content = r#"
         discovery_interval: 30
         docker_socket_path: "/var/run/docker.sock"
@@ -130,20 +130,102 @@ fn load_with_unsupported_auth_returns_clear_secret_free_error() {
         bind_address: "127.0.0.1:8080"
         frontend_theme: "light"
         auth:
-          username: "admin"
           password_hash: "must-not-be-logged"
+          secure_cookie: false
+          public_origin: "http://localhost"
     "#;
 
     let (_dir, config_path) = create_test_config(config_content);
     // WHEN the config file is loaded
     let result = Config::load(config_path);
 
-    // THEN authentication is rejected without exposing its secret
+    // THEN the invalid hash is rejected without exposing its secret
     let Err(ConfigError::ValidationError(message)) = result else {
         panic!("expected unsupported authentication to be rejected");
     };
-    assert!(message.contains("Authentication configuration is not supported"));
+    assert!(
+        message.contains("password_hash must be an Argon2id PHC hash with bounded work factors")
+    );
     assert!(!message.contains("must-not-be-logged"));
+}
+
+#[test_log::test]
+fn load_with_oversized_password_file_rejects_login_incompatible_configuration() {
+    // GIVEN a configured password whose encoded login JSON exceeds the endpoint limit
+    let dir = tempdir().unwrap();
+    let password_path = dir.path().join("password");
+    std::fs::write(&password_path, "a".repeat(1010)).unwrap();
+    let config_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "discovery_interval: 30\ndocker_socket_path: /var/run/docker.sock\ndocker_timeout_seconds: 120\nbind_address: 127.0.0.1:8080\nfrontend_theme: light\nauth:\n  password_file: {}\n  secure_cookie: false\n  public_origin: http://localhost\n",
+            password_path.display()
+        ),
+    )
+    .unwrap();
+
+    // WHEN the configuration is loaded
+    let result = Config::load(config_path);
+
+    // THEN it fails with a secret-free size error
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected oversized password file to be rejected");
+    };
+    assert!(message.contains("maximum login request size"), "{message}");
+    assert!(!message.contains(&"a".repeat(1010)));
+}
+
+#[test_log::test]
+fn load_with_escaped_password_file_accounts_for_json_encoding() {
+    // GIVEN a password whose quote needs escaping in the JSON login body
+    let dir = tempdir().unwrap();
+    let password_path = dir.path().join("password");
+    let password = format!("{}\"", "a".repeat(1008));
+    std::fs::write(&password_path, password).unwrap();
+    let config_path = dir.path().join("config.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "discovery_interval: 30\ndocker_socket_path: /var/run/docker.sock\ndocker_timeout_seconds: 120\nbind_address: 127.0.0.1:8080\nfrontend_theme: light\nauth:\n  password_file: {}\n  secure_cookie: false\n  public_origin: http://localhost\n",
+            password_path.display()
+        ),
+    )
+    .unwrap();
+
+    // WHEN the config checks the exact serialized login body size
+    let result = Config::load(config_path);
+
+    // THEN the extra JSON escape byte is included in the configured bound
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected escaped password to exceed the login body limit");
+    };
+    assert!(message.contains("maximum login request size"), "{message}");
+}
+
+#[test_log::test]
+fn load_with_non_loopback_http_auth_origin_fails_closed() {
+    // GIVEN authentication configured for a public HTTP origin
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 120
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        auth:
+          password_file: "/not-read-before-origin-validation"
+          public_origin: "http://inventory.example.com"
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN configuration is loaded
+    let result = Config::load(config_path);
+
+    // THEN insecure public HTTP authentication is rejected before reading secrets
+    let Err(ConfigError::ValidationError(message)) = result else {
+        panic!("expected public HTTP auth origin to be rejected");
+    };
+    assert!(message.contains("public_origin must be an exact HTTP or HTTPS origin"));
 }
 
 #[test_log::test]
