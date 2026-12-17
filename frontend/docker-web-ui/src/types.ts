@@ -1,7 +1,9 @@
 export type {
+  AuthStatus,
   Container,
   ContainerNetworkEndpoint,
   ContainerPort,
+  EngineStatus,
   IpamConfig,
   Network,
   RuntimeConfig,
@@ -23,8 +25,8 @@ export interface DisplayTopology {
   topology: Topology;
   active: boolean;
   query: string;
+  hostId: string | null;
   networkId: string | null;
-  projectName: string | null;
   publishedOnly: boolean;
   hasMatches: boolean;
   totalContainers: number;

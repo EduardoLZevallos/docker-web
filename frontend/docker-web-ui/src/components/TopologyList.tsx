@@ -1,10 +1,11 @@
-import type { Container, ContainerPort, Network, NodeSelection } from '../types';
-import { formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
+import type { Container, ContainerPort, EngineStatus, Network, NodeSelection } from '../types';
+import { composeProjectKey, formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyList.css';
 
 interface TopologyListProps {
   containers: Container[];
   networks: Network[];
+  hosts: EngineStatus[];
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection) => void;
   emptyContainerMessage: string;
@@ -17,6 +18,7 @@ interface TopologyListProps {
 function TopologyList({
   containers,
   networks,
+  hosts,
   selection,
   onSelect,
   emptyContainerMessage,
@@ -29,6 +31,13 @@ function TopologyList({
   const sortedNetworks = sortNetworks(networks);
   const containerNameCounts = countNames(containers.map((container) => textOrDash(container.name || container.id)));
   const networkNameCounts = countNames(networks.map((network) => textOrDash(network.name || network.id)));
+  const projectHosts = new Map<string, Set<string | null>>();
+  for (const container of containers) {
+    if (!container.compose_project) continue;
+    const hostSet = projectHosts.get(container.compose_project) ?? new Set<string | null>();
+    hostSet.add(container.host_id ?? null);
+    projectHosts.set(container.compose_project, hostSet);
+  }
 
   return (
     <section
@@ -61,14 +70,20 @@ function TopologyList({
                 ? `${container.compose_project}${container.compose_service ? `/${container.compose_service}` : ''} · ${container.id.slice(0, 8)}`
                 : container.id.slice(0, 8);
               const displayName = duplicateName ? `${name} (${duplicateQualifier})` : name;
-              const previousProject = sortedContainers[index - 1]?.compose_project ?? null;
+              const previous = sortedContainers[index - 1];
               const project = container.compose_project ?? null;
+              const groupKey = project ? composeProjectKey(container.host_id, project) : null;
+              const previousGroupKey = previous?.compose_project
+                ? composeProjectKey(previous.host_id, previous.compose_project)
+                : null;
+              const host = hosts.find((item) => item.id === container.host_id);
+              const disambiguate = project !== null && (projectHosts.get(project)?.size ?? 0) > 1;
 
               return (
                 <li key={container.id}>
-                  {(index === 0 || project !== previousProject) && (
+                  {(index === 0 || groupKey !== previousGroupKey) && (
                     <h4 className="project-group-heading">
-                      {project ? `Compose project: ${project}` : 'Containers without Compose project'}
+                      {project ? `Compose project: ${project}${disambiguate ? ` · ${host?.name ?? 'Legacy host'} (${container.host_id ?? 'local'})` : ''}` : 'Containers without Compose project'}
                     </h4>
                   )}
                   <button

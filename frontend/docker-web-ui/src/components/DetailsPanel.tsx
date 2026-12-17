@@ -9,6 +9,7 @@ import {
   getContainerNetworkAttachments,
   getNetworkIpamConfigs,
   getNetworkMembersWithAttachments,
+  composeProjectKey,
   isCurrentBindingState,
   isInactiveState,
   textOrDash,
@@ -38,11 +39,11 @@ function configuredNamespaceParent(
 interface DetailsPanelProps {
   topology: Topology | null;
   selection: NodeSelection | null;
-  projectName: string | null;
+  projectKey: string | null;
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, selection, projectName, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, selection, projectKey, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'container') {
@@ -66,6 +67,7 @@ function DetailsPanel({ topology, selection, projectName, onSelectNetwork }: Det
     }
 
     const attachments = getContainerNetworkAttachments(topology, container);
+    const engine = topology.hosts.find((host) => host.id === container.host_id);
     const namespaceParent = configuredNamespaceParent(
       topology,
       container.id,
@@ -103,6 +105,12 @@ function DetailsPanel({ topology, selection, projectName, onSelectNetwork }: Det
             <dt>Compose service</dt>
             <dd data-testid="details-container-compose-service">{textOrDash(container.compose_service)}</dd>
           </div>
+          {container.host_id && (
+            <div>
+              <dt>Docker host</dt>
+              <dd data-testid="details-container-host">{engine?.name ?? container.host_id}</dd>
+            </div>
+          )}
           <div>
             <dt>Full container ID</dt>
             <dd className="mono" data-testid="details-container-id">
@@ -284,9 +292,10 @@ function DetailsPanel({ topology, selection, projectName, onSelectNetwork }: Det
   }
 
   const allMembers = getNetworkMembersWithAttachments(topology, network.id);
-  const members = projectName
-    ? allMembers.filter(({ container }) => container.compose_project === projectName)
+  const members = projectKey
+    ? allMembers.filter(({ container }) => composeProjectKey(container.host_id, container.compose_project ?? '') === projectKey)
     : allMembers;
+  const networkEngine = topology.hosts.find((host) => host.id === network.host_id);
   const ipamConfigs = getNetworkIpamConfigs(network);
   const overlapFindings = analyzeSubnetOverlaps(topology).findings.filter(
     (finding) =>
@@ -314,6 +323,12 @@ function DetailsPanel({ topology, selection, projectName, onSelectNetwork }: Det
         </div>
       </div>
       <dl className="details-grid" data-testid="details-network">
+        {network.host_id && (
+          <div>
+            <dt>Docker host</dt>
+            <dd data-testid="details-network-host">{networkEngine?.name ?? network.host_id}</dd>
+          </div>
+        )}
         <div>
           <dt>Full network ID</dt>
           <dd className="mono" data-testid="details-network-id">
@@ -402,9 +417,7 @@ function DetailsPanel({ topology, selection, projectName, onSelectNetwork }: Det
           <dd data-testid="details-network-members">
             {members.length === 0 ? (
               <span data-testid="details-network-member-empty">
-                {projectName && allMembers.length > 0
-                  ? 'No members in the selected Compose project.'
-                  : 'No member connections in the supplied topology.'}
+                No member connections in the supplied topology.
               </span>
             ) : (
               <ul className="member-list">

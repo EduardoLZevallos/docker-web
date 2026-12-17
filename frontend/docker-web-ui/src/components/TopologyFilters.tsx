@@ -1,31 +1,37 @@
-import type { Network } from '../types';
+import type { EngineStatus, Network } from '../types';
 import { sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyFilters.css';
 
 interface TopologyFiltersProps {
+  hosts: EngineStatus[];
   networks: Network[];
+  hostId: string;
+  projects: { key: string; label: string }[];
+  projectKey: string;
   networkId: string;
-  projects: string[];
-  projectName: string;
   publishedOnly: boolean;
   publishedCount: number;
   query: string;
+  onChangeHost: (hostId: string) => void;
+  onChangeProject: (projectKey: string) => void;
   onChangeNetwork: (networkId: string) => void;
-  onChangeProject: (projectName: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
   onReset: () => void;
 }
 
 function TopologyFilters({
+  hosts,
   networks,
-  networkId,
+  hostId,
   projects,
-  projectName,
+  projectKey,
+  networkId,
   publishedOnly,
   publishedCount,
   query,
-  onChangeNetwork,
+  onChangeHost,
   onChangeProject,
+  onChangeNetwork,
   onChangePublishedOnly,
   onReset,
 }: TopologyFiltersProps) {
@@ -35,7 +41,7 @@ function TopologyFilters({
     const name = network.name.trim();
     if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
   }
-  const hasActiveFilters = Boolean(query.trim() || networkId || projectName || publishedOnly);
+  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || projectKey || publishedOnly);
 
   return (
     <div
@@ -44,15 +50,35 @@ function TopologyFilters({
       aria-label="Topology filters"
       data-testid="topology-filters"
     >
+      {hosts.length > 1 && (
+        <label className="host-filter">
+          Docker host
+          <select
+            aria-label="Filter by Docker host"
+            value={hostId}
+            onChange={(event) => onChangeHost(event.target.value)}
+            data-testid="host-filter"
+          >
+            <option value="">All hosts</option>
+            {hosts.map((host) => (
+              <option key={host.id} value={host.id}>
+                {host.name}{host.online ? '' : ' (offline)'}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+
       <label className="filter-field" htmlFor="project-filter">
         <span className="filter-label">Compose project</span>
         <span className="filter-control">
-          <select id="project-filter" className="filter-select" value={projectName} onChange={(event) => onChangeProject(event.target.value)} data-testid="project-filter">
+          <select id="project-filter" className="filter-select" value={projectKey} onChange={(event) => onChangeProject(event.target.value)} data-testid="project-filter">
             <option value="">All projects</option>
-            {projects.map((project) => <option key={project} value={project}>{project}</option>)}
+            {projects.map((project) => <option key={project.key} value={project.key}>{project.label}</option>)}
           </select>
         </span>
       </label>
+
       <label className="filter-field" htmlFor="network-filter">
         <span className="filter-label">Network membership</span>
         <span className="filter-control">
@@ -92,7 +118,7 @@ function TopologyFilters({
       <details className="filter-help">
         <summary aria-label="Help: topology filters">Help</summary>
         <p>
-          Compose project filters containers by Docker Compose labels; containers without those labels remain visible when all projects are selected. Network membership filters containers by Docker-reported membership.
+          Network membership filters containers by Docker-reported membership.
           Search matches container names and status, network names, attachment
           IPs, and published host-port values. Published host ports counts
           running or paused containers with at least one Docker-reported

@@ -36,6 +36,10 @@ test('invalid_topology_refresh_preserves_graph_and_reports_invalid_field', async
   let topologyRequests = 0;
   await page.route('**/api/**', async (route) => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/auth/status') {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: false, authenticated: true }) });
+      return;
+    }
     if (pathname === '/api/config') {
       await route.fulfill({
         status: 200,

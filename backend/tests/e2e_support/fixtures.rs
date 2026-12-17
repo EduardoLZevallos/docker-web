@@ -257,14 +257,19 @@ pub async fn wait_state(h: &E2eHarness, id: &str, wanted: &str, timeout: Duratio
     }
 }
 
+/// Reads a fixture API endpoint.
+pub async fn get_primary(h: &E2eHarness, path: &str) -> (reqwest::StatusCode, Value) {
+    h.get(path).await
+}
+
 pub async fn topology(h: &E2eHarness) -> Value {
-    let (status, body) = h.get("/api/topology").await;
+    let (status, body) = get_primary(h, "/api/topology").await;
     assert_eq!(status, reqwest::StatusCode::OK, "topology response: {body}");
     body
 }
 
 pub async fn containers(h: &E2eHarness) -> Value {
-    let (status, body) = h.get("/api/containers").await;
+    let (status, body) = get_primary(h, "/api/containers").await;
     assert_eq!(
         status,
         reqwest::StatusCode::OK,
@@ -274,7 +279,7 @@ pub async fn containers(h: &E2eHarness) -> Value {
 }
 
 pub async fn networks(h: &E2eHarness) -> Value {
-    let (status, body) = h.get("/api/networks").await;
+    let (status, body) = get_primary(h, "/api/networks").await;
     assert_eq!(status, reqwest::StatusCode::OK, "networks response: {body}");
     body
 }

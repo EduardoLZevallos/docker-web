@@ -28,8 +28,12 @@ Start the stack from a checkout.
 docker compose up --build -d --wait
 ```
 
-Open <http://127.0.0.1:8080>. The UI displays the daemon's inventory and has
-no built-in authentication. Keep it bound to loopback.
+Open <http://127.0.0.1:8080>. Authentication is off by default for this
+loopback-only deployment. To enable password sign-in, set either
+`DOCKER_WEB_PASSWORD_FILE` or `DOCKER_WEB_PASSWORD_HASH` in the backend
+environment. Keep password files outside the repository and mount them
+read-only; see the [password and embed deployment guide](docs/homepage-embed.md#password-authentication).
+Use HTTPS and secure cookies when exposing the UI beyond loopback.
 
 The Docker socket proxy allowlist, request limits, and environment settings are
 documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy).
@@ -37,6 +41,8 @@ documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy)
 Run `docker compose down` to stop the stack. Edit
 [`deploy/config/config.yaml`](deploy/config/config.yaml) to change the backend
 settings, then run `docker compose up -d --force-recreate backend`.
+For named Engines, LAN metadata, and authenticated read-only remote access, see
+the [multiple Docker hosts guide](docs/multi-host.md).
 
 ## Install from a release
 

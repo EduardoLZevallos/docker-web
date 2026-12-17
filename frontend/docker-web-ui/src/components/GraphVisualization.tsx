@@ -217,13 +217,17 @@ function compactGraphLabel(name: string, id: string, measureText: TextWidth): st
 }
 
 function graphLabels(topology: Topology, measureText: TextWidth): Map<string, string> {
+  const scopedName = (hostId: string | null | undefined, name: string) => {
+    if (topology.hosts.length < 2 || !hostId) return name;
+    const host = topology.hosts.find((candidate) => candidate.id === hostId);
+    return host ? `${host.name} · ${name}` : name;
+  };
   const entries = [
     ...topology.containers.map((item) => ({
-      key: `container:${item.id}`, id: item.id,
-      name: [item.name, item.compose_project, item.compose_service].filter(Boolean).join(' · '),
+      key: `container:${item.id}`, id: item.id, name: scopedName(item.host_id, item.name),
     })),
     ...topology.networks.map((item) => ({
-      key: `network:${item.id}`, id: item.id, name: item.name,
+      key: `network:${item.id}`, id: item.id, name: scopedName(item.host_id, item.name),
     })),
   ].sort((a, b) => a.id.localeCompare(b.id));
   const labels = new Map(entries.map(({ key, id, name }) => [
@@ -587,6 +591,43 @@ function applySelection(
 function layoutMembership(
   cy: cytoscape.Core,
   topology: Topology,
+  memberships: Map<string, Set<string>>,
+  groups: Map<string, ContainerGroup>,
+): void {
+  if (topology.hosts.length < 2) {
+    layoutMembershipSingle(cy, topology, memberships, groups);
+    return;
+  }
+
+  const hostIds = topology.hosts.map((host) => host.id);
+  const knownHostIds = new Set(hostIds);
+  const hasUnscopedNodes = topology.containers.some((item) => !item.host_id || !knownHostIds.has(item.host_id)) ||
+    topology.networks.some((item) => !item.host_id || !knownHostIds.has(item.host_id));
+  const bands: Array<string | null> = [...hostIds, ...(hasUnscopedNodes ? [null] : [])];
+  let nextTop = 0;
+
+  for (const hostId of bands) {
+    const containers = topology.containers.filter((item) => hostId === null
+      ? !item.host_id || !knownHostIds.has(item.host_id)
+      : item.host_id === hostId);
+    const networks = topology.networks.filter((item) => hostId === null
+      ? !item.host_id || !knownHostIds.has(item.host_id)
+      : item.host_id === hostId);
+    if (containers.length === 0 && networks.length === 0) continue;
+
+    const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id)]);
+    layoutMembershipSingle(cy, { containers, networks }, memberships, groups);
+
+    const bandNodes = cy.nodes().filter((node) => nodeIds.has(node.data('rawId')));
+    const bounds = bandNodes.boundingBox({ includeLabels: false });
+    bandNodes.shift({ x: 0, y: nextTop - bounds.y1 });
+    nextTop += bounds.h + 180;
+  }
+}
+
+function layoutMembershipSingle(
+  cy: cytoscape.Core,
+  topology: Pick<Topology, 'containers' | 'networks'>,
   memberships: Map<string, Set<string>>,
   groups: Map<string, ContainerGroup>,
 ): void {
