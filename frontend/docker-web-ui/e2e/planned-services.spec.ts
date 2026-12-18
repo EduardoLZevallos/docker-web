@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './support/test';
 import { readGraphSnapshot } from './support/ui';
 
 const lowId = '1'.repeat(64);

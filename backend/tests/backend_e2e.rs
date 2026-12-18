@@ -758,6 +758,60 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
             "services:\n  db: {image: alpine}\n  web: {image: alpine, depends_on: {db: {condition: service_unknown}}}\n",
             &[],
         );
+    let overrides = overrides
+        .additional_compose_source(
+            "include-project",
+            "include: [common.yaml]\nservices: {}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "root-merge-project",
+            "<<: {services: {base: {image: alpine}}}\n",
+            &[],
+        )
+        .additional_compose_source("missing-services-project", "name: no-services\n", &[])
+        .additional_compose_source("services-type-project", "services: []\n", &[])
+        .additional_compose_source(
+            "service-name-project",
+            "services:\n  'bad/name': {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source("service-type-project", "services:\n  worker: null\n", &[])
+        .additional_compose_source(
+            "extends-project",
+            "services:\n  worker:\n    extends: base\n",
+            &[],
+        )
+        .additional_compose_source(
+            "service-merge-project",
+            "services:\n  worker:\n    <<: {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profiles-type-project",
+            "services:\n  worker:\n    profiles: debug\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profile-interpolation-project",
+            "services:\n  worker:\n    profiles: ['${DEBUG}']\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profile-name-project",
+            "services:\n  worker:\n    profiles: ['.debug']\n",
+            &[],
+        )
+        .additional_compose_source(
+            "service-interpolation-project",
+            "services:\n  '${SERVICE}': {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "broken-project",
+            "services:\n  still-broken: {image: alpine}\n",
+            &[],
+        );
     E2eHarness::run_with_overrides(overrides, |h| {
         Box::pin(async move {
             // GIVEN an invalid explicit Compose file and a real container in the private daemon
@@ -836,6 +890,37 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
                                 .contains("duplicate")
                     })
             );
+            for (project, reason) in [
+                ("include-project", "include"),
+                ("root-merge-project", "merge"),
+                ("missing-services-project", "services mapping"),
+                ("services-type-project", "services mapping"),
+                ("service-name-project", "identifier"),
+                ("service-type-project", "expected a mapping"),
+                ("extends-project", "extends"),
+                ("service-merge-project", "merge keys"),
+                ("profiles-type-project", "invalid profiles"),
+                ("profile-interpolation-project", "interpolation"),
+                ("profile-name-project", "profile identifier"),
+                ("service-interpolation-project", "interpolation"),
+                ("broken-project", "duplicate Compose source project"),
+            ] {
+                assert!(
+                    body["compose_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|diagnostic| {
+                            diagnostic["project"] == project
+                                && diagnostic["error"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .contains(reason)
+                        }),
+                    "expected diagnostic for {project} containing {reason}: {}",
+                    body["compose_diagnostics"]
+                );
+            }
         })
     })
     .await;
