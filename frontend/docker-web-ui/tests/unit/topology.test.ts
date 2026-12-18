@@ -54,7 +54,15 @@ function network(id: string, name: string, hostId?: string): Network {
 }
 
 function topology(containers: Container[], networks: Network[], edges: Topology['edges'] = []): Topology {
-  return { containers, networks, edges, timestamp: '2026-12-13T00:00:00Z' };
+  return {
+    containers,
+    networks,
+    edges,
+    planned_services: [],
+    compose_diagnostics: [],
+    hosts: [],
+    timestamp: '2026-12-13T00:00:00Z',
+  };
 }
 
 test('getContainerNetworkAttachments_resolves_duplicate_names_on_the_container_host', () => {
