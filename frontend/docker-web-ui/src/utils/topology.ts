@@ -99,7 +99,7 @@ function composeDependencyEdges(
 ): Topology['edges'] {
   const representatives = new Map<string, string>();
   for (const container of containers) {
-    if (!container.compose_project || !container.compose_service) continue;
+    if (container.compose_oneoff || !container.compose_project || !container.compose_service) continue;
     const key = JSON.stringify([
       container.host_id ?? 'local',
       container.compose_project,
@@ -498,6 +498,7 @@ export function composeServiceInstances(
 ): Container[] {
   return containers
     .filter((container) =>
+      !container.compose_oneoff &&
       container.compose_project === project &&
       container.compose_service === service &&
       (hostId === undefined || (container.host_id ?? 'local') === (hostId ?? 'local')),

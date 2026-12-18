@@ -1,6 +1,7 @@
-import { expect, test, type Page } from '@playwright/test';
-import { readGraphSnapshot } from '../../e2e/support/ui';
-import type { Topology } from '../../src/types';
+import type { Page } from '@playwright/test';
+import { expect, test } from './support/test';
+import { readGraphSnapshot } from './support/ui';
+import type { Topology } from '../src/types';
 
 const alphaWeb = '1'.repeat(64);
 const alphaDb = '2'.repeat(64);
@@ -14,6 +15,7 @@ function serviceContainer(
   service: string,
   hostId: string,
   publishedPort: number | null = null,
+  oneOff = false,
 ): Topology['containers'][number] {
   return {
     id,
@@ -22,7 +24,7 @@ function serviceContainer(
     image: 'alpine:3.20',
     compose_project: 'shared-project',
     compose_service: service,
-    compose_oneoff: false,
+    compose_oneoff: oneOff,
     status: 'Up 1 minute',
     state: 'running',
     created: 1_700_000_000,
@@ -40,6 +42,7 @@ const topology: Topology = {
   containers: [
     serviceContainer(alphaWeb, 'web', 'alpha'),
     serviceContainer(alphaDb, 'db', 'alpha'),
+    serviceContainer('0'.repeat(64), 'web', 'beta', null, true),
     serviceContainer(betaWebLow, 'web', 'beta'),
     serviceContainer(betaDbLow, 'db', 'beta'),
     serviceContainer(betaWebVisible, 'web', 'beta', 18080),
@@ -100,6 +103,8 @@ test('compose_dependency_uses_host_scoped_visible_replicas_and_details', async (
   await expect(page.getByTestId('details-compose-dependencies')).toContainText('/compose/beta.yaml');
   await expect(page.getByTestId('details-compose-dependencies')).toContainText('service_healthy');
   await expect(page.getByTestId('details-compose-dependencies')).not.toContainText('/compose/alpha.yaml');
+  await expect(page.getByTestId('details-panel')).toContainText(betaWebLow);
+  await expect(page.getByTestId('details-panel')).not.toContainText('0'.repeat(64));
 
   // WHEN filters hide each host's lowest-ID replicas but retain only Beta's later replicas
   await page.getByTestId('published-filter').check();
