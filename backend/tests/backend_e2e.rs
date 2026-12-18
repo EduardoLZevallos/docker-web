@@ -479,10 +479,16 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                         && service["profile_state"] == "inactive")
             );
             assert!(planned.iter().any(|service| service["service"] == "oneoff"));
+            assert!(planned.iter().any(|service| {
+                service["project"] == "second-project" && service["service"] == "running"
+            }));
             assert!(
-                !planned.iter().any(|service| service["service"] == "stopped"
-                    || service["service"] == "replica"
-                    || service["service"] == "running")
+                !planned
+                    .iter()
+                    .any(|service| service["project"] == "planned-project"
+                        && (service["service"] == "stopped"
+                            || service["service"] == "replica"
+                            || service["service"] == "running"))
             );
             for id in [&stopped.id, &replica_a.id, &replica_b.id] {
                 assert!(
@@ -551,6 +557,14 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                     .iter()
                     .any(|service| service["project"] == "second-project"
                         && service["service"] == "pending")
+            );
+            assert!(
+                after["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| service["project"] == "second-project"
+                        && service["service"] == "running")
             );
             assert!(
                 after["containers"]
@@ -733,6 +747,16 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
             "duplicate-project",
             "services:\n  same: {image: alpine}\n  same: {image: nginx}\n",
             &[],
+        )
+        .additional_compose_source(
+            "missing-dependency",
+            "services:\n  web: {image: alpine, depends_on: [absent]}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "invalid-condition",
+            "services:\n  db: {image: alpine}\n  web: {image: alpine, depends_on: {db: {condition: service_unknown}}}\n",
+            &[],
         );
     E2eHarness::run_with_overrides(overrides, |h| {
         Box::pin(async move {
@@ -789,6 +813,16 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
                                 .contains("anchors or aliases")
                     })
             );
+            for project in ["missing-dependency", "invalid-condition"] {
+                assert!(
+                    body["compose_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|diagnostic| diagnostic["project"] == project),
+                    "expected diagnostic for {project}: {body}"
+                );
+            }
             assert!(
                 body["compose_diagnostics"]
                     .as_array()
