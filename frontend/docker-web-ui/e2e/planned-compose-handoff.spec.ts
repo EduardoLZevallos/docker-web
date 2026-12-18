@@ -1,5 +1,5 @@
-import { expect, test, type Page } from '@playwright/test';
-import type { Topology } from '../../src/types';
+import { expect, test, type Page } from './support/test';
+import type { Topology } from '../src/types';
 
 const plannedId = JSON.stringify(['beta', 'shared-project', 'web']);
 
