@@ -13,6 +13,11 @@ use crate::auth::{self, Sessions};
 use crate::config::Config;
 use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent};
 
+fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
+    let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+    web::Bytes::from(format!("event: invalidate\ndata: {data}\n\n"))
+}
+
 /// Stream sanitized invalidations; clients must reconcile from `/topology`.
 pub async fn topology_events(
     request: HttpRequest,
@@ -61,12 +66,8 @@ pub async fn topology_events(
                     resource_id: None,
                     reconcile: true,
                 };
-                let frame = format!(
-                    "event: invalidate\ndata: {}\n\n",
-                    serde_json::to_string(&event).unwrap_or_else(|_| "{}".into())
-                );
                 return Some((
-                    Ok::<_, actix_web::Error>(web::Bytes::from(frame)),
+                    Ok::<_, actix_web::Error>(invalidation_frame(&event)),
                     (
                         receiver,
                         request,
@@ -89,15 +90,12 @@ pub async fn topology_events(
                     message = receiver.recv() => match message {
                         Ok(event) => {
                             if authenticated && !auth::session_valid(&request, &sessions) { return None; }
-                            let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned());
-                            let frame = format!("event: invalidate\ndata: {data}\n\n");
-                        return Some((Ok(web::Bytes::from(frame)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             if authenticated && !auth::session_valid(&request, &sessions) { return None; }
                             let event = TopologyEvent { engine_id: engine_id.clone(), kind: "reconcile", resource_id: None, reconcile: true };
-                            let frame = format!("event: invalidate\ndata: {}\n\n", serde_json::to_string(&event).unwrap_or_else(|_| "{}".into()));
-                        return Some((Ok(web::Bytes::from(frame)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
                         }
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }

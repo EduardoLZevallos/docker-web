@@ -87,6 +87,7 @@ function App() {
   const timerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
+  const trailingInvalidationRef = useRef(false);
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
@@ -95,6 +96,7 @@ function App() {
   const invalidateSession = useCallback(() => {
     authStatusRequestRef.current += 1;
     authenticatedRef.current = false;
+    trailingInvalidationRef.current = false;
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
     timerRef.current = null;
@@ -195,8 +197,27 @@ function App() {
           void runRefreshCycle();
         }, nextInterval * 1000);
       }
+
+      if (trailingInvalidationRef.current) {
+        trailingInvalidationRef.current = false;
+        if (mountedRef.current && authenticatedRef.current && !controller.signal.aborted) {
+          if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => {
+            timerRef.current = null;
+            void runRefreshCycle();
+          }, 0);
+        }
+      }
     }
   }, [invalidateSession]);
+
+  const refreshAfterInvalidation = useCallback(() => {
+    if (refreshInFlightRef.current) {
+      trailingInvalidationRef.current = true;
+      return;
+    }
+    void runRefreshCycle();
+  }, [runRefreshCycle]);
 
   const checkAuthStatus = useCallback(async () => {
     const request = ++authStatusRequestRef.current;
@@ -239,6 +260,7 @@ function App() {
 
     return () => {
       mountedRef.current = false;
+      trailingInvalidationRef.current = false;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -255,8 +277,8 @@ function App() {
 
   useEffect(() => {
     if (!authStatus?.authenticated) return;
-    return openTopologyEventStream(() => { void runRefreshCycle(); });
-  }, [authStatus?.authenticated, runRefreshCycle]);
+    return openTopologyEventStream(refreshAfterInvalidation);
+  }, [authStatus?.authenticated, refreshAfterInvalidation]);
 
   useEffect(() => {
     if (hostId && topology && !topology.hosts.some((host) => host.id === hostId)) {

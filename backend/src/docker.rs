@@ -246,10 +246,7 @@ impl DockerClient {
     }
 
     /// Watch each configured Engine using its existing Bollard connection.
-    pub fn start_event_watcher_with_shutdown(
-        &self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) {
+    pub fn start_event_watcher_with_shutdown(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         let scoped = self.engines.len() > 1;
         for engine in self.engines.clone() {
             let events = self.events.clone();
@@ -308,7 +305,6 @@ impl DockerClient {
                 }
             });
         }
-        let _ = &mut shutdown;
     }
 
     fn connect_endpoint(
