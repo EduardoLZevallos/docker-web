@@ -237,6 +237,8 @@ export function filterTopology(
   );
   const normalizedQuery = query.toLowerCase();
   const directNetworkIds = new Set<string>();
+  const directVolumeIds = new Set<string>();
+  const eligibleContainerIds = new Set(eligibleContainers.map((container) => container.id));
   if (normalizedQuery) {
     for (const network of topology.networks) {
       if (!network.name.toLowerCase().includes(normalizedQuery)) continue;
@@ -249,6 +251,14 @@ export function filterTopology(
         directNetworkIds.add(network.id);
         networkMatchReasons[network.id] = [`Network name: ${network.name}`];
       }
+    }
+    for (const volume of topology.volumes) {
+      if (!volume.name.toLowerCase().includes(normalizedQuery)) continue;
+      const unrestricted = !networkId && !projectName && !publishedOnly;
+      const mountedToEligibleContainer = topology.edges.some((edge) =>
+        edge.kind === 'mount' && edge.target === volume.id && eligibleContainerIds.has(edge.source),
+      );
+      if (unrestricted || mountedToEligibleContainer) directVolumeIds.add(volume.id);
     }
   }
 
@@ -274,8 +284,12 @@ export function filterTopology(
       containerMatchBindings[container.id] = matchingBindings;
       if (matchingBindings.length > 0) reasons.push(`Host port ${numericPort}`);
       const attachedToDirectNetwork = [...directNetworkIds].some((id) => containerIsMemberOfNetwork(topology, container.id, id));
+      const mountedToDirectVolume = topology.edges.some((edge) =>
+        edge.kind === 'mount' && edge.source === container.id && directVolumeIds.has(edge.target),
+      );
+      if (mountedToDirectVolume) reasons.push('Mounted volume');
       containerMatchReasons[container.id] = reasons;
-      if (reasons.length === 0 && !attachedToDirectNetwork) return false;
+      if (reasons.length === 0 && !attachedToDirectNetwork && !mountedToDirectVolume) return false;
     }
     return true;
   });
@@ -293,7 +307,7 @@ export function filterTopology(
   const networks = topology.networks.filter((network) => connectedNetworkIds.has(network.id));
   const connectedVolumeIds = new Set(topology.edges.filter((edge) => edge.kind === 'mount' && matchedContainerIds.has(edge.source)).map((edge) => edge.target));
   const attachedVolumeIds = new Set(topology.edges.filter((edge) => edge.kind === 'mount').map((edge) => edge.target));
-  const volumes = topology.volumes.filter((volume) => connectedVolumeIds.has(volume.id) || (!networkId && !projectName && !publishedOnly && profileStateFilter === 'all' && (!normalizedQuery || volume.name.toLowerCase().includes(normalizedQuery)) && !attachedVolumeIds.has(volume.id)));
+  const volumes = topology.volumes.filter((volume) => connectedVolumeIds.has(volume.id) || directVolumeIds.has(volume.id) || (!networkId && !projectName && !publishedOnly && profileStateFilter === 'all' && !normalizedQuery && !attachedVolumeIds.has(volume.id)));
   const visibleNetworkIds = new Set(networks.map((network) => network.id));
   const visibleVolumeIds = new Set(volumes.map((volume) => volume.id));
   const edges = [

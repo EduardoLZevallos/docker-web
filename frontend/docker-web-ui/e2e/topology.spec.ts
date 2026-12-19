@@ -725,4 +725,8 @@ test('named_volume_shared_across_containers_and_stopped_mounts_remain_visible', 
   await page.getByTestId(`node-select-volume-${volume}`).click();
   await expect(page.getByTestId('details-panel')).toContainText('/backup');
   await expect(page.getByTestId('details-panel')).toContainText('/saved');
+  await page.getByTestId('search-input').fill(volume);
+  await expect(page.getByTestId(`node-select-volume-${volume}`)).toBeVisible();
+  await expect(page.getByTestId('details-panel')).toContainText('/backup');
+  await expect(page.getByTestId('topology-list-containers')).toContainText('volume-reader');
 });

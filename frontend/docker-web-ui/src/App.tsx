@@ -367,7 +367,7 @@ function App() {
         : selection.kind === 'planned-service'
           ? Boolean(topology?.planned_services.some((service) => service.id === selection.id)) || Boolean(topology?.containers.some((container) => container.compose_project === selection.project && container.compose_service === selection.service))
           : selection.kind === 'volume'
-            ? Boolean(display.topology.volumes.some((volume) => volume.id === selection.id))
+            ? Boolean(topology?.volumes.some((volume) => volume.id === selection.id))
             : Boolean(topology?.networks.some((network) => network.id === selection.id))
       : false;
 
