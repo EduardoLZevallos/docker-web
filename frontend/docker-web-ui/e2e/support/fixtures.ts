@@ -1,11 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { E2EEnvironment } from './env';
-import {
-  dockerLines,
-  innerDocker,
-  innerDockerJson,
-  sleep,
-} from './docker';
+import { dockerLines, innerDocker, innerDockerJson, sleep } from './docker';
 
 export const E2E_IMAGE = 'alpine:3.20';
 export const CASE_LABEL = 'com.docker-web.e2e.case';
@@ -457,9 +452,7 @@ export function filterExpectedTopology(
   };
 }
 
-export function inspectDockerTopology(
-  env: E2EEnvironment,
-): ExpectedTopology {
+export function inspectDockerTopology(env: E2EEnvironment): ExpectedTopology {
   const containerIds = dockerLines(env, ['ps', '--all', '--quiet', '--no-trunc']);
   const networkIds = dockerLines(env, ['network', 'ls', '--quiet']);
 

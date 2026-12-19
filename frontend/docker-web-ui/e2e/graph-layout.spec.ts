@@ -117,8 +117,9 @@ test('membership_edge_with_an_intervening_container_clears_its_body', async ({ p
 test('namespace_edge_when_an_unrelated_node_is_dragged_across_it_detours_and_returns', async ({ page, docker }) => {
   // GIVEN an isolated Docker namespace-sharing pair and an unrelated container.
   const peer = await docker.createContainer('namespace-drag-peer', { publishPort: 80 });
+  const shortParentId = docker.inspectContainer(peer.id).Id.slice(0, 12);
   const companion = await docker.createContainer('namespace-drag-companion', {
-    networks: [`container:${peer.id.slice(0, 12)}`],
+    networks: [`container:${shortParentId}`],
   });
   const blocker = await docker.createContainer('namespace-drag-blocker', { start: false });
   await page.setViewportSize({ width: 1440, height: 1280 });
@@ -152,9 +153,11 @@ test('namespace_edge_when_an_unrelated_node_is_dragged_across_it_detours_and_ret
   const x = canvasBox.width / 2;
   const y = canvasBox.height * 0.65;
   const outside = { x: canvasBox.width * 0.72, y: canvasBox.height * 0.25 };
+  const peerStartsOnLeft = graphNode(initial, peer.id).renderedPosition.x
+    <= graphNode(initial, companion.id).renderedPosition.x;
   await drag(blocker.id, outside);
-  await drag(peer.id, { x: canvasBox.width * 0.18, y });
-  await drag(companion.id, { x: canvasBox.width * 0.82, y });
+  await drag(peer.id, { x: canvasBox.width * (peerStartsOnLeft ? 0.18 : 0.82), y });
+  await drag(companion.id, { x: canvasBox.width * (peerStartsOnLeft ? 0.82 : 0.18), y });
   const ready = await readGraphSnapshot(page);
   if (!ready) throw new Error('graph snapshot unavailable after positioning the nodes');
   const direct = namespaceEdge(ready);
@@ -269,6 +272,7 @@ test('packs_dense_real_membership_filters_and_preserves_panned_view_on_poll', as
   docker,
 }, testInfo) => {
   // GIVEN an isolated Docker daemon with baseline networks, fixture networks, attached and unattached containers.
+  const baselineNetworkCount = docker.expectedTopology().networks.length;
   const networks: FixtureNetwork[] = [];
   for (let index = 0; index < 9; index += 1) {
     networks.push(await docker.createNetwork(`layout-net-${index}`));
@@ -300,7 +304,7 @@ test('packs_dense_real_membership_filters_and_preserves_panned_view_on_poll', as
       .map((edge) => edge.networkId),
   );
   expect(expected.containers).toHaveLength(35);
-  expect(expected.networks).toHaveLength(12);
+  expect(expected.networks).toHaveLength(baselineNetworkCount + networks.length);
   expect(expected.edges).toHaveLength(27);
   expect(publishedIds).toHaveLength(6);
   expect(publishedNetworks.size).toBe(5);

@@ -23,7 +23,7 @@ const topology = {
           network_id: ids.network,
           ipv4_address: "10.0.0.2",
           ipv6_address: null,
-          ip_address: null,
+          ip_address: "10.0.0.2",
           mac_address: null,
         },
       },
@@ -46,7 +46,10 @@ const topology = {
       driver: "bridge",
       scope: "local",
       subnet: "10.0.0.0/24",
-      ipam_configs: null,
+      ipam_configs: [
+        { subnet: "2001:db8::/64", gateway: null },
+        { subnet: "10.0.0.0/24", gateway: null },
+      ],
       internal: false,
       containers: [],
     },
@@ -99,6 +102,8 @@ test("topology_table_reuses_filtered_inventory_and_keeps_bindings_intact", async
   await portSort.click();
   await expect(containers.getByRole("row").last()).toContainText("alpha");
   await expect(page.getByText("0.0.0.0:10000 → 80/tcp")).toBeVisible();
+  await expect(page.getByText("web: 10.0.0.2", { exact: true })).toHaveCount(1);
+  await expect(page.getByText("10.0.0.0/24, 2001:db8::/64")).toBeVisible();
   await expect(
     page.getByText("Docker engine (address unknown):9000 → 81/tcp"),
   ).toBeVisible();

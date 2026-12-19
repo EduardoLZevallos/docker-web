@@ -9,6 +9,8 @@ import {
   getContainerNetworkAttachments,
   getNetworkIpamConfigs,
   getNetworkMembersWithAttachments,
+  composeServiceInstances,
+  composeProjectKey,
   isCurrentBindingState,
   isInactiveState,
   textOrDash,
@@ -35,55 +37,81 @@ function configuredNamespaceParent(
   return { reference, parent };
 }
 
-function composeDependencies(topology: Topology, project?: string | null, service?: string | null) {
+function composeDependencies(topology: Topology, hostId?: string | null, project?: string | null, service?: string | null) {
   if (!project || !service) return [];
   return topology.compose_dependencies.filter((dependency) =>
-    dependency.project === project && dependency.source_service === service,
-  ).map((dependency) => ({ service: dependency.target_service, condition: dependency.condition ?? null, source: dependency.source }))
-    .sort((left, right) => left.service.localeCompare(right.service));
+    (dependency.host_id ?? 'local') === (hostId ?? 'local') && dependency.project === project && dependency.source_service === service,
+  ).sort((left, right) => left.target_service.localeCompare(right.target_service));
+}
+
+function ComposeDependencyDetails({
+  dependencies,
+  title,
+}: {
+  dependencies: ReturnType<typeof composeDependencies>;
+  title: string;
+}) {
+  if (dependencies.length === 0) return null;
+  return <div className="details-grid-wide">
+    <dt>{title}</dt>
+    <dd data-testid="details-compose-dependencies">
+      <ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.target_service}:${dependency.condition ?? ''}`}>
+        <strong>{dependency.target_service}</strong>
+        <span>{dependency.condition ?? 'condition unspecified'}</span>
+        <span className="mono">{dependency.source}</span>
+      </li>)}</ul>
+    </dd>
+  </div>;
 }
 
 interface DetailsPanelProps {
   topology: Topology | null;
-  visibleContainerIds: Set<string>;
+  visibleContainers: Topology['containers'];
   selection: NodeSelection | null;
-  projectName: string | null;
+  projectKey: string | null;
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, visibleContainerIds, selection, projectName, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, visibleContainers, selection, projectKey, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'planned-service') {
-    const service = topology.planned_services.find((candidate) => candidate.id === selection.id);
-    const instances = topology.containers.filter((container) =>
-      container.compose_project === selection.project && container.compose_service === selection.service,
-    ).sort((left, right) => left.id.localeCompare(right.id));
-    const visibleInstance = instances.find((container) => visibleContainerIds.has(container.id));
-    const representative = visibleInstance ?? instances[0];
-    const dependencies = composeDependencies(topology, service?.project ?? selection.project, service?.service ?? selection.service);
-    return <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel">
-      <p className="details-kind">{instances.length ? 'Compose service instance' : 'Planned Compose service'}</p>
-      <h2 id="details-heading">{service?.service ?? selection.service ?? 'Service no longer present'}</h2>
-      {(service || instances.length > 0) && <dl className="details-grid"><div><dt>Project</dt><dd>{service?.project ?? selection.project}</dd></div>
-        {service && <><div><dt>Profile state</dt><dd>{service.profile_state}</dd></div>
-          <div><dt>Profiles</dt><dd>{service.profiles.join(', ') || 'Default'}</dd></div>
-          <div><dt>Compose source</dt><dd className="mono">{service.source}</dd></div></>}
-        {instances.length > 0 && representative ? <><div><dt>Selected container</dt><dd className="mono">{representative.id}</dd></div>
-          <div><dt>Docker state</dt><dd>{representative.state ?? representative.status}</dd></div>
-          <div><dt>Replicas</dt><dd>{instances.length}</dd></div></>
-          : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}
-        {dependencies.length > 0 && <div className="details-grid-wide"><dt>Depends on</dt><dd data-testid="details-compose-dependencies">
-          <ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.service}:${dependency.condition ?? ''}`}>
-            <strong>{dependency.service}</strong>
-            <span>{dependency.condition ?? 'condition unspecified'}</span>
-            <span className="mono">{dependency.source}</span>
-          </li>)}</ul>
-        </dd></div>}</dl>}
-      {instances.length > 0 && !visibleInstance && <p role="status" data-testid="planned-selection-filtered">
-        The deterministic representative is hidden by current filters. The logical service selection is retained.
-      </p>}
-    </section>;
+    const service = topology.planned_services.find((item) => item.id === selection.id);
+    const project = selection.project ?? service?.project ?? '';
+    const serviceName = selection.service ?? service?.service ?? '';
+    const hostId = selection.hostId ?? service?.host_id ?? 'local';
+    const instances = composeServiceInstances(topology.containers, project, serviceName, hostId);
+    const visibleInstances = composeServiceInstances(visibleContainers, project, serviceName, hostId);
+    const dependencies = composeDependencies(topology, hostId, project, serviceName);
+    const representative = visibleInstances[0] ?? instances[0];
+    const host = topology.hosts.find((item) => item.id === hostId);
+    return (
+      <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel">
+        <p className="details-kind">{instances.length ? 'Compose service instance' : 'Planned Compose service'}</p>
+        <h2 id="details-heading">{service?.service ?? (serviceName || 'Service no longer present')}</h2>
+        {(service || instances.length > 0) && <dl className="details-grid">
+          <div><dt>Engine</dt><dd>{host?.name ?? hostId}</dd></div>
+          <div><dt>Project</dt><dd>{service?.project ?? project}</dd></div>
+          {service && <>
+            <div><dt>Profile state</dt><dd>{service.profile_state}</dd></div>
+            <div><dt>Profiles</dt><dd>{service.profiles.join(', ') || 'Default'}</dd></div>
+            <div><dt>Compose source</dt><dd className="mono">{service.source}</dd></div>
+          </>}
+          {instances.length > 0 && representative ? <>
+            <div><dt>Selected container</dt><dd className="mono">{representative.id}</dd></div>
+            <div><dt>Docker state</dt><dd>{representative.state ?? representative.status}</dd></div>
+            <div><dt>Replicas</dt><dd>{instances.length}</dd></div>
+          </> : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}
+          <ComposeDependencyDetails dependencies={dependencies} title="Depends on" />
+        </dl>}
+        {instances.length > 0 && visibleInstances.length === 0 && <p role="status" data-testid="planned-selection-filtered">
+          The service’s containers are hidden by current filters. The logical service selection is retained.
+        </p>}
+        {!service && topology.compose_diagnostics.some((diagnostic) =>
+          diagnostic.host_id === hostId && diagnostic.project === project,
+        ) && <p role="status">The Compose source is currently unavailable; this selection is retained.</p>}
+      </section>
+    );
   }
 
   if (selection.kind === 'container') {
@@ -107,6 +135,7 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
     }
 
     const attachments = getContainerNetworkAttachments(topology, container);
+    const engine = topology.hosts.find((host) => host.id === container.host_id);
     const namespaceParent = configuredNamespaceParent(
       topology,
       container.id,
@@ -115,7 +144,12 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
     const currentBindings = currentPublishedBindings(container);
     const activeRuntime = isCurrentBindingState(container.state);
     const inactive = isInactiveState(container.state);
-    const dependencies = composeDependencies(topology, container.compose_project, container.compose_service);
+    const dependencies = composeDependencies(
+      topology,
+      container.host_id,
+      container.compose_project,
+      container.compose_service,
+    );
     const createdDate = new Date(container.created * 1000);
     const createdIso = Number.isNaN(createdDate.getTime())
       ? undefined
@@ -145,6 +179,13 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
             <dt>Compose service</dt>
             <dd data-testid="details-container-compose-service">{textOrDash(container.compose_service)}</dd>
           </div>
+          <ComposeDependencyDetails dependencies={dependencies} title="Compose dependencies" />
+          {container.host_id && (
+            <div>
+              <dt>Docker host</dt>
+              <dd data-testid="details-container-host">{engine?.name ?? container.host_id}</dd>
+            </div>
+          )}
           <div>
             <dt>Full container ID</dt>
             <dd className="mono" data-testid="details-container-id">
@@ -310,14 +351,6 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
               )}
             </dd>
           </div>
-          {dependencies.length > 0 && <div className="details-grid-wide">
-            <dt>Compose dependencies</dt>
-            <dd data-testid="details-compose-dependencies"><ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.service}:${dependency.condition ?? ''}`}>
-              <strong>{dependency.service}</strong>
-              <span>{dependency.condition ?? 'condition unspecified'}</span>
-              <span className="mono">{dependency.source}</span>
-            </li>)}</ul></dd>
-          </div>}
           <div className="details-grid-wide">
             <p className="details-note" data-testid="details-container-membership-note">
               Membership edges show Docker network attachment. A namespace edge
@@ -335,7 +368,8 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
     const volume = topology.volumes.find((candidate) => candidate.id === selection.id);
     if (!volume) return <section className="details-panel" data-testid="details-panel"><h2 id="details-heading">Details</h2><p className="details-empty" data-testid="details-empty">The selected volume is no longer present.</p></section>;
     const mounts = topology.edges.filter((edge) => edge.kind === 'mount' && edge.target === volume.id);
-    return <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel"><p className="details-kind">Named volume</p><h2 id="details-heading">{volume.name}</h2><dl className="details-grid"><div><dt>Driver</dt><dd>{volume.driver}</dd></div><div><dt>Scope</dt><dd>{volume.scope ?? '—'}</dd></div><div className="details-grid-wide"><dt>Container mounts</dt><dd>{mounts.length === 0 ? 'Not mounted by a listed container' : <ul className="compact-list">{mounts.map((edge) => { const container = topology.containers.find((candidate) => candidate.id === edge.source); const running = container?.state === 'running' || container?.state === 'paused'; return <li key={`${edge.source}:${edge.destination}`}><span>{container?.name ?? edge.source}</span> · <span className="mono">{edge.destination ?? '—'}</span> · {edge.read_only === true ? 'Read-only' : edge.read_only === false ? 'Read-write' : 'Access unknown'} · {running ? 'Current, inferred from state' : 'Configured'}</li>; })}</ul>}</dd></div></dl></section>;
+    const host = topology.hosts.find((candidate) => candidate.id === volume.host_id);
+    return <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel"><p className="details-kind">Named volume</p><h2 id="details-heading">{volume.name}</h2><dl className="details-grid"><div><dt>Host</dt><dd data-testid="details-volume-host">{host?.name ?? volume.host_id ?? 'Local Docker Engine'}</dd></div><div><dt>Driver</dt><dd>{volume.driver}</dd></div><div><dt>Scope</dt><dd>{volume.scope ?? '—'}</dd></div><div className="details-grid-wide"><dt>Container mounts</dt><dd>{mounts.length === 0 ? 'Not mounted by a listed container' : <ul className="compact-list">{mounts.map((edge) => { const container = topology.containers.find((candidate) => candidate.id === edge.source); const running = container?.state === 'running' || container?.state === 'paused'; return <li key={`${edge.source}:${edge.destination}`}><span>{container?.name ?? edge.source}</span> · <span className="mono">{edge.destination ?? '—'}</span> · {edge.read_only === true ? 'Read-only' : edge.read_only === false ? 'Read-write' : 'Access unknown'} · {running ? 'Current, inferred from state' : 'Configured'}</li>; })}</ul>}</dd></div></dl></section>;
   }
 
   const network = topology.networks.find(
@@ -358,9 +392,10 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
   }
 
   const allMembers = getNetworkMembersWithAttachments(topology, network.id);
-  const members = projectName
-    ? allMembers.filter(({ container }) => container.compose_project === projectName)
+  const members = projectKey
+    ? allMembers.filter(({ container }) => composeProjectKey(container.host_id, container.compose_project ?? '') === projectKey)
     : allMembers;
+  const networkEngine = topology.hosts.find((host) => host.id === network.host_id);
   const ipamConfigs = getNetworkIpamConfigs(network);
   const overlapFindings = analyzeSubnetOverlaps(topology).findings.filter(
     (finding) =>
@@ -388,6 +423,12 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
         </div>
       </div>
       <dl className="details-grid" data-testid="details-network">
+        {network.host_id && (
+          <div>
+            <dt>Docker host</dt>
+            <dd data-testid="details-network-host">{networkEngine?.name ?? network.host_id}</dd>
+          </div>
+        )}
         <div>
           <dt>Full network ID</dt>
           <dd className="mono" data-testid="details-network-id">
@@ -476,9 +517,7 @@ function DetailsPanel({ topology, visibleContainerIds, selection, projectName, o
           <dd data-testid="details-network-members">
             {members.length === 0 ? (
               <span data-testid="details-network-member-empty">
-                {projectName && allMembers.length > 0
-                  ? 'No members in the selected Compose project.'
-                  : 'No member connections in the supplied topology.'}
+                No member connections in the supplied topology.
               </span>
             ) : (
               <ul className="member-list">

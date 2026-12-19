@@ -63,15 +63,19 @@ authoritative snapshot.
 The watcher accepts only container, network, and volume events. It forwards lifecycle
 and attachment changes, container renames, network and volume removal, and
 `health_status` changes. Health invalidations include only a bounded Docker
-resource ID; actor attributes and other raw event payload are discarded. A
-fixed 200 ms debounce window batches up to 32 distinct invalidations, then
-requests a topology snapshot. Overflow emits an engine-wide reconciliation
-invalidation. Each browser stream gets an immediate reconciliation event and
-reconciles again after every stream reconnect. Docker stream handshake failures
-retry with exponential backoff capped at 30 seconds; the next successful
-handshake emits reconciliation. Browser EventSource uses native network retry
-and bounded retries for terminal HTTP failures. The one-second authenticated
-heartbeat closes revoked or expired sessions.
+resource ID; actor attributes and other raw event payload are discarded. Events
+use the configured engine ID, and resource IDs are host-scoped when multiple
+engines are configured. A fixed 200 ms debounce window batches up to 32 distinct
+invalidations, then requests a topology snapshot. Overflow emits an engine-wide
+reconciliation invalidation. Each browser stream gets an immediate
+reconciliation event and reconciles again after every stream reconnect. Docker
+event streams use the configured Bollard connection and retry after stream
+failures with exponential backoff capped at 30 seconds. Since Bollard exposes the
+event body but not response headers, the client timeout bounds response-header
+connection attempts; a quiet stream also triggers reconciliation after five
+seconds. Browser EventSource uses native network retry and bounded retries for
+terminal HTTP failures. The one-second authenticated heartbeat closes revoked or
+expired sessions.
 
 Periodic polling remains enabled using `discovery_interval` from `/api/config`
 (default 30 seconds, configured in `config/config.yaml`) and manual refresh is
@@ -272,6 +276,7 @@ as previously exposed. `ipam_configs` is the complete structured view.
   ],
   "compose_dependencies": [
     {
+      "host_id": "beta",
       "project": "storefront",
       "source": "/app/compose-inputs/storefront.yaml",
       "source_service": "backend",
@@ -337,20 +342,26 @@ the limits of list-only data clear.
 ### Configured Compose dependencies
 
 Each configured source produces logical service dependency records in
-`compose_dependencies`. A record carries the Compose project, source file,
-dependent `source_service`, prerequisite `target_service`, and optional
+`compose_dependencies`. A record carries the Docker Engine `host_id`, Compose
+project, source file, dependent `source_service`, prerequisite `target_service`, and optional
 `condition` (`service_started`, `service_healthy`, or
-`service_completed_successfully`). Both short list syntax and long mapping
-syntax are supported. Repeated short-form names are deduplicated. A source with
-an undefined dependency target is reported in `compose_diagnostics` and
-produces no partial services or dependencies. Only one Compose source may be
-configured per project; duplicate project sources produce a diagnostic.
+`service_completed_successfully`). Records are scoped by `(host_id, project,
+source_service, target_service)`. Older payloads may omit `host_id`; the UI
+interprets that as the legacy local engine. Both short list syntax and long mapping
+syntax are supported. Repeated short-form names are deduplicated. A dependency
+marked `required: false` may reference a service absent from the source and is
+omitted from the graph when no endpoint exists. An undefined required target
+is reported in `compose_diagnostics` and produces no partial services or
+dependencies. Only one Compose source may be configured per `(host_id,
+project)`; duplicate sources for the same engine and project produce a
+diagnostic.
 
 These records do not add physical entries to the API `edges` array. The UI
-projects one directed `compose_dependency` graph edge per logical pair, using
-the lowest full-ID visible replica for each endpoint, or the corresponding
-planned-service node when no visible replica exists. If an endpoint is absent
-from the visible topology, that pair has no rendered edge. This keeps configured
+projects one directed `compose_dependency` graph edge per logical pair on the
+same host. It uses the lowest full-ID visible replica for each endpoint, or
+the corresponding planned-service node when no visible replica exists. It
+never resolves a dependency through a matching service on another host. If an
+endpoint is absent from the visible topology, that pair has no rendered edge. This keeps configured
 ordering distinct from Docker network membership, namespace configuration,
 runtime health, and traffic. The UI shows conditions and source file in service
 and container details.

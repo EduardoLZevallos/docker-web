@@ -15,6 +15,22 @@ import {
 } from './support/ui';
 
 test.describe('network membership and published-binding filters', () => {
+  test('unmatched_search_hides_containers_on_populated_networks', async ({ page, docker }) => {
+    // GIVEN a populated network and one attached container
+    const network = await docker.createNetwork('search-populated');
+    const container = await docker.createContainer('search-visible-container', { networks: [network.name] });
+
+    // WHEN a search matches neither the container nor the network
+    await openApp(page);
+    await page.getByTestId('search-input').fill('no-such-topology-item');
+
+    // THEN connected network membership does not bypass the text search
+    await expect(page.getByTestId('container-list-empty')).toBeVisible();
+    await expect(page.getByTestId('network-list-empty')).toBeVisible();
+    await expect(listButton(page, 'container', container.id)).toHaveCount(0);
+    await expect(listButton(page, 'network', network.id)).toHaveCount(0);
+  });
+
   test('compose_project_filter_scopes_shared_network_and_keeps_unlabelled_containers_unfiltered', async ({ page, docker }) => {
     // GIVEN two Compose projects share one network, one project has a private network, and a plain container shares the public network
     const shared = await docker.createNetwork('project-shared');
@@ -30,7 +46,7 @@ test.describe('network membership and published-binding filters', () => {
 
     // WHEN project, network, text, and published-port filters are combined
     await openApp(page);
-    await page.getByTestId('project-filter').selectOption('project-one');
+    await page.getByTestId('project-filter').selectOption({ label: 'project-one' });
     await page.getByTestId('network-filter').selectOption(shared.id);
     await page.getByTestId('search-input').fill('project-two-private');
     await page.getByTestId('search-input').fill('project-shared');
