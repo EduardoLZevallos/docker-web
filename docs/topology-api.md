@@ -74,6 +74,8 @@ server logs.
   "id": "f0d5c0e37a8f4c8d9b7a6e5d4c3b2a10987654321fedcba09876543210abcdef",
   "name": "demo-web-1",
   "image": "nginx:1.27-alpine",
+  "compose_project": "demo",
+  "compose_service": "web",
   "status": "Up 3 minutes",
   "state": "running",
   "network_mode": "bridge",
@@ -97,6 +99,11 @@ server logs.
   }
 }
 ```
+
+`compose_project` and `compose_service` are additive nullable metadata derived
+from Docker labels `com.docker.compose.project` and
+`com.docker.compose.service`. Missing or blank labels are returned as `null`;
+non-Compose containers remain in inventory with both fields set to `null`.
 
 ### `state`
 

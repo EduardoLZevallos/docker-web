@@ -30,6 +30,11 @@ export interface ContainerNetworkAttachment {
   isMember: boolean;
 }
 
+/** Stable Compose project identity scoped to one Docker engine. */
+export function composeProjectKey(hostId: string | null | undefined, projectName: string): string {
+  return JSON.stringify([hostId ?? null, projectName]);
+}
+
 function resolveAttachmentNetwork(
   topology: Topology,
   container: Container,
@@ -179,6 +184,7 @@ export function filterTopology(
   options: {
     hostId?: string | null;
     networkId?: string | null;
+    projectKey?: string | null;
     publishedOnly?: boolean;
     pinnedNetworkId?: string | null;
   } = {},
@@ -186,6 +192,7 @@ export function filterTopology(
   const query = rawQuery.trim();
   const hostId = options.hostId ?? null;
   const networkId = options.networkId ?? null;
+  const projectKey = options.projectKey ?? null;
   const publishedOnly = options.publishedOnly ?? false;
   const pinnedNetworkId = options.pinnedNetworkId ?? null;
   const scopedTopology = hostId
@@ -203,12 +210,12 @@ export function filterTopology(
     : topology;
   const totalContainers = scopedTopology.containers.length;
   const totalNetworks = scopedTopology.networks.length;
-  const active = Boolean(query || hostId || networkId || publishedOnly);
+  const active = Boolean(query || hostId || networkId || projectKey || publishedOnly);
   const containerMatchReasons: Record<string, string[]> = {};
   const networkMatchReasons: Record<string, string[]> = {};
   const containerMatchBindings: Record<string, ContainerPort[]> = {};
 
-  if (!query && !networkId && !publishedOnly) {
+  if (!query && !networkId && !projectKey && !publishedOnly) {
     return {
       topology: scopedTopology,
       active,
@@ -228,6 +235,9 @@ export function filterTopology(
   }
 
   topology = scopedTopology;
+  const projectContainers = topology.containers.filter((container) =>
+    !projectKey || composeProjectKey(container.host_id, container.compose_project ?? '') === projectKey,
+  );
 
   const normalizedQuery = query.toLowerCase();
   const directNetworkIds = new Set<string>();
@@ -236,21 +246,24 @@ export function filterTopology(
       if (
         network.name.toLowerCase().includes(normalizedQuery) &&
         (!networkId || network.id === networkId) &&
-        (!publishedOnly || topology.containers.some((container) =>
-          containerIsMemberOfNetwork(topology, container.id, network.id) &&
-          hasCurrentPublishedBinding(container),
-        ))
+        ((!projectKey && !publishedOnly) ||
+          projectContainers.some((container) =>
+            containerIsMemberOfNetwork(topology, container.id, network.id) &&
+            (!publishedOnly || hasCurrentPublishedBinding(container)),
+          ))
       ) {
         directNetworkIds.add(network.id);
         networkMatchReasons[network.id] = [`Network name: ${network.name}`];
       }
     }
   }
-  const matchedContainers = topology.containers.filter((container) => {
+  const matchedContainers = projectContainers.filter((container) => {
     const reasons: string[] = [];
     if (normalizedQuery) {
       if (container.name.toLowerCase().includes(normalizedQuery)) reasons.push(`Name: ${container.name}`);
       if (container.status.toLowerCase().includes(normalizedQuery)) reasons.push(`Status: ${container.status}`);
+      if (container.compose_project?.toLowerCase().includes(normalizedQuery)) reasons.push(`Project: ${container.compose_project}`);
+      if (container.compose_service?.toLowerCase().includes(normalizedQuery)) reasons.push(`Service: ${container.compose_service}`);
       const attachments = getContainerNetworkAttachments(topology, container);
       for (const attachment of attachments) {
         const addresses = [attachment.endpoint.ipv4_address, attachment.endpoint.ipv6_address, attachment.endpoint.ip_address]
@@ -455,6 +468,8 @@ export function formatTimestamp(timestamp: string): string {
 export function sortContainers(containers: Container[]): Container[] {
   return [...containers].sort(
     (left, right) =>
+      (left.host_id ?? '').localeCompare(right.host_id ?? '') ||
+      (left.compose_project ?? '').localeCompare(right.compose_project ?? '') ||
       left.name.localeCompare(right.name) ||
       left.id.localeCompare(right.id),
   );

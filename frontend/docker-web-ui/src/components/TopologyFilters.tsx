@@ -6,11 +6,14 @@ interface TopologyFiltersProps {
   hosts: EngineStatus[];
   networks: Network[];
   hostId: string;
+  projects: { key: string; label: string }[];
+  projectKey: string;
   networkId: string;
   publishedOnly: boolean;
   publishedCount: number;
   query: string;
   onChangeHost: (hostId: string) => void;
+  onChangeProject: (projectKey: string) => void;
   onChangeNetwork: (networkId: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
   onReset: () => void;
@@ -20,11 +23,14 @@ function TopologyFilters({
   hosts,
   networks,
   hostId,
+  projects,
+  projectKey,
   networkId,
   publishedOnly,
   publishedCount,
   query,
   onChangeHost,
+  onChangeProject,
   onChangeNetwork,
   onChangePublishedOnly,
   onReset,
@@ -35,7 +41,7 @@ function TopologyFilters({
     const name = network.name.trim();
     if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
   }
-  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || publishedOnly);
+  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || projectKey || publishedOnly);
 
   return (
     <div
@@ -62,6 +68,16 @@ function TopologyFilters({
           </select>
         </label>
       )}
+
+      <label className="filter-field" htmlFor="project-filter">
+        <span className="filter-label">Compose project</span>
+        <span className="filter-control">
+          <select id="project-filter" className="filter-select" value={projectKey} onChange={(event) => onChangeProject(event.target.value)} data-testid="project-filter">
+            <option value="">All projects</option>
+            {projects.map((project) => <option key={project.key} value={project.key}>{project.label}</option>)}
+          </select>
+        </span>
+      </label>
 
       <label className="filter-field" htmlFor="network-filter">
         <span className="filter-label">Network membership</span>

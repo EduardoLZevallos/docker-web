@@ -7,6 +7,8 @@ import type {
   Topology,
 } from '../../src/types.ts';
 import {
+  composeProjectKey,
+  filterTopology,
   getContainerNetworkAttachments,
   getNetworkMembersWithAttachments,
 } from '../../src/utils/topology.ts';
@@ -83,6 +85,28 @@ test('getContainerNetworkAttachments_resolves_duplicate_names_on_the_container_h
     getNetworkMembersWithAttachments(graph, alphaNetwork.id).map(({ container: member }) => member.id),
     [alpha.id],
   );
+});
+
+test('filterTopology_project_identity_is_host_scoped_and_keeps_empty_network_search', () => {
+  // GIVEN same-named Compose projects on two engines and one empty network
+  const alpha = { ...container('alpha-web', 'alpha', 'shared', null), compose_project: 'store', compose_service: 'web' };
+  const beta = { ...container('beta-web', 'beta', 'shared', null), compose_project: 'store', compose_service: 'web' };
+  const alphaNetwork = network('alpha:shared', 'shared', 'alpha');
+  const betaNetwork = network('beta:shared', 'shared', 'beta');
+  const emptyNetwork = network('alpha:empty', 'empty', 'alpha');
+  const graph = topology([alpha, beta], [alphaNetwork, betaNetwork, emptyNetwork], [
+    { source: alpha.id, target: alphaNetwork.id, kind: 'membership' },
+    { source: beta.id, target: betaNetwork.id, kind: 'membership' },
+  ]);
+
+  // WHEN the project on alpha is selected and the empty network is searched without a project
+  const selectedProject = filterTopology(graph, '', { projectKey: composeProjectKey('alpha', 'store') });
+  const emptyNetworkSearch = filterTopology(graph, 'empty');
+
+  // THEN containers and networks stay engine-scoped while ordinary empty-network search remains available
+  assert.deepEqual(selectedProject.topology.containers.map(({ id }) => id), [alpha.id]);
+  assert.deepEqual(selectedProject.topology.networks.map(({ id }) => id), [alphaNetwork.id]);
+  assert.equal(emptyNetworkSearch.topology.networks.some(({ id }) => id === emptyNetwork.id), true);
 });
 
 test('getContainerNetworkAttachments_does_not_match_a_peer_host_by_name', () => {

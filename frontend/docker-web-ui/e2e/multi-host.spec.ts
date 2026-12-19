@@ -4,8 +4,8 @@ import { openApp, listButton, readGraphSnapshot } from './support/ui';
 test('filters duplicate topology names by configured Docker host and shows LAN status', async ({ page }) => {
   const topologyResponse = {
       containers: [
-        { id: 'alpha:container-a', host_id: 'alpha', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '0.0.0.0' }], networks: {} },
-        { id: 'beta:container-b', host_id: 'beta', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '127.0.0.1' }], networks: {} },
+        { id: 'alpha:container-a', host_id: 'alpha', compose_project: 'same-project', compose_service: 'web', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '0.0.0.0' }], networks: {} },
+        { id: 'beta:container-b', host_id: 'beta', compose_project: 'same-project', compose_service: 'web', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '127.0.0.1' }], networks: {} },
       ],
       networks: [
         { id: 'alpha:network-a', host_id: 'alpha', name: 'same-network', driver: 'bridge', scope: 'local', subnet: '10.0.0.0/24', ipam_configs: [{ subnet: '10.0.0.0/24', gateway: null }], internal: false, containers: [] },
@@ -39,6 +39,19 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'alpha:network-a')).toBeVisible();
   await expect(listButton(page, 'network', 'beta:network-b')).toBeVisible();
   await expect(listButton(page, 'network', 'gamma:network-only')).toBeVisible();
+
+  const projectFilter = page.getByTestId('project-filter');
+  await expect(projectFilter.locator('option')).toContainText(['same-project · Alpha (alpha)', 'same-project · Beta (beta)']);
+  await projectFilter.selectOption({ label: 'same-project · Alpha (alpha)' });
+  await expect(listButton(page, 'container', 'alpha:container-a')).toBeVisible();
+  await expect(listButton(page, 'container', 'beta:container-b')).toHaveCount(0);
+  await expect(listButton(page, 'network', 'alpha:network-a')).toBeVisible();
+  await expect(listButton(page, 'network', 'beta:network-b')).toHaveCount(0);
+  await page.getByTestId('filter-reset').click();
+  await hostFilter.selectOption('beta');
+  await expect(projectFilter.locator('option')).toHaveCount(2);
+  await expect(projectFilter.locator('option').nth(1)).toHaveText('same-project');
+  await page.getByTestId('filter-reset').click();
 
   const grouped = await readGraphSnapshot(page);
   if (!grouped) throw new Error('graph snapshot unavailable for combined hosts');

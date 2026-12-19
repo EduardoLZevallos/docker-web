@@ -14,7 +14,7 @@ import type {
   ThemeName,
   Topology,
 } from './types';
-import { filterTopology, formatTimestamp } from './utils/topology';
+import { composeProjectKey, filterTopology, formatTimestamp } from './utils/topology';
 import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
@@ -70,6 +70,7 @@ function App() {
   const [networkId, setNetworkId] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
   const [hostId, setHostId] = useState('');
+  const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
@@ -249,37 +250,55 @@ function App() {
   }, [theme]);
 
   useEffect(() => {
-    if (!networkId || !topology) {
-      return;
-    }
-    if (!topology.networks.some((network) => network.id === networkId)) {
-      setNetworkId('');
-    }
-  }, [networkId, topology]);
-
-  useEffect(() => {
     if (hostId && topology && !topology.hosts.some((host) => host.id === hostId)) {
       setHostId('');
       setNetworkId('');
     }
   }, [hostId, topology]);
 
+  const projects = useMemo(() => {
+    const containers = (topology?.containers ?? []).filter((container) => !hostId || container.host_id === hostId);
+    const namesByProject = new Map<string, { name: string; hostId: string | null }>();
+    const hostsByName = new Map<string, Set<string | null>>();
+    for (const container of containers) {
+      const name = container.compose_project;
+      if (!name?.trim()) continue;
+      const key = composeProjectKey(container.host_id, name);
+      namesByProject.set(key, { name, hostId: container.host_id ?? null });
+      const hosts = hostsByName.get(name) ?? new Set<string | null>();
+      hosts.add(container.host_id ?? null);
+      hostsByName.set(name, hosts);
+    }
+    return [...namesByProject].map(([key, { name, hostId: projectHostId }]) => {
+      const host = topology?.hosts.find((item) => item.id === projectHostId);
+      const duplicate = (hostsByName.get(name)?.size ?? 0) > 1;
+      return { key, label: duplicate ? `${name} · ${host?.name ?? 'Legacy host'} (${projectHostId ?? 'local'})` : name };
+    }).sort((left, right) => left.label.localeCompare(right.label));
+  }, [topology, hostId]);
+
+  const networkOptions = useMemo(() => {
+    if (!topology) return [];
+    return filterTopology(topology, '', { hostId, projectKey }).topology.networks;
+  }, [topology, hostId, projectKey]);
+  useEffect(() => {
+    if (networkId && !networkOptions.some((network) => network.id === networkId)) setNetworkId('');
+  }, [networkId, networkOptions]);
+  useEffect(() => {
+    if (projectKey && !projects.some((project) => project.key === projectKey)) setProjectKey('');
+  }, [projectKey, projects]);
+
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
-
-  const hostTopology = useMemo(
-    () => topology ? filterTopology(topology, '', { hostId }).topology : null,
-    [topology, hostId],
-  );
 
   const display = useMemo(
     () => topology ? filterTopology(topology, query, {
       hostId,
+      projectKey: projectKey || null,
       networkId: networkId || null,
       publishedOnly,
       pinnedNetworkId,
     }) : null,
-    [topology, hostId, query, networkId, publishedOnly, pinnedNetworkId],
+    [topology, hostId, query, networkId, projectKey, publishedOnly, pinnedNetworkId],
   );
 
   const publishedCount = useMemo(
@@ -287,11 +306,12 @@ function App() {
       topology
         ? filterTopology(topology, query, {
             hostId,
+            projectKey: projectKey || null,
             networkId: networkId || null,
             publishedOnly: true,
           }).visibleContainers
         : 0,
-    [topology, hostId, query, networkId],
+    [topology, hostId, query, networkId, projectKey],
   );
 
   useEffect(() => {
@@ -344,6 +364,7 @@ function App() {
     setNetworkId('');
     setPublishedOnly(false);
     setHostId('');
+    setProjectKey('');
   }, []);
 
   const handleSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -409,7 +430,7 @@ function App() {
   const visibleNetworks = display?.visibleNetworks ?? 0;
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
-  const hasAdvancedFilters = Boolean(hostId || networkId || publishedOnly);
+  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly);
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -546,14 +567,17 @@ function App() {
           <SearchBar value={query} onChange={setQuery} />
           <TopologyFilters
             hosts={topology?.hosts ?? []}
-            networks={hostTopology?.networks ?? []}
+            networks={networkOptions}
             hostId={hostId}
+            projects={projects}
+            projectKey={projectKey}
             networkId={networkId}
             publishedOnly={publishedOnly}
             publishedCount={publishedCount}
             query={query}
-            onChangeHost={(nextHostId) => { setHostId(nextHostId); setNetworkId(''); }}
+            onChangeHost={(nextHostId) => { setHostId(nextHostId); setNetworkId(''); setProjectKey(''); }}
             onChangeNetwork={setNetworkId}
+            onChangeProject={setProjectKey}
             onChangePublishedOnly={setPublishedOnly}
             onReset={handleClearFilters}
           />
@@ -582,7 +606,7 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${hostId}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
+              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
             />
           </div>
 
@@ -590,6 +614,7 @@ function App() {
             <TopologyList
               containers={display?.topology.containers ?? []}
               networks={display?.topology.networks ?? []}
+              hosts={topology?.hosts ?? []}
               selection={selection}
               onSelect={handleSelect}
               emptyContainerMessage={emptyContainerMessage}
@@ -602,6 +627,7 @@ function App() {
               <DetailsPanel
                 topology={topology}
                 selection={selection}
+                projectKey={projectKey || null}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
               />
             )}

@@ -115,6 +115,8 @@ export interface FixtureContainerOptions {
   exposePorts?: number[];
   bindings?: FixturePortBinding[];
   waitForState?: string;
+  composeProject?: string;
+  composeService?: string;
 }
 
 export interface ExpectedPortBinding {
@@ -651,6 +653,8 @@ export class DockerFixture {
 
     const name = this.resourceName(stem);
     const args = ['create', '--name', name, ...this.labelArgs()];
+    if (options.composeProject) args.push('--label', `com.docker.compose.project=${options.composeProject}`);
+    if (options.composeService) args.push('--label', `com.docker.compose.service=${options.composeService}`);
     if (networks.length > 0) {
       args.push('--network', networks[0]);
     }
