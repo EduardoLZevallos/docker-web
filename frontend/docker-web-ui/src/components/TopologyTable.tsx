@@ -369,8 +369,8 @@ function TopologyTable({
         <table aria-label="Container inventory">
           <thead>
             <tr>
-              {header("host", "Host", "container")}
               {header("name", "Name", "container")}
+              {header("host", "Host", "container")}
               {header("state", "State", "container")}
               {header("project", "Project", "container")}
               {header("addresses", "IP addresses", "container")}
@@ -388,7 +388,6 @@ function TopologyTable({
                     : ""
                 }
               >
-                <td>{hostLabel(container.host_id)}</td>
                 <th scope="row">
                   <button
                     type="button"
@@ -409,6 +408,7 @@ function TopologyTable({
                     {textOrDash(container.name || container.id)}
                   </button>
                 </th>
+                <td>{hostLabel(container.host_id)}</td>
                 <td>{textOrDash(container.state || container.status)}</td>
                 <td>
                   {container.compose_project
@@ -449,8 +449,8 @@ function TopologyTable({
         <table aria-label="Network inventory">
           <thead>
             <tr>
-              {header("host", "Host", "network")}
               {header("name", "Name", "network")}
+              {header("host", "Host", "network")}
               {header("driver", "Driver", "network")}
               {header("subnet", "Subnet", "network")}
               {header("id", "Network ID", "network")}
@@ -468,7 +468,6 @@ function TopologyTable({
                     : ""
                 }
               >
-                <td>{hostLabel(network.host_id)}</td>
                 <th scope="row">
                   <button
                     type="button"
@@ -489,6 +488,7 @@ function TopologyTable({
                     {textOrDash(network.name || network.id)}
                   </button>
                 </th>
+                <td>{hostLabel(network.host_id)}</td>
                 <td>{textOrDash(network.driver)}</td>
                 <td>
                   {networkSubnets(network).join(", ") || "—"}
