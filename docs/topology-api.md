@@ -62,15 +62,19 @@ authoritative snapshot.
 The watcher accepts only container and network events. It forwards lifecycle
 and attachment changes, container renames, network removal, and
 `health_status` changes. Health invalidations include only a bounded Docker
-resource ID; actor attributes and other raw event payload are discarded. A
-fixed 200 ms debounce window batches up to 32 distinct invalidations, then
-requests a topology snapshot. Overflow emits an engine-wide reconciliation
-invalidation. Each browser stream gets an immediate reconciliation event and
-reconciles again after every stream reconnect. Docker stream handshake failures
-retry with exponential backoff capped at 30 seconds; the next successful
-handshake emits reconciliation. Browser EventSource uses native network retry
-and bounded retries for terminal HTTP failures. The one-second authenticated
-heartbeat closes revoked or expired sessions.
+resource ID; actor attributes and other raw event payload are discarded. Events
+use the configured engine ID, and resource IDs are host-scoped when multiple
+engines are configured. A fixed 200 ms debounce window batches up to 32 distinct
+invalidations, then requests a topology snapshot. Overflow emits an engine-wide
+reconciliation invalidation. Each browser stream gets an immediate
+reconciliation event and reconciles again after every stream reconnect. Docker
+event streams use the configured Bollard connection and retry after stream
+failures with exponential backoff capped at 30 seconds. Since Bollard exposes the
+event body but not response headers, the client timeout bounds response-header
+connection attempts; a quiet stream also triggers reconciliation after five
+seconds. Browser EventSource uses native network retry and bounded retries for
+terminal HTTP failures. The one-second authenticated heartbeat closes revoked or
+expired sessions.
 
 Periodic polling remains enabled using `discovery_interval` from `/api/config`
 (default 30 seconds, configured in `config/config.yaml`) and manual refresh is
