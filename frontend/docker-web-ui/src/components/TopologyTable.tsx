@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import type { Container, Network, NodeSelection } from "../types";
 import {
   formatHostAddress,
+  formatPort,
   getNetworkIpamConfigs,
   isCurrentBindingState,
   textOrDash,
@@ -53,28 +54,46 @@ function compareIp(left: string, right: string): number {
   return compareText(left, right);
 }
 
-function compareAddressLists(left: string, right: string): number {
-  const a = left.split("|");
-  const b = right.split("|");
-  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
-    if (!a[index]) return -1;
-    if (!b[index]) return 1;
-    const result = compareIp(a[index] ?? "", b[index] ?? "");
-    if (result !== 0) return result;
-  }
-  return 0;
-}
-
 function sortInventory<T>(
   items: T[],
   key: SortKey,
   direction: SortDirection,
-  value: (item: T, key: SortKey) => string | number | null,
+  value: (item: T, key: SortKey) => string | number | string[] | null,
   canonical: (item: T) => string[],
 ): T[] {
-  return [...items].sort((left, right) => {
-    const a = value(left, key);
-    const b = value(right, key);
+  const ranked = items.map((item) => ({
+    item,
+    value: value(item, key),
+    tie: canonical(item),
+  }));
+  const ipRanks = new Map<string, number[] | null>();
+  for (const { value: rankValue } of ranked) {
+    const addresses = Array.isArray(rankValue)
+      ? rankValue
+      : key === "subnet" && typeof rankValue === "string"
+        ? [rankValue.split("/", 1)[0] ?? rankValue]
+        : [];
+    for (const address of addresses) {
+      if (!ipRanks.has(address)) {
+        ipRanks.set(address, parseIpAddress(address)?.toByteArray() ?? null);
+      }
+    }
+  }
+  const compareRankedIp = (left: string, right: string): number => {
+    const leftBytes = ipRanks.get(left) ?? null;
+    const rightBytes = ipRanks.get(right) ?? null;
+    if (leftBytes && rightBytes) {
+      if (leftBytes.length !== rightBytes.length) return leftBytes.length - rightBytes.length;
+      for (let index = 0; index < leftBytes.length; index += 1) {
+        const difference = (leftBytes[index] ?? 0) - (rightBytes[index] ?? 0);
+        if (difference !== 0) return difference;
+      }
+    }
+    return compareText(left, right);
+  };
+  return ranked.sort((left, right) => {
+    const a = left.value;
+    const b = right.value;
     if (a === null || b === null) {
       if (a === null && b !== null) return 1;
       if (b === null && a !== null) return -1;
@@ -82,13 +101,15 @@ function sortInventory<T>(
       const result =
         typeof a === "number" && typeof b === "number"
           ? a - b
-          : key === "addresses"
-            ? compareAddressLists(String(a), String(b))
-            : compareText(String(a), String(b));
+          : key === "addresses" && Array.isArray(a) && Array.isArray(b)
+            ? compareAddressLists(a, b, compareRankedIp)
+            : key === "subnet"
+              ? compareSubnetRanked(String(a), String(b), compareRankedIp)
+              : compareText(String(a), String(b));
       if (result !== 0) return direction === "ascending" ? result : -result;
     }
-    const leftTie = canonical(left);
-    const rightTie = canonical(right);
+    const leftTie = left.tie;
+    const rightTie = right.tie;
     for (
       let index = 0;
       index < Math.max(leftTie.length, rightTie.length);
@@ -98,7 +119,65 @@ function sortInventory<T>(
       if (result !== 0) return result;
     }
     return 0;
-  });
+  }).map(({ item }) => item);
+}
+
+function compareAddressLists(
+  a: string[],
+  b: string[],
+  compare: (left: string, right: string) => number,
+): number {
+  for (let index = 0; index < Math.max(a.length, b.length); index += 1) {
+    if (a[index] === undefined) return -1;
+    if (b[index] === undefined) return 1;
+    const result = compare(a[index] ?? "", b[index] ?? "");
+    if (result !== 0) return result;
+  }
+  return 0;
+}
+
+function compareSubnetRanked(
+  left: string,
+  right: string,
+  compare: (left: string, right: string) => number,
+): number {
+  const result = compare(
+    left.split("/", 1)[0] ?? left,
+    right.split("/", 1)[0] ?? right,
+  );
+  return result || compareText(left, right);
+}
+
+function distinctEndpointAddresses(endpoint: Container["networks"][string]): string[] {
+  const seen = new Set<string>();
+  return [endpoint.ipv4_address, endpoint.ipv6_address, endpoint.ip_address]
+    .filter((address): address is string => Boolean(address))
+    .filter((address) => {
+      const parsed = parseIpAddress(address);
+      const key = parsed ? `${parsed.kind()}:${parsed.toByteArray().join(".")}` : address;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+function networkSubnets(network: Network): string[] {
+  return getNetworkIpamConfigs(network)
+    .map((config) => config.subnet)
+    .filter((subnet): subnet is string => Boolean(subnet))
+    .sort(compareIp);
+}
+
+function formatTableBinding(
+  port: Container["ports"][number],
+  state: string | null | undefined,
+): string {
+  const host =
+    port.host_ip == null || port.host_ip.trim() === ""
+      ? "Docker engine (address unknown)"
+      : formatHostAddress(port.host_ip);
+  const saved = isCurrentBindingState(state) ? "" : "Saved · ";
+  return `${saved}${host}:${formatPort(port).replace(":", " → ")}`;
 }
 
 function TopologyTable({
@@ -146,21 +225,11 @@ function TopologyTable({
             case "project":
               return container.compose_project;
             case "addresses":
-              return (
-                [
-                  ...new Set(
-                    Object.values(container.networks)
-                      .flatMap((endpoint) => [
-                        endpoint.ipv4_address,
-                        endpoint.ipv6_address,
-                        endpoint.ip_address,
-                      ])
-                      .filter((address): address is string => Boolean(address)),
-                  ),
-                ]
-                  .sort(compareIp)
-                  .join("|") || null
-              );
+              const addresses = Object.values(container.networks)
+                .flatMap(distinctEndpointAddresses)
+                .filter((address, index, all) => all.indexOf(address) === index)
+                .sort(compareIp);
+              return addresses.length > 0 ? addresses : null;
             case "ports":
               return (
                 container.ports
@@ -193,11 +262,7 @@ function TopologyTable({
             case "driver":
               return network.driver || null;
             case "subnet":
-              return (
-                network.subnet ||
-                network.ipam_configs?.find((config) => config.subnet)?.subnet ||
-                null
-              );
+              return networkSubnets(network).sort(compareIp)[0] ?? null;
             case "id":
               return network.id;
             case "scope":
@@ -288,15 +353,9 @@ function TopologyTable({
                 <td>
                   {Object.entries(container.networks)
                     .flatMap(([network, endpoint]) =>
-                      [
-                        endpoint.ipv4_address,
-                        endpoint.ipv6_address,
-                        endpoint.ip_address,
-                      ]
-                        .filter((address): address is string =>
-                          Boolean(address),
-                        )
-                        .map((address) => `${network}: ${address}`),
+                      distinctEndpointAddresses(endpoint).map(
+                        (address) => `${network}: ${address}`,
+                      ),
                     )
                     .join(", ") || "—"}
                 </td>
@@ -308,12 +367,7 @@ function TopologyTable({
                         className="table-binding"
                         key={`${port.host_ip ?? "missing"}-${port.public}-${port.private}-${port.protocol}-${index}`}
                       >
-                        {isCurrentBindingState(container.state)
-                          ? port.host_ip == null || port.host_ip.trim() === ""
-                            ? "Docker engine (address unknown)"
-                            : formatHostAddress(port.host_ip)
-                          : `Saved · ${port.host_ip == null || port.host_ip.trim() === "" ? "Docker engine (address unknown)" : formatHostAddress(port.host_ip)}`}
-                        :{port.public} → {port.private}/{port.protocol}
+                        {formatTableBinding(port, container.state)}
                       </span>
                     ))}
                 </td>
@@ -367,10 +421,7 @@ function TopologyTable({
                 </th>
                 <td>{textOrDash(network.driver)}</td>
                 <td>
-                  {getNetworkIpamConfigs(network)
-                    .map((config) => config.subnet)
-                    .filter((subnet): subnet is string => Boolean(subnet))
-                    .join(", ") || "—"}
+                  {networkSubnets(network).join(", ") || "—"}
                 </td>
                 <td>{network.id}</td>
                 <td>{network.scope}</td>
