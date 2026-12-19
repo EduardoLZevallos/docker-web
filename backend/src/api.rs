@@ -211,7 +211,7 @@ pub async fn get_network_topology(
                 .map(|host| host.id.clone())
                 .collect::<HashSet<_>>();
             let loaded = if config.compose_sources.is_empty() {
-                Ok((Vec::new(), Vec::new()))
+                Ok((Vec::new(), Vec::new(), Vec::new()))
             } else {
                 let semaphore = COMPOSE_LOADER_PERMITS
                     .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
@@ -240,11 +240,12 @@ pub async fn get_network_topology(
                     }
                 }
             };
-            let (planned_services, compose_diagnostics) = match loaded {
+            let (planned_services, compose_dependencies, compose_diagnostics) = match loaded {
                 Ok(result) => result,
                 Err(error) => {
                     log::error!("Compose source loader failed: {error}");
                     (
+                        Vec::new(),
                         Vec::new(),
                         vec![crate::compose::ComposeDiagnostic {
                             host_id: None,
@@ -262,6 +263,7 @@ pub async fn get_network_topology(
                 "edges": edges,
                 "planned_services": planned_services,
                 "compose_diagnostics": compose_diagnostics,
+                "compose_dependencies": compose_dependencies,
                 "hosts": hosts,
                 "timestamp": timestamp_now()
             });

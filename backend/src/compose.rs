@@ -8,6 +8,8 @@ use crate::{config::ComposeSource, docker::ContainerInfo};
 
 const MAX_SOURCES: usize = 32;
 const MAX_SOURCE_BYTES: u64 = 1024 * 1024;
+type ServiceDependency = (String, Option<String>, bool);
+type ParsedService = (String, Vec<String>, Vec<ServiceDependency>);
 
 /// A Compose service which has no matching Docker container in this snapshot.
 #[derive(Debug, Clone, Serialize)]
@@ -30,13 +32,29 @@ pub struct ComposeDiagnostic {
     pub error: String,
 }
 
+/// A configured service dependency scoped to one Docker Engine and Compose project.
+#[derive(Debug, Clone, Serialize)]
+pub struct ComposeDependency {
+    pub host_id: String,
+    pub project: String,
+    pub source: String,
+    pub source_service: String,
+    pub target_service: String,
+    pub condition: Option<String>,
+}
+
 /// Parse and reconcile configured files against a complete Docker container inventory.
 pub fn planned_services(
     sources: &[ComposeSource],
     containers: &[ContainerInfo],
     online_host_ids: &HashSet<String>,
-) -> (Vec<PlannedService>, Vec<ComposeDiagnostic>) {
+) -> (
+    Vec<PlannedService>,
+    Vec<ComposeDependency>,
+    Vec<ComposeDiagnostic>,
+) {
     let mut planned = Vec::new();
+    let mut dependencies = Vec::new();
     let mut diagnostics = Vec::new();
     let mut configured_projects = HashSet::new();
     let identities: HashSet<(&str, &str, &str)> = containers
@@ -59,7 +77,7 @@ pub fn planned_services(
             source: String::new(),
             error: format!("too many Compose sources (maximum {MAX_SOURCES})"),
         });
-        return (planned, diagnostics);
+        return (planned, dependencies, diagnostics);
     }
     for source in sources {
         let host_id = source.host_id.as_deref().unwrap_or("local");
@@ -84,7 +102,17 @@ pub fn planned_services(
         let result = read_source(source);
         match result {
             Ok(services) => {
-                for (service, profiles) in services {
+                for (service, profiles, service_dependencies) in services {
+                    dependencies.extend(service_dependencies.into_iter().map(
+                        |(dependency, condition, _required)| ComposeDependency {
+                            host_id: host_id.to_owned(),
+                            project: source.project.clone(),
+                            source: source.path.clone(),
+                            source_service: service.clone(),
+                            target_service: dependency,
+                            condition,
+                        },
+                    ));
                     let exists =
                         identities.contains(&(host_id, source.project.as_str(), service.as_str()));
                     if !exists {
@@ -122,10 +150,24 @@ pub fn planned_services(
     planned.sort_by(|a, b| {
         (&a.host_id, &a.project, &a.service).cmp(&(&b.host_id, &b.project, &b.service))
     });
-    (planned, diagnostics)
+    dependencies.sort_by(|left, right| {
+        (
+            &left.host_id,
+            &left.project,
+            &left.source_service,
+            &left.target_service,
+        )
+            .cmp(&(
+                &right.host_id,
+                &right.project,
+                &right.source_service,
+                &right.target_service,
+            ))
+    });
+    (planned, dependencies, diagnostics)
 }
 
-fn read_source(source: &ComposeSource) -> Result<Vec<(String, Vec<String>)>, String> {
+fn read_source(source: &ComposeSource) -> Result<Vec<ParsedService>, String> {
     let path = Path::new(&source.path);
     let mut contents = Vec::new();
     open_regular_file(path)
@@ -185,6 +227,26 @@ fn read_source(source: &ComposeSource) -> Result<Vec<(String, Vec<String>)>, Str
             .transpose()
             .map_err(|error| format!("unsupported service {name}: invalid profiles: {error}"))?
             .unwrap_or_default();
+        let dependencies = definition
+            .remove("depends_on")
+            .map(parse_dependencies)
+            .transpose()
+            .map_err(|error| format!("unsupported service {name}: invalid depends_on: {error}"))?
+            .unwrap_or_default();
+        let mut dependencies = dependencies;
+        for (dependency, condition, _) in &dependencies {
+            reject_interpolation(dependency)?;
+            if !valid_compose_identifier(dependency) {
+                return Err(format!(
+                    "unsupported dependency service identifier {dependency:?}"
+                ));
+            }
+            if let Some(condition) = condition {
+                reject_interpolation(condition)?;
+            }
+        }
+        dependencies.sort_by(|left, right| left.0.cmp(&right.0));
+        dependencies.dedup_by(|left, right| left.0 == right.0);
         for profile in &profiles {
             reject_interpolation(profile)?;
             if !valid_compose_identifier(profile) {
@@ -193,9 +255,69 @@ fn read_source(source: &ComposeSource) -> Result<Vec<(String, Vec<String>)>, Str
                 ));
             }
         }
-        result.push((name.to_owned(), profiles));
+        result.push((name.to_owned(), profiles, dependencies));
+    }
+    let service_names: HashSet<&str> = result.iter().map(|(name, _, _)| name.as_str()).collect();
+    for (service, _, dependencies) in &result {
+        if let Some((missing, _, _)) = dependencies.iter().find(|(dependency, _, required)| {
+            *required && !service_names.contains(dependency.as_str())
+        }) {
+            return Err(format!(
+                "unsupported dependency in service {service}: service {missing} is not defined"
+            ));
+        }
     }
     Ok(result)
+}
+
+fn parse_dependencies(value: serde_yaml::Value) -> Result<Vec<ServiceDependency>, String> {
+    match value {
+        serde_yaml::Value::Sequence(names) => names
+            .into_iter()
+            .map(|name| {
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| "short-form dependencies must be service names".to_string())?;
+                Ok((name.to_owned(), None, true))
+            })
+            .collect(),
+        serde_yaml::Value::Mapping(entries) => entries
+            .into_iter()
+            .map(|(name, options)| {
+                let name = name
+                    .as_str()
+                    .ok_or_else(|| "dependency names must be strings".to_string())?
+                    .to_owned();
+                let options = match options {
+                    serde_yaml::Value::Mapping(options) => options,
+                    _ => return Err(format!("options for dependency {name} must be a mapping")),
+                };
+                let condition = options
+                    .get("condition")
+                    .map(|value| serde_yaml::from_value::<String>(value.clone()))
+                    .transpose()
+                    .map_err(|error| format!("invalid condition for {name}: {error}"))?;
+                if condition.as_deref().is_some_and(|condition| {
+                    !matches!(
+                        condition,
+                        "service_started" | "service_healthy" | "service_completed_successfully"
+                    )
+                }) {
+                    return Err(format!(
+                        "unsupported Compose dependency condition for {name}"
+                    ));
+                }
+                let required = options
+                    .get("required")
+                    .map(|value| serde_yaml::from_value::<bool>(value.clone()))
+                    .transpose()
+                    .map_err(|error| format!("invalid required flag for {name}: {error}"))?
+                    .unwrap_or(true);
+                Ok((name, condition, required))
+            })
+            .collect(),
+        _ => Err("depends_on must be a list or mapping".into()),
+    }
 }
 
 fn reject_interpolation(value: &str) -> Result<(), String> {

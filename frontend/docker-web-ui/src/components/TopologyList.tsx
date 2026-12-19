@@ -54,13 +54,14 @@ function TopologyList({
         {plannedServices.length === 0 ? <p className="list-empty">No planned services.</p> : (
           <ul className="node-list">{plannedServices.map((service) => {
             const selected = selection?.kind === 'planned-service' && selection.id === service.id;
-            const host = hosts.find((item) => item.id === service.host_id);
+            const hostId = service.host_id ?? 'local';
+            const host = hosts.find((item) => item.id === hostId);
             return <li key={service.id}><button type="button" className={`node-list-button ${selected ? 'is-selected' : ''}`}
-              onClick={() => onSelect({ kind: 'planned-service', id: service.id, project: service.project, service: service.service, hostId: service.host_id })}
-              aria-pressed={selected} aria-label={`Select planned service ${service.project}/${service.service} on ${host?.name ?? service.host_id}`}
+              onClick={() => onSelect({ kind: 'planned-service', id: service.id, project: service.project, service: service.service, hostId })}
+              aria-pressed={selected} aria-label={`Select planned service ${service.project}/${service.service} on ${host?.name ?? hostId}`}
               data-testid={`node-select-planned-${service.id}`}>
               <span className="node-list-name">{service.service}</span>
-              <span className="node-list-meta">{host?.name ?? service.host_id} · Project: {service.project} · {service.profile_state === 'default' ? 'default profile' : `${service.profile_state} profile${service.profiles.length ? `: ${service.profiles.join(', ')}` : ''}`}</span>
+              <span className="node-list-meta">{host?.name ?? hostId} · Project: {service.project} · {service.profile_state === 'default' ? 'default profile' : `${service.profile_state} profile${service.profiles.length ? `: ${service.profiles.join(', ')}` : ''}`}</span>
             </button></li>;
           })}</ul>
         )}

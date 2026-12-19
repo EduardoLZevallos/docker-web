@@ -37,6 +37,33 @@ function configuredNamespaceParent(
   return { reference, parent };
 }
 
+function composeDependencies(topology: Topology, hostId?: string | null, project?: string | null, service?: string | null) {
+  if (!project || !service) return [];
+  return topology.compose_dependencies.filter((dependency) =>
+    (dependency.host_id ?? 'local') === (hostId ?? 'local') && dependency.project === project && dependency.source_service === service,
+  ).sort((left, right) => left.target_service.localeCompare(right.target_service));
+}
+
+function ComposeDependencyDetails({
+  dependencies,
+  title,
+}: {
+  dependencies: ReturnType<typeof composeDependencies>;
+  title: string;
+}) {
+  if (dependencies.length === 0) return null;
+  return <div className="details-grid-wide">
+    <dt>{title}</dt>
+    <dd data-testid="details-compose-dependencies">
+      <ul className="network-attachment-list">{dependencies.map((dependency) => <li key={`${dependency.target_service}:${dependency.condition ?? ''}`}>
+        <strong>{dependency.target_service}</strong>
+        <span>{dependency.condition ?? 'condition unspecified'}</span>
+        <span className="mono">{dependency.source}</span>
+      </li>)}</ul>
+    </dd>
+  </div>;
+}
+
 interface DetailsPanelProps {
   topology: Topology | null;
   visibleContainers: Topology['containers'];
@@ -52,9 +79,10 @@ function DetailsPanel({ topology, visibleContainers, selection, projectKey, onSe
     const service = topology.planned_services.find((item) => item.id === selection.id);
     const project = selection.project ?? service?.project ?? '';
     const serviceName = selection.service ?? service?.service ?? '';
-    const hostId = selection.hostId ?? service?.host_id ?? '';
+    const hostId = selection.hostId ?? service?.host_id ?? 'local';
     const instances = composeServiceInstances(topology.containers, project, serviceName, hostId);
     const visibleInstances = composeServiceInstances(visibleContainers, project, serviceName, hostId);
+    const dependencies = composeDependencies(topology, hostId, project, serviceName);
     const representative = visibleInstances[0] ?? instances[0];
     const host = topology.hosts.find((item) => item.id === hostId);
     return (
@@ -74,6 +102,7 @@ function DetailsPanel({ topology, visibleContainers, selection, projectKey, onSe
             <div><dt>Docker state</dt><dd>{representative.state ?? representative.status}</dd></div>
             <div><dt>Replicas</dt><dd>{instances.length}</dd></div>
           </> : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}
+          <ComposeDependencyDetails dependencies={dependencies} title="Depends on" />
         </dl>}
         {instances.length > 0 && visibleInstances.length === 0 && <p role="status" data-testid="planned-selection-filtered">
           The service’s containers are hidden by current filters. The logical service selection is retained.
@@ -115,6 +144,12 @@ function DetailsPanel({ topology, visibleContainers, selection, projectKey, onSe
     const currentBindings = currentPublishedBindings(container);
     const activeRuntime = isCurrentBindingState(container.state);
     const inactive = isInactiveState(container.state);
+    const dependencies = composeDependencies(
+      topology,
+      container.host_id,
+      container.compose_project,
+      container.compose_service,
+    );
     const createdDate = new Date(container.created * 1000);
     const createdIso = Number.isNaN(createdDate.getTime())
       ? undefined
@@ -144,6 +179,7 @@ function DetailsPanel({ topology, visibleContainers, selection, projectKey, onSe
             <dt>Compose service</dt>
             <dd data-testid="details-container-compose-service">{textOrDash(container.compose_service)}</dd>
           </div>
+          <ComposeDependencyDetails dependencies={dependencies} title="Compose dependencies" />
           {container.host_id && (
             <div>
               <dt>Docker host</dt>

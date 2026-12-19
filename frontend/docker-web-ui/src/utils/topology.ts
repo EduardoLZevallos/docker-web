@@ -92,6 +92,46 @@ export function containerIsMemberOfNetwork(
   );
 }
 
+function composeDependencyEdges(
+  topology: Topology,
+  containers: Container[],
+  plannedServices: Topology['planned_services'],
+): Topology['edges'] {
+  const representatives = new Map<string, string>();
+  for (const container of containers) {
+    if (container.compose_oneoff || !container.compose_project || !container.compose_service) continue;
+    const key = JSON.stringify([
+      container.host_id ?? 'local',
+      container.compose_project,
+      container.compose_service,
+    ]);
+    const current = representatives.get(key);
+    if (!current || container.id < current) representatives.set(key, container.id);
+  }
+  for (const planned of plannedServices) {
+    const key = JSON.stringify([planned.host_id ?? 'local', planned.project, planned.service]);
+    if (!representatives.has(key)) representatives.set(key, planned.id);
+  }
+  const endpoint = (hostId: string | null | undefined, project: string, service: string): string | undefined =>
+    representatives.get(JSON.stringify([hostId, project, service]));
+  const seen = new Set<string>();
+  return topology.compose_dependencies.flatMap((dependency) => {
+    const hostId = dependency.host_id ?? 'local';
+    const source = endpoint(hostId, dependency.project, dependency.source_service);
+    const target = endpoint(hostId, dependency.project, dependency.target_service);
+    if (!source || !target || source === target) return [];
+    const key = JSON.stringify([
+      hostId,
+      dependency.project,
+      dependency.source_service,
+      dependency.target_service,
+    ]);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    return [{ source, target, kind: 'compose_dependency' as const, condition: dependency.condition ?? null }];
+  });
+}
+
 function classifyIpv4(
   address: import('ipaddr.js').IPv4,
 ): HostBindingKind | null {
@@ -199,16 +239,17 @@ export function filterTopology(
   const profileStateFilter = options.profileState ?? 'all';
   const scopedTopology = hostId
     ? (() => {
-        const containers = topology.containers.filter((item) => item.host_id === hostId);
-        const networks = topology.networks.filter((item) => item.host_id === hostId);
+        const containers = topology.containers.filter((item) => (item.host_id ?? 'local') === hostId);
+        const networks = topology.networks.filter((item) => (item.host_id ?? 'local') === hostId);
         const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id)]);
         return {
           ...topology,
           containers,
           networks,
           edges: topology.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)),
-          planned_services: topology.planned_services.filter((service) => service.host_id === hostId),
+          planned_services: topology.planned_services.filter((service) => (service.host_id ?? 'local') === hostId),
           compose_diagnostics: topology.compose_diagnostics.filter((item) => !item.host_id || item.host_id === hostId),
+          compose_dependencies: topology.compose_dependencies.filter((item) => (item.host_id ?? 'local') === hostId),
         };
       })()
     : topology;
@@ -230,7 +271,10 @@ export function filterTopology(
   );
   if (!query && !networkId && !projectKey && !publishedOnly && profileStateFilter === 'all') {
     return {
-      topology: scopedTopology,
+      topology: {
+        ...scopedTopology,
+        edges: [...scopedTopology.edges, ...composeDependencyEdges(scopedTopology, scopedTopology.containers, scopedTopology.planned_services)],
+      },
       active,
       query,
       hostId,
@@ -300,15 +344,22 @@ export function filterTopology(
   const allNetworkIds = new Set(scopedTopology.networks.map((network) => network.id));
   const connectedNetworkIds = new Set<string>(directNetworkIds);
   for (const edge of scopedTopology.edges) {
-    if (edge.kind === 'namespace_share') continue;
+    if (edge.kind !== undefined && edge.kind !== 'membership') continue;
     if (matchedContainerIds.has(edge.source) && allNetworkIds.has(edge.target)) connectedNetworkIds.add(edge.target);
     if (matchedContainerIds.has(edge.target) && allNetworkIds.has(edge.source)) connectedNetworkIds.add(edge.source);
   }
   if (networkId && allNetworkIds.has(networkId)) connectedNetworkIds.add(networkId);
   if (pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)) connectedNetworkIds.add(pinnedNetworkId);
   const networks = scopedTopology.networks.filter((network) => connectedNetworkIds.has(network.id));
-  const includedIds = new Set<string>([...matchedContainerIds, ...connectedNetworkIds]);
-  const edges = scopedTopology.edges.filter((edge) => includedIds.has(edge.source) && includedIds.has(edge.target));
+  const includedIds = new Set<string>([
+    ...matchedContainerIds,
+    ...connectedNetworkIds,
+    ...plannedServices.map((service) => service.id),
+  ]);
+  const edges = [
+    ...scopedTopology.edges.filter((edge) => edge.kind !== 'compose_dependency' && includedIds.has(edge.source) && includedIds.has(edge.target)),
+    ...composeDependencyEdges(scopedTopology, matchedContainers, plannedServices),
+  ];
   return {
     topology: { ...scopedTopology, containers: matchedContainers, networks, edges, planned_services: plannedServices },
     active,
@@ -340,7 +391,7 @@ export function getNetworkMembersWithAttachments(
   const memberIds = new Set<string>();
 
   for (const edge of topology.edges) {
-    if (edge.kind === 'namespace_share') continue;
+    if (edge.kind !== undefined && edge.kind !== 'membership') continue;
     if (edge.source === networkId) {
       const container = containersById.get(edge.target);
       if (container) {
@@ -447,9 +498,10 @@ export function composeServiceInstances(
 ): Container[] {
   return containers
     .filter((container) =>
+      !container.compose_oneoff &&
       container.compose_project === project &&
       container.compose_service === service &&
-      (hostId === undefined || (container.host_id ?? null) === hostId),
+      (hostId === undefined || (container.host_id ?? 'local') === (hostId ?? 'local')),
     )
     .sort((left, right) => left.id.localeCompare(right.id));
 }

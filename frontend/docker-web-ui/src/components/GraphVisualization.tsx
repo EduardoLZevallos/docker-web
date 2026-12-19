@@ -73,7 +73,7 @@ interface GraphEdgeData {
   target: string;
   rawSource: string;
   rawTarget: string;
-  kind: 'membership' | 'namespace_share';
+  kind: 'membership' | 'namespace_share' | 'compose_dependency';
   label: string;
 }
 
@@ -98,7 +98,7 @@ function membershipIndex(topology: Topology): Map<string, Set<string>> {
   const networks = new Set(topology.networks.map((network) => network.id));
   const memberships = new Map<string, Set<string>>();
   for (const edge of topology.edges) {
-    if (edge.kind === 'namespace_share') continue;
+    if (edge.kind !== undefined && edge.kind !== 'membership') continue;
     const pair = networks.has(edge.source) && containers.has(edge.target)
       ? [edge.target, edge.source]
       : networks.has(edge.target) && containers.has(edge.source)
@@ -373,13 +373,15 @@ function buildGraphElements(
         id: plannedGraphId(service.id), rawId: service.id, kind: 'planned-service',
         label: `${service.project}/${service.service}`, group: 'none', systemNetwork: false,
         project: service.project, service: service.service,
-        host_id: service.host_id,
+        host_id: service.host_id ?? 'local',
       },
     });
   }
 
+  const plannedIds = new Set(topology.planned_services.map((service) => service.id));
   const resolveNode = (rawId: string): string | undefined =>
-    containerIds.get(rawId) ?? networkIds.get(rawId);
+    containerIds.get(rawId) ?? networkIds.get(rawId) ??
+    (plannedIds.has(rawId) ? plannedGraphId(rawId) : undefined);
 
   const seenEdges = new Set<string>();
   for (const edge of topology.edges) {
@@ -394,9 +396,9 @@ function buildGraphElements(
     }
 
     const kind = edge.kind ?? 'membership';
-    const id = kind === 'namespace_share'
-      ? `edge:namespace_share:${source}->${target}`
-      : `edge:${source}->${target}`;
+    const id = kind === 'membership'
+      ? `edge:${source}->${target}`
+      : `edge:${kind}:${source}->${target}`;
     if (seenEdges.has(id)) {
       continue;
     }
@@ -410,7 +412,8 @@ function buildGraphElements(
         rawSource: edge.source,
         rawTarget: edge.target,
         kind,
-        label: kind === 'namespace_share' ? 'Configured to share namespace' : '',
+        label: kind === 'namespace_share' ? 'Configured to share namespace'
+          : kind === 'compose_dependency' ? (edge.condition ? `depends on · ${edge.condition}` : 'depends on') : '',
       },
     });
   }
@@ -559,6 +562,23 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
       },
     },
     {
+      selector: 'edge[kind = "compose_dependency"]',
+      style: {
+        'line-style': 'dotted',
+        'line-color': color('--compose-edge'),
+        'target-arrow-shape': 'triangle',
+        'target-arrow-color': color('--compose-edge'),
+        'arrow-scale': 1.15,
+        label: 'data(label)',
+        'font-size': 9,
+        'text-rotation': 'autorotate',
+        'text-background-color': color('--panel-bg'),
+        'text-background-opacity': 0.9,
+        'text-background-padding': '2px',
+        color: color('--text'),
+      },
+    },
+    {
       selector: 'node.highlighted',
       style: {
         'border-width': 3,
@@ -650,7 +670,7 @@ function layoutMembership(
   const knownHostIds = new Set(hostIds);
   const hasUnscopedNodes = topology.containers.some((item) => !item.host_id || !knownHostIds.has(item.host_id)) ||
     topology.networks.some((item) => !item.host_id || !knownHostIds.has(item.host_id)) ||
-    topology.planned_services.some((item) => !knownHostIds.has(item.host_id));
+    topology.planned_services.some((item) => !knownHostIds.has(item.host_id ?? 'local'));
   const bands: Array<string | null> = [...hostIds, ...(hasUnscopedNodes ? [null] : [])];
   let nextTop = 0;
 
@@ -662,8 +682,8 @@ function layoutMembership(
       ? !item.host_id || !knownHostIds.has(item.host_id)
       : item.host_id === hostId);
     const plannedServices = topology.planned_services.filter((item) => hostId === null
-      ? !knownHostIds.has(item.host_id)
-      : item.host_id === hostId);
+      ? !knownHostIds.has(item.host_id ?? 'local')
+      : (item.host_id ?? 'local') === hostId);
     if (containers.length === 0 && networks.length === 0 && plannedServices.length === 0) continue;
 
     const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id), ...plannedServices.map((item) => item.id)]);
@@ -997,7 +1017,7 @@ function GraphVisualization({
         <div>
           <h2 id="graph-heading">Docker network membership</h2>
           <p className="graph-subtitle" data-testid="graph-membership-note">
-            Select a container or network to see its details. Namespace edges show Docker's
+            Select a container, network, or planned service to see its details. Compose dependency edges show configured startup ordering and conditions; they do not show runtime health, traffic, or reachability. Namespace edges show Docker's
             saved network configuration. They do not prove current namespace
             identity, traffic, or reachability.
           </p>
@@ -1022,6 +1042,10 @@ function GraphVisualization({
             <span className="legend-item">
               <span className="legend-icon namespace-edge-icon" aria-hidden="true" />
               Configured to share namespace
+            </span>
+            <span className="legend-item">
+              <span className="legend-icon compose-edge-icon" aria-hidden="true" />
+              Configured Compose dependency (not runtime traffic)
             </span>
             <span className="legend-item">
               <span className="legend-icon system-network-icon" aria-hidden="true" />

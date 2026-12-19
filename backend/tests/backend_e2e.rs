@@ -368,12 +368,12 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
 
 #[tokio::test]
 async fn compose_services_reconcile_missing_profile_and_existing_instances() {
-    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running: {image: alpine}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n  oneoff: {image: alpine}\n";
+    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running:\n    image: alpine\n    depends_on:\n      pending: {condition: service_healthy}\n      diagnostics: {condition: service_started}\n      external-optional: {required: false}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n  oneoff: {image: alpine}\n";
     let overrides = HarnessOverrides::new()
         .compose_source("planned-project", compose, &["debug"])
         .additional_compose_source(
             "second-project",
-            "services:\n  pending: {image: alpine}\n",
+            "services:\n  pending: {image: alpine}\n  running: {image: alpine, depends_on: [pending, pending]}\n",
             &[],
         );
     E2eHarness::run_with_overrides(overrides, |h| {
@@ -479,10 +479,16 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                         && service["profile_state"] == "inactive")
             );
             assert!(planned.iter().any(|service| service["service"] == "oneoff"));
+            assert!(planned.iter().any(|service| {
+                service["project"] == "second-project" && service["service"] == "running"
+            }));
             assert!(
-                !planned.iter().any(|service| service["service"] == "stopped"
-                    || service["service"] == "replica"
-                    || service["service"] == "running")
+                !planned
+                    .iter()
+                    .any(|service| service["project"] == "planned-project"
+                        && (service["service"] == "stopped"
+                            || service["service"] == "replica"
+                            || service["service"] == "running"))
             );
             for id in [&stopped.id, &replica_a.id, &replica_b.id] {
                 assert!(
@@ -503,6 +509,24 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                     })
             );
             assert!(before["compose_diagnostics"].as_array().unwrap().is_empty());
+            let dependencies = before["compose_dependencies"].as_array().unwrap();
+            assert_eq!(
+                dependencies.len(),
+                4,
+                "one record per scoped service pair: {before}"
+            );
+            assert!(dependencies.iter().any(|dependency| {
+                dependency["host_id"] == "local"
+                    && dependency["project"] == "planned-project"
+                    && dependency["source_service"] == "running"
+                    && dependency["target_service"] == "pending"
+                    && dependency["condition"] == "service_healthy"
+            }));
+            assert!(dependencies.iter().any(|dependency| {
+                dependency["project"] == "planned-project"
+                    && dependency["source_service"] == "running"
+                    && dependency["target_service"] == "external-optional"
+            }));
 
             // WHEN a container appears with the planned service identity
             let pending = fixtures::create_compose_container(
@@ -533,6 +557,14 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                     .iter()
                     .any(|service| service["project"] == "second-project"
                         && service["service"] == "pending")
+            );
+            assert!(
+                after["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| service["project"] == "second-project"
+                        && service["service"] == "running")
             );
             assert!(
                 after["containers"]
@@ -715,6 +747,16 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
             "duplicate-project",
             "services:\n  same: {image: alpine}\n  same: {image: nginx}\n",
             &[],
+        )
+        .additional_compose_source(
+            "missing-dependency",
+            "services:\n  web: {image: alpine, depends_on: [absent]}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "invalid-condition",
+            "services:\n  db: {image: alpine}\n  web: {image: alpine, depends_on: {db: {condition: service_unknown}}}\n",
+            &[],
         );
     let overrides = overrides
         .additional_compose_source(
@@ -825,6 +867,16 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
                                 .contains("anchors or aliases")
                     })
             );
+            for project in ["missing-dependency", "invalid-condition"] {
+                assert!(
+                    body["compose_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|diagnostic| diagnostic["project"] == project),
+                    "expected diagnostic for {project}: {body}"
+                );
+            }
             assert!(
                 body["compose_diagnostics"]
                     .as_array()

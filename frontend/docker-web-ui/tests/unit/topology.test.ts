@@ -59,6 +59,7 @@ function topology(containers: Container[], networks: Network[], edges: Topology[
     networks,
     edges,
     planned_services: [],
+    compose_dependencies: [],
     compose_diagnostics: [],
     hosts: [],
     timestamp: '2026-12-13T00:00:00Z',

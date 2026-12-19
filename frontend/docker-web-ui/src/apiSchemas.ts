@@ -87,7 +87,8 @@ const networkSchema = v.object({
 const topologyEdgeSchema = v.object({
   source: v.string(),
   target: v.string(),
-  kind: v.optional(v.picklist(['membership', 'namespace_share'])),
+  kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency'])),
+  condition: v.optional(v.nullable(v.string())),
 });
 
 const engineSchema = v.object({
@@ -102,10 +103,14 @@ const engineSchema = v.object({
 export const topologySchema = v.object({
   containers: v.array(containerSchema),
   planned_services: v.optional(v.array(v.object({
-    id: v.string(), host_id: v.string(), project: v.string(), service: v.string(), profiles: v.array(v.string()),
+    id: v.string(), host_id: optionalNullableString, project: v.string(), service: v.string(), profiles: v.array(v.string()),
     profile_state: v.picklist(['default', 'active', 'inactive']), source: v.string(),
   })), []),
   compose_diagnostics: v.optional(v.array(v.object({ host_id: optionalNullableString, project: v.string(), source: v.string(), error: v.string() })), []),
+  compose_dependencies: v.optional(v.array(v.object({
+    host_id: optionalNullableString, project: v.string(), source: v.string(),
+    source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())),
+  })), []),
   networks: v.array(networkSchema),
   edges: v.array(topologyEdgeSchema),
   hosts: v.optional(v.array(engineSchema), []),
