@@ -108,7 +108,7 @@ async fn given_duplicate_volume_names_on_multiple_engines_when_topology_loaded_t
                 create_volume_user(beta, "beta-volume-user", &volume_name, &["/data"]).await;
 
             // WHEN topology is read from the actual Docker engines.
-            let result = topology(&h).await;
+            let result = topology(h).await;
 
             // THEN each engine has a distinct volume identity and every mount edge stays on its owner.
             let volumes = result["volumes"].as_array().unwrap();
@@ -250,9 +250,8 @@ where
             || !frame.contains(name)
             || !frame.contains("\"reconcile\":false")
         {
-            if let Some(chunk) = body.next().await {
-                frame.push_str(&String::from_utf8_lossy(chunk.unwrap().as_ref()));
-            }
+            let chunk = body.next().await.expect("event stream ended").unwrap();
+            frame.push_str(&String::from_utf8_lossy(chunk.as_ref()));
         }
     })
     .await

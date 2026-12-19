@@ -366,10 +366,53 @@ function DetailsPanel({ topology, visibleContainers, selection, projectKey, onSe
 
   if (selection.kind === 'volume') {
     const volume = topology.volumes.find((candidate) => candidate.id === selection.id);
-    if (!volume) return <section className="details-panel" data-testid="details-panel"><h2 id="details-heading">Details</h2><p className="details-empty" data-testid="details-empty">The selected volume is no longer present.</p></section>;
+    if (!volume) {
+      return (
+        <section className="details-panel" data-testid="details-panel">
+          <h2 id="details-heading">Details</h2>
+          <p className="details-empty" data-testid="details-empty">The selected volume is no longer present.</p>
+        </section>
+      );
+    }
     const mounts = topology.edges.filter((edge) => edge.kind === 'mount' && edge.target === volume.id);
     const host = topology.hosts.find((candidate) => candidate.id === volume.host_id);
-    return <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel"><p className="details-kind">Named volume</p><h2 id="details-heading">{volume.name}</h2><dl className="details-grid"><div><dt>Host</dt><dd data-testid="details-volume-host">{host?.name ?? volume.host_id ?? 'Local Docker Engine'}</dd></div><div><dt>Driver</dt><dd>{volume.driver}</dd></div><div><dt>Scope</dt><dd>{volume.scope ?? '—'}</dd></div><div className="details-grid-wide"><dt>Container mounts</dt><dd>{mounts.length === 0 ? 'Not mounted by a listed container' : <ul className="compact-list">{mounts.map((edge) => { const container = topology.containers.find((candidate) => candidate.id === edge.source); const running = container?.state === 'running' || container?.state === 'paused'; return <li key={`${edge.source}:${edge.destination}`}><span>{container?.name ?? edge.source}</span> · <span className="mono">{edge.destination ?? '—'}</span> · {edge.read_only === true ? 'Read-only' : edge.read_only === false ? 'Read-write' : 'Access unknown'} · {running ? 'Current, inferred from state' : 'Configured'}</li>; })}</ul>}</dd></div></dl></section>;
+    const containersById = new Map(topology.containers.map((container) => [container.id, container]));
+
+    return (
+      <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel">
+        <p className="details-kind">Named volume</p>
+        <h2 id="details-heading">{volume.name}</h2>
+        <dl className="details-grid">
+          <div>
+            <dt>Host</dt>
+            <dd data-testid="details-volume-host">{host?.name ?? volume.host_id ?? 'Local Docker Engine'}</dd>
+          </div>
+          <div><dt>Driver</dt><dd>{volume.driver}</dd></div>
+          <div><dt>Scope</dt><dd>{volume.scope ?? '—'}</dd></div>
+          <div className="details-grid-wide">
+            <dt>Container mounts</dt>
+            <dd>
+              {mounts.length === 0 ? 'Not mounted by a listed container' : (
+                <ul className="compact-list">
+                  {mounts.map((edge) => {
+                    const container = containersById.get(edge.source);
+                    const running = container?.state === 'running' || container?.state === 'paused';
+                    return (
+                      <li key={`${edge.source}:${edge.destination}`}>
+                        <span>{container?.name ?? edge.source}</span> ·{' '}
+                        <span className="mono">{edge.destination ?? '—'}</span> ·{' '}
+                        {edge.read_only === true ? 'Read-only' : edge.read_only === false ? 'Read-write' : 'Access unknown'} ·{' '}
+                        {running ? 'Current, inferred from state' : 'Configured'}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </dd>
+          </div>
+        </dl>
+      </section>
+    );
   }
 
   const network = topology.networks.find(

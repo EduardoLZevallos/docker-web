@@ -393,7 +393,7 @@ function buildGraphElements(
   const plannedIds = new Set(topology.planned_services.map((service) => service.id));
   const resolveNode = (rawId: string): string | undefined =>
     containerIds.get(rawId) ?? networkIds.get(rawId) ??
-    (plannedIds.has(rawId) ? plannedGraphId(rawId) : undefined) ?? volumeIds.get(rawId);
+    (plannedIds.has(rawId) ? plannedGraphId(rawId) : undefined);
 
   const seenEdges = new Set<string>();
   for (const edge of topology.edges) {
@@ -711,10 +711,15 @@ function layoutMembership(
       : (item.host_id ?? 'local') === hostId);
     if (containers.length === 0 && networks.length === 0 && volumes.length === 0 && plannedServices.length === 0) continue;
 
-    const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id), ...volumes.map((item) => item.id), ...plannedServices.map((item) => item.id)]);
+    const nodeIds = new Set([
+      ...containers.map((item) => containerGraphId(item.id)),
+      ...networks.map((item) => networkGraphId(item.id)),
+      ...volumes.map((item) => volumeGraphId(item.id)),
+      ...plannedServices.map((item) => plannedGraphId(item.id)),
+    ]);
     layoutMembershipSingle(cy, { containers, networks, volumes, planned_services: plannedServices }, memberships, groups);
 
-    const bandNodes = cy.nodes().filter((node) => nodeIds.has(node.data('rawId')));
+    const bandNodes = cy.nodes().filter((node) => nodeIds.has(node.id()));
     const bounds = bandNodes.boundingBox({ includeLabels: false });
     bandNodes.shift({ x: 0, y: nextTop - bounds.y1 });
     nextTop += bounds.h + 180;
