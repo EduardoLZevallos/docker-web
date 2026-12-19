@@ -123,6 +123,7 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'alpha:network-a')).toHaveCount(0);
 
   const graph = page.getByTestId('topology-graph');
+  await graph.scrollIntoViewIfNeeded();
   const bounds = await graph.boundingBox();
   if (!bounds) throw new Error('graph canvas has no bounds');
   const beforePan = await readGraphSnapshot(page);
