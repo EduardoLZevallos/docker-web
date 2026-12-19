@@ -36,7 +36,15 @@ const topology = {
       state: "exited",
       created: 1,
       ports: [],
-      networks: {},
+      networks: {
+        web: {
+          network_id: ids.network,
+          ipv4_address: "10.0.0.10",
+          ipv6_address: null,
+          ip_address: "10.0.0.10",
+          mac_address: null,
+        },
+      },
     },
   ],
   networks: [
@@ -45,10 +53,23 @@ const topology = {
       name: "web",
       driver: "bridge",
       scope: "local",
-      subnet: "10.0.0.0/24",
+      subnet: "10.99.0.0/24",
       ipam_configs: [
         { subnet: "2001:db8::/64", gateway: null },
         { subnet: "10.0.0.0/24", gateway: null },
+      ],
+      internal: false,
+      containers: [],
+    },
+    {
+      id: "b".repeat(64),
+      name: "vlan",
+      driver: "bridge",
+      scope: "local",
+      subnet: "10.1.0.0/24",
+      ipam_configs: [
+        { subnet: "10.20.0.0/24", gateway: null },
+        { subnet: "2001:db8:20::/64", gateway: null },
       ],
       internal: false,
       containers: [],
@@ -85,13 +106,34 @@ test("topology_table_reuses_filtered_inventory_and_keeps_bindings_intact", async
   await page.goto("/");
   await page.getByRole("button", { name: "Table" }).click();
 
-  // WHEN the table is sorted by name and filtered through the existing search.
+  // WHEN the IP address list and mixed-family subnet lists are sorted.
   const containers = page
     .getByTestId("topology-table")
     .locator("tbody")
     .first();
   await expect(containers.getByRole("row")).toHaveCount(2);
   await expect(containers.getByRole("row").first()).toContainText("alpha");
+  const addressesSort = page
+    .getByRole("table", { name: "Container inventory" })
+    .getByRole("columnheader", { name: /IP addresses/ })
+    .getByRole("button");
+  await addressesSort.click();
+  await expect(containers.getByRole("row").first()).toContainText("beta");
+  const subnetSort = page
+    .getByRole("table", { name: "Network inventory" })
+    .getByRole("columnheader", { name: "Subnet" })
+    .getByRole("button");
+  await subnetSort.click();
+  await expect(
+    page.getByRole("table", { name: "Network inventory" }).locator("tbody tr").first(),
+  ).toContainText("web");
+  await expect(
+    page.getByRole("table", { name: "Network inventory" }).locator("tbody tr").last(),
+  ).toContainText("vlan");
+  await expect(page.getByText("10.0.0.0/24, 2001:db8::/64")).toBeVisible();
+  await expect(page.getByText("10.20.0.0/24, 2001:db8:20::/64")).toBeVisible();
+
+  // WHEN the table is sorted by published bindings.
   const portSort = page
     .getByRole("table", { name: "Container inventory" })
     .getByRole("columnheader", { name: /Published bindings/ })
@@ -103,7 +145,6 @@ test("topology_table_reuses_filtered_inventory_and_keeps_bindings_intact", async
   await expect(containers.getByRole("row").last()).toContainText("alpha");
   await expect(page.getByText("0.0.0.0:10000 → 80/tcp")).toBeVisible();
   await expect(page.getByText("web: 10.0.0.2", { exact: true })).toHaveCount(1);
-  await expect(page.getByText("10.0.0.0/24, 2001:db8::/64")).toBeVisible();
   await expect(
     page.getByText("Docker engine (address unknown):9000 → 81/tcp"),
   ).toBeVisible();
