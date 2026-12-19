@@ -1,9 +1,13 @@
 export type {
+  AuthStatus,
   Container,
   ContainerNetworkEndpoint,
   ContainerPort,
+  EngineStatus,
   IpamConfig,
   Network,
+  PlannedService,
+  ComposeDiagnostic,
   RuntimeConfig,
   ThemeName,
   Topology,
@@ -19,14 +23,15 @@ export interface NodeSelection {
   id: string;
   project?: string;
   service?: string;
+  hostId?: string;
 }
 
 export interface DisplayTopology {
   topology: Topology;
   active: boolean;
   query: string;
+  hostId: string | null;
   networkId: string | null;
-  projectName: string | null;
   publishedOnly: boolean;
   hasMatches: boolean;
   totalContainers: number;

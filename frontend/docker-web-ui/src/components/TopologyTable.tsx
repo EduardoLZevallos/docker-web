@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { Container, Network, NodeSelection } from "../types";
+import type { Container, EngineStatus, Network, NodeSelection } from "../types";
 import {
   formatHostAddress,
   formatPort,
@@ -11,6 +11,7 @@ import { parseIpAddress } from "../utils/ipAddress";
 import "./TopologyTable.css";
 
 type SortKey =
+  | "host"
   | "name"
   | "state"
   | "project"
@@ -25,6 +26,7 @@ type SortDirection = "ascending" | "descending";
 interface TopologyTableProps {
   containers: Container[];
   networks: Network[];
+  hosts: EngineStatus[];
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection) => void;
   emptyContainerMessage: string;
@@ -195,12 +197,43 @@ function formatTableBinding(
 function TopologyTable({
   containers,
   networks,
+  hosts,
   selection,
   onSelect,
   emptyContainerMessage,
   emptyNetworkMessage,
   networkMemberCounts,
 }: TopologyTableProps) {
+  const hostLabel = (hostId: string | null | undefined) =>
+    hostId
+      ? hosts.find((host) => host.id === hostId)?.name ?? hostId
+      : "—";
+  const containerNameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const container of containers) {
+      const name = container.name || container.id;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return counts;
+  }, [containers]);
+  const networkNameCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const network of networks) {
+      const name = network.name || network.id;
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return counts;
+  }, [networks]);
+  const projectHosts = useMemo(() => {
+    const byProject = new Map<string, Set<string | null>>();
+    for (const container of containers) {
+      if (!container.compose_project) continue;
+      const projectHostsForName = byProject.get(container.compose_project) ?? new Set();
+      projectHostsForName.add(container.host_id ?? null);
+      byProject.set(container.compose_project, projectHostsForName);
+    }
+    return byProject;
+  }, [containers]);
   const [containerSort, setContainerSort] = useState<{
     key: SortKey;
     direction: SortDirection;
@@ -230,6 +263,8 @@ function TopologyTable({
         containerSort.direction,
         (container, key) => {
           switch (key) {
+            case "host":
+              return hostLabel(container.host_id);
             case "name":
               return container.name || container.id;
             case "state":
@@ -264,7 +299,7 @@ function TopologyTable({
           container.id,
         ],
       ),
-    [containers, containerSort],
+    [containers, containerSort, hosts],
   );
   const sortedNetworks = useMemo(
     () =>
@@ -274,6 +309,8 @@ function TopologyTable({
         networkSort.direction,
         (network, key) => {
           switch (key) {
+            case "host":
+              return hostLabel(network.host_id);
             case "name":
               return network.name || network.id;
             case "driver":
@@ -292,7 +329,7 @@ function TopologyTable({
         },
         (network) => [network.scope, network.name, network.id],
       ),
-    [networks, networkSort, networkMemberCounts],
+    [networks, networkSort, networkMemberCounts, hosts],
   );
   const header = (
     key: SortKey,
@@ -332,6 +369,7 @@ function TopologyTable({
         <table aria-label="Container inventory">
           <thead>
             <tr>
+              {header("host", "Host", "container")}
               {header("name", "Name", "container")}
               {header("state", "State", "container")}
               {header("project", "Project", "container")}
@@ -350,6 +388,7 @@ function TopologyTable({
                     : ""
                 }
               >
+                <td>{hostLabel(container.host_id)}</td>
                 <th scope="row">
                   <button
                     type="button"
@@ -357,6 +396,11 @@ function TopologyTable({
                     aria-pressed={
                       selection?.kind === "container" &&
                       selection.id === container.id
+                    }
+                    aria-label={
+                      (containerNameCounts.get(container.name || container.id) ?? 0) > 1
+                        ? `Select container ${container.name || container.id} on ${hostLabel(container.host_id)}`
+                        : undefined
                     }
                     onClick={() =>
                       onSelect({ kind: "container", id: container.id })
@@ -366,7 +410,13 @@ function TopologyTable({
                   </button>
                 </th>
                 <td>{textOrDash(container.state || container.status)}</td>
-                <td>{textOrDash(container.compose_project)}</td>
+                <td>
+                  {container.compose_project
+                    ? (projectHosts.get(container.compose_project)?.size ?? 0) > 1
+                      ? `${container.compose_project} · ${hostLabel(container.host_id)}`
+                      : container.compose_project
+                    : "—"}
+                </td>
                 <td>
                   {containerAddressEntries(container)
                     .map(([network, address]) => `${network}: ${address}`)
@@ -399,6 +449,7 @@ function TopologyTable({
         <table aria-label="Network inventory">
           <thead>
             <tr>
+              {header("host", "Host", "network")}
               {header("name", "Name", "network")}
               {header("driver", "Driver", "network")}
               {header("subnet", "Subnet", "network")}
@@ -417,6 +468,7 @@ function TopologyTable({
                     : ""
                 }
               >
+                <td>{hostLabel(network.host_id)}</td>
                 <th scope="row">
                   <button
                     type="button"
@@ -424,6 +476,11 @@ function TopologyTable({
                     aria-pressed={
                       selection?.kind === "network" &&
                       selection.id === network.id
+                    }
+                    aria-label={
+                      (networkNameCounts.get(network.name || network.id) ?? 0) > 1
+                        ? `Select network ${network.name || network.id} on ${hostLabel(network.host_id)}`
+                        : undefined
                     }
                     onClick={() =>
                       onSelect({ kind: "network", id: network.id })
