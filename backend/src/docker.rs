@@ -16,6 +16,7 @@ use tokio::sync::{Mutex, OnceCell, broadcast};
 use crate::config::{Config, ConfigError, DockerEndpoint, parse_docker_endpoint};
 
 const ENGINE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const EVENT_RECONCILE_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
@@ -121,10 +122,10 @@ fn reconciliation_event(engine_id: &str) -> TopologyEvent {
 async fn wait_or_stop(
     shutdown: &mut tokio::sync::watch::Receiver<bool>,
     duration: std::time::Duration,
-) {
+) -> bool {
     tokio::select! {
-        _ = shutdown.changed() => {},
-        _ = tokio::time::sleep(duration) => {},
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+        _ = tokio::time::sleep(duration) => *shutdown.borrow(),
     }
 }
 
@@ -253,12 +254,15 @@ impl DockerClient {
             let mut stop = shutdown.clone();
             tokio::spawn(async move {
                 let mut backoff = std::time::Duration::from_secs(1);
+                let mut reconciliation_pending = true;
                 loop {
-                    if *stop.borrow() {
+                    if *stop.borrow() || stop.has_changed().is_err() {
                         break;
                     }
                     let Ok(client) = engine.client().await else {
-                        wait_or_stop(&mut stop, backoff).await;
+                        if wait_or_stop(&mut stop, backoff).await {
+                            break;
+                        }
                         backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                         continue;
                     };
@@ -266,41 +270,60 @@ impl DockerClient {
                     filters.insert("type", vec!["container", "network"]);
                     let mut stream =
                         client.events(Some(EventsOptionsBuilder::new().filters(&filters).build()));
-                    let _ = events.send(reconciliation_event(&engine.id));
                     let mut pending = HashMap::new();
                     let connected = tokio::time::Instant::now();
-                    let reconcile_after_connect =
-                        tokio::time::sleep(std::time::Duration::from_secs(5));
-                    tokio::pin!(reconcile_after_connect);
-                    let mut did_reconcile_after_connect = false;
+                    let quiet_reconciliation = tokio::time::sleep(EVENT_RECONCILE_GRACE);
+                    tokio::pin!(quiet_reconciliation);
+                    let mut stream_established = false;
                     let mut flush_at: Option<tokio::time::Instant> = None;
                     loop {
                         tokio::select! {
-                            _ = stop.changed() => if *stop.borrow() { return; },
-                            _ = &mut reconcile_after_connect, if !did_reconcile_after_connect => {
-                                did_reconcile_after_connect = true;
-                                let _ = events.send(reconciliation_event(&engine.id));
+                            changed = stop.changed() => if changed.is_err() || *stop.borrow() { return; },
+                            _ = &mut quiet_reconciliation, if !stream_established => {
+                                stream_established = true;
+                                if reconciliation_pending {
+                                    let _ = events.send(reconciliation_event(&engine.id));
+                                    reconciliation_pending = false;
+                                }
                             },
                             _ = tokio::time::sleep_until(flush_at.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if flush_at.is_some() => {
                                 for (_, event) in pending.drain() { let _ = events.send(event); }
                                 flush_at = None;
                             },
                             message = stream.next() => match message {
-                                Some(Ok(message)) => if let Some(event) = sanitized_event(message, &engine.id, scoped) {
-                                    let key = (event.kind, event.resource_id.clone());
-                                    if pending.len() < 32 || pending.contains_key(&key) { pending.insert(key, event); }
-                                    else { pending.clear(); pending.insert(("reconcile", None), reconciliation_event(&engine.id)); }
-                                    flush_at.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(200));
+                                Some(Ok(message)) => {
+                                    if !stream_established {
+                                        stream_established = true;
+                                        if reconciliation_pending {
+                                            let _ = events.send(reconciliation_event(&engine.id));
+                                            reconciliation_pending = false;
+                                        }
+                                    }
+                                    if let Some(event) = sanitized_event(message, &engine.id, scoped) {
+                                        let key = (event.kind, event.resource_id.clone());
+                                        if pending.len() < 32 || pending.contains_key(&key) { pending.insert(key, event); }
+                                        else { pending.clear(); pending.insert(("reconcile", None), reconciliation_event(&engine.id)); }
+                                        flush_at.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(200));
+                                    }
                                 },
-                                Some(Err(error)) => { log::warn!("Docker events unavailable for Engine {}: {error}", engine.id); break; },
-                                None => break,
+                                Some(Err(error)) => {
+                                    if stream_established { reconciliation_pending = true; }
+                                    log::warn!("Docker events unavailable for Engine {}: {error}", engine.id);
+                                    break;
+                                },
+                                None => {
+                                    if stream_established { reconciliation_pending = true; }
+                                    break;
+                                },
                             }
                         }
                     }
                     if connected.elapsed() >= std::time::Duration::from_secs(10) {
                         backoff = std::time::Duration::from_secs(1);
                     }
-                    wait_or_stop(&mut stop, backoff).await;
+                    if wait_or_stop(&mut stop, backoff).await {
+                        break;
+                    }
                     backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                 }
             });
