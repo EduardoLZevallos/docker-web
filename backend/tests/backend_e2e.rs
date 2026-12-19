@@ -552,6 +552,35 @@ async fn topology_events_private_dind_reconnect_reconciles_and_resumes_invalidat
                 .unwrap();
             assert!(String::from_utf8_lossy(&first).contains("reconcile"));
 
+            // GIVEN a delivered Docker event that proves the watcher is attached before outage.
+            let marker = fixtures::create_container(
+                h,
+                &h.unique_name("events-established"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                None,
+                "events-established",
+            )
+            .await;
+            let mut marker_frame = String::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !marker_frame.contains(&marker.id) {
+                    if let Some(chunk) = body.next().await {
+                        marker_frame.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                    }
+                }
+            })
+            .await
+            .expect("a live Docker event proves the watcher is established");
+            h.docker
+                .remove_container(
+                    &marker.id,
+                    None::<bollard::query_parameters::RemoveContainerOptions>,
+                )
+                .await
+                .unwrap();
+
             // WHEN the isolated event source is interrupted and its DinD daemon reconnects
             h.stop_dind().await;
             tokio::time::sleep(Duration::from_secs(2)).await;
