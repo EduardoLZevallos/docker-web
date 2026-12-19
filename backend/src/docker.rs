@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
 use bollard::models::{ContainerSummary, PortTypeEnum};
 use bollard::query_parameters::{
-    EventsOptionsBuilder, ListContainersOptionsBuilder, ListNetworksOptions,
+    EventsOptionsBuilder, ListContainersOptionsBuilder, ListNetworksOptions, ListVolumesOptions,
 };
 use bollard::{ClientVersion, Docker};
 use futures_util::StreamExt;
@@ -79,6 +79,9 @@ fn sanitized_event(
                 "create" | "destroy" | "remove" | "connect" | "disconnect"
             ),
         ),
+        bollard::models::EventMessageTypeEnum::VOLUME => {
+            ("volume", matches!(action, "create" | "destroy"))
+        }
         _ => return None,
     };
     let health = kind == "container" && action.starts_with("health_status:");
@@ -293,7 +296,7 @@ impl DockerClient {
                         continue;
                     };
                     let mut filters = HashMap::new();
-                    filters.insert("type", vec!["container", "network"]);
+                    filters.insert("type", vec!["container", "network", "volume"]);
                     let mut stream =
                         client.events(Some(EventsOptionsBuilder::new().filters(&filters).build()));
                     let mut pending = HashMap::new();
@@ -534,6 +537,73 @@ impl DockerClient {
         }
     }
 
+    /// List named volumes on every configured engine without affecting its
+    /// container and network availability status.
+    pub async fn list_volumes(&self) -> (Vec<VolumeInfo>, bool) {
+        let scope_ids = self.engines.len() > 1;
+        let results = join_all(self.engines.iter().map(|engine| async move {
+            let result = match engine.client().await {
+                Ok(client) => Self::data_read(
+                    engine,
+                    &client,
+                    client.list_volumes(None::<ListVolumesOptions>),
+                )
+                .await
+                .map(|response| {
+                    let degraded = response.volumes.is_none()
+                        || response
+                            .warnings
+                            .as_ref()
+                            .is_some_and(|warnings| !warnings.is_empty());
+                    let mut seen = HashSet::new();
+                    let volumes = response
+                        .volumes
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|volume| !volume.labels.contains_key("com.docker.volume.anonymous"))
+                        .filter(|volume| {
+                            !volume.name.trim().is_empty() && seen.insert(volume.name.clone())
+                        })
+                        .map(|volume| VolumeInfo {
+                            host_id: Some(engine.id.clone()),
+                            id: if scope_ids {
+                                format!("{}:{}", engine.id, volume.name)
+                            } else {
+                                volume.name.clone()
+                            },
+                            name: volume.name,
+                            driver: volume.driver,
+                            scope: volume.scope.map(|scope| scope.to_string()),
+                        })
+                        .collect::<Vec<_>>();
+                    (volumes, degraded)
+                }),
+                Err(error) => Err(error.into()),
+            };
+            (engine, result)
+        }))
+        .await;
+
+        let mut volumes = Vec::new();
+        let mut degraded = false;
+        for (engine, result) in results {
+            match result {
+                Ok((engine_volumes, warned)) => {
+                    degraded |= warned;
+                    volumes.extend(engine_volumes);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Named volume inventory unavailable for Docker Engine {}: {error}",
+                        engine.id
+                    );
+                    degraded = true;
+                }
+            }
+        }
+        (volumes, degraded)
+    }
+
     async fn fetch_containers_with_client(
         engine: &EngineClient,
         client: &Docker,
@@ -691,6 +761,21 @@ impl DockerClient {
                     })
                     .collect()
             },
+            mounts: c
+                .mounts
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|mount| {
+                    let kind = mount.typ.map(|kind| kind.to_string())?;
+                    let destination = normalize_optional_string(mount.destination)?;
+                    Some(MountInfo {
+                        kind,
+                        name: normalize_optional_string(mount.name),
+                        destination,
+                        read_only: mount.rw.map(|rw| !rw),
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -852,6 +937,27 @@ pub struct ContainerInfo {
     pub ports: Vec<PortInfo>,
     /// Map of network name to attachment details.
     pub networks: HashMap<String, ContainerNetworkInfo>,
+    /// Mount metadata with private host source paths omitted.
+    pub mounts: Vec<MountInfo>,
+}
+
+/// Safe mount metadata returned by Docker's container list endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MountInfo {
+    pub kind: String,
+    pub name: Option<String>,
+    pub destination: String,
+    pub read_only: Option<bool>,
+}
+
+/// Named volume metadata from Docker's volume list endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VolumeInfo {
+    pub host_id: Option<String>,
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: Option<String>,
 }
 
 impl ContainerInfo {

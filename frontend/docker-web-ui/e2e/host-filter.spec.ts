@@ -93,6 +93,7 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
       .toContain(betaContainerNodeId);
     await hostFilter.selectOption('beta');
     const canvas = page.getByTestId('topology-graph');
+    await canvas.scrollIntoViewIfNeeded();
     const bounds = await canvas.boundingBox();
     if (!bounds) throw new Error('graph canvas has no bounds');
     const beforePan = await readGraphSnapshot(page);

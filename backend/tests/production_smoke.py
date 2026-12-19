@@ -115,19 +115,19 @@ def verify_proxy(inner, proxy):
     containers = json.loads(curl("--fail", "http://localhost/containers/json").stdout)
     require(isinstance(containers, list), "proxy container inventory is not a list")
     for path in ("/v1.44/_ping", "/containers/json?all=true&size=false",
-                 "/v1.44/containers/json?all=false&size=false", "/v1.44/networks"):
+                 "/v1.44/containers/json?all=false&size=false", "/v1.44/networks", "/volumes", "/v1.44/volumes"):
         curl("--fail", f"http://localhost{path}")
     for path in ("/containers/json?all=true&size=false&probe=1", "/containers/json?all=True&size=false",
-                 "/_ping?x=1", "/networks?x=1"):
+                 "/_ping?x=1", "/networks?x=1", "/volumes?all=1"):
         code = curl_status(inner, proxy, "GET", path)
         require(code == b"400", f"unexpected query status for {path}: {code!r}")
-    for method, path, expected in (("GET", "/version", b"403"), ("GET", "/v1.45/events?filters=%7B%7D", b"403"), ("POST", "/_ping", b"405")):
+    for method, path, expected in (("GET", "/version", b"403"), ("GET", "/volumes/named-volume/json", b"403"), ("POST", "/volumes/create", b"405"), ("GET", "/v1.45/events?filters=%7B%7D", b"403"), ("POST", "/_ping", b"405")):
         code = curl_status(inner, proxy, method, path)
         require(code == expected, f"unexpected status for {method} {path}: {code!r}")
 
-    # GIVEN the proxy's one canonical container/network event filter
+    # GIVEN the proxy's one canonical container/network/volume event filter
     # WHEN the supported event paths are opened and malformed filters are requested
-    event_filter = "filters=%7B%22type%22%3A%5B%22container%22%2C%22network%22%5D%7D"
+    event_filter = "filters=%7B%22type%22%3A%5B%22container%22%2C%22network%22%2C%22volume%22%5D%7D"
     for path in (f"/events?{event_filter}", f"/v1.44/events?{event_filter}"):
         result = inner(
             "exec", proxy, "curl", "--silent", "--show-error", "--max-time", "1",

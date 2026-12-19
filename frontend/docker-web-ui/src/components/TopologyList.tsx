@@ -1,4 +1,4 @@
-import type { Container, ContainerPort, EngineStatus, Network, NodeSelection, PlannedService } from '../types';
+import type { Container, ContainerPort, EngineStatus, Network, NodeSelection, PlannedService, Volume } from '../types';
 import { composeProjectKey, formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyList.css';
 
@@ -6,6 +6,8 @@ interface TopologyListProps {
   containers: Container[];
   plannedServices: PlannedService[];
   networks: Network[];
+  volumes: Volume[];
+  volumesUnavailable?: boolean;
   hosts: EngineStatus[];
   selection: NodeSelection | null;
   onSelect: (selection: NodeSelection) => void;
@@ -20,6 +22,8 @@ function TopologyList({
   containers,
   plannedServices,
   networks,
+  volumes,
+  volumesUnavailable = false,
   hosts,
   selection,
   onSelect,
@@ -193,6 +197,17 @@ function TopologyList({
               );
             })}
           </ul>
+        )}
+      </div>
+
+      <div className="topology-list-group" data-testid="topology-list-volumes">
+        <h3>Named volumes</h3>
+        {volumes.length === 0 ? <p className="list-empty">{volumesUnavailable ? 'Named volume inventory unavailable.' : 'No named volumes.'}</p> : (
+          <ul className="node-list">{volumes.map((volume) => {
+            const selected = selection?.kind === 'volume' && selection.id === volume.id;
+            const host = hosts.find((item) => item.id === volume.host_id);
+            return <li key={volume.id}><button type="button" className={`node-list-button ${selected ? 'is-selected' : ''}`} onClick={() => onSelect({ kind: 'volume', id: volume.id })} aria-pressed={selected} aria-label={`Select volume ${volume.name}${host ? ` on ${host.name}` : ''}`} data-testid={`node-select-volume-${volume.id}`} data-node-kind="volume" data-node-id={volume.id}><span className="node-list-name">{volume.name}</span><span className="node-list-meta">{volume.driver}{volume.scope ? ` · ${volume.scope}` : ''}{host ? ` · ${host.name}` : ''}</span></button></li>;
+          })}</ul>
         )}
       </div>
     </section>

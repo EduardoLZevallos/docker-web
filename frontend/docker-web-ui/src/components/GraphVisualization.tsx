@@ -9,6 +9,7 @@ import './GraphVisualization.css';
 const CONTAINER_NODE_PREFIX = 'container:';
 const NETWORK_NODE_PREFIX = 'network:';
 const PLANNED_NODE_PREFIX = 'planned-service:';
+const VOLUME_NODE_PREFIX = 'volume:';
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 4;
 const ZOOM_STEP = 1.2;
@@ -73,7 +74,7 @@ interface GraphEdgeData {
   target: string;
   rawSource: string;
   rawTarget: string;
-  kind: 'membership' | 'namespace_share' | 'compose_dependency';
+  kind: 'membership' | 'namespace_share' | 'compose_dependency' | 'mount';
   label: string;
 }
 
@@ -91,6 +92,10 @@ function networkGraphId(rawId: string): string {
 
 function plannedGraphId(rawId: string): string {
   return `${PLANNED_NODE_PREFIX}${rawId}`;
+}
+
+function volumeGraphId(rawId: string): string {
+  return `${VOLUME_NODE_PREFIX}${rawId}`;
 }
 
 function membershipIndex(topology: Topology): Map<string, Set<string>> {
@@ -330,6 +335,7 @@ function buildGraphElements(
   const elements: GraphElementDefinition[] = [];
   const containerIds = new Map<string, string>();
   const networkIds = new Map<string, string>();
+  const volumeIds = new Map<string, string>();
 
   for (const container of topology.containers) {
     const internalId = containerGraphId(container.id);
@@ -366,6 +372,12 @@ function buildGraphElements(
     });
   }
 
+  for (const volume of topology.volumes) {
+    const internalId = volumeGraphId(volume.id);
+    volumeIds.set(volume.id, internalId);
+    elements.push({ group: 'nodes', data: { id: internalId, rawId: volume.id, kind: 'volume', label: volume.name, group: 'none', systemNetwork: false, host_id: volume.host_id } });
+  }
+
   for (const service of topology.planned_services) {
     elements.push({
       group: 'nodes',
@@ -385,11 +397,12 @@ function buildGraphElements(
 
   const seenEdges = new Set<string>();
   for (const edge of topology.edges) {
-    const source = edge.kind === 'namespace_share'
+    const source = edge.kind === 'namespace_share' || edge.kind === 'mount'
       ? containerIds.get(edge.source)
       : resolveNode(edge.source);
     const target = edge.kind === 'namespace_share'
       ? containerIds.get(edge.target)
+      : edge.kind === 'mount' ? volumeIds.get(edge.target)
       : resolveNode(edge.target);
     if (!source || !target) {
       continue;
@@ -398,7 +411,7 @@ function buildGraphElements(
     const kind = edge.kind ?? 'membership';
     const id = kind === 'membership'
       ? `edge:${source}->${target}`
-      : `edge:${kind}:${source}->${target}`;
+      : `edge:${kind}:${source}->${target}${kind === 'mount' ? `:${edge.destination ?? ''}` : ''}`;
     if (seenEdges.has(id)) {
       continue;
     }
@@ -513,6 +526,10 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
       },
     },
     {
+      selector: 'node[kind = "volume"]',
+      style: { shape: 'diamond', width: 34, height: 34, 'background-color': color('--network-fill'), 'border-color': color('--network-key'), color: color('--network-text') },
+    },
+    {
       selector: 'node[kind = "network"][?systemNetwork]',
       style: {
         shape: 'hexagon',
@@ -560,6 +577,10 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
         'text-background-padding': '2px',
         color: color('--text'),
       },
+    },
+    {
+      selector: 'edge[kind = "mount"]',
+      style: { 'line-style': 'dashed', 'line-color': color('--network-key'), 'target-arrow-shape': 'triangle', 'target-arrow-color': color('--network-key'), 'arrow-scale': 0.8 },
     },
     {
       selector: 'edge[kind = "compose_dependency"]',
@@ -632,7 +653,7 @@ function applySelection(
       ? containerGraphId(selection.id)
       : selection.kind === 'network'
         ? networkGraphId(selection.id)
-        : plannedGraphId(selection.id);
+        : selection.kind === 'volume' ? volumeGraphId(selection.id) : plannedGraphId(selection.id);
   let node: cytoscape.CollectionReturnValue = cy.$id(internalId);
   if (node.length === 0 && selection.kind === 'planned-service' && selection.project && selection.service) {
     const representative = composeServiceInstances(
@@ -670,6 +691,7 @@ function layoutMembership(
   const knownHostIds = new Set(hostIds);
   const hasUnscopedNodes = topology.containers.some((item) => !item.host_id || !knownHostIds.has(item.host_id)) ||
     topology.networks.some((item) => !item.host_id || !knownHostIds.has(item.host_id)) ||
+    topology.volumes.some((item) => !item.host_id || !knownHostIds.has(item.host_id)) ||
     topology.planned_services.some((item) => !knownHostIds.has(item.host_id ?? 'local'));
   const bands: Array<string | null> = [...hostIds, ...(hasUnscopedNodes ? [null] : [])];
   let nextTop = 0;
@@ -681,15 +703,23 @@ function layoutMembership(
     const networks = topology.networks.filter((item) => hostId === null
       ? !item.host_id || !knownHostIds.has(item.host_id)
       : item.host_id === hostId);
+    const volumes = topology.volumes.filter((item) => hostId === null
+      ? !item.host_id || !knownHostIds.has(item.host_id)
+      : item.host_id === hostId);
     const plannedServices = topology.planned_services.filter((item) => hostId === null
       ? !knownHostIds.has(item.host_id ?? 'local')
       : (item.host_id ?? 'local') === hostId);
-    if (containers.length === 0 && networks.length === 0 && plannedServices.length === 0) continue;
+    if (containers.length === 0 && networks.length === 0 && volumes.length === 0 && plannedServices.length === 0) continue;
 
-    const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id), ...plannedServices.map((item) => item.id)]);
-    layoutMembershipSingle(cy, { containers, networks, planned_services: plannedServices }, memberships, groups);
+    const nodeIds = new Set([
+      ...containers.map((item) => containerGraphId(item.id)),
+      ...networks.map((item) => networkGraphId(item.id)),
+      ...volumes.map((item) => volumeGraphId(item.id)),
+      ...plannedServices.map((item) => plannedGraphId(item.id)),
+    ]);
+    layoutMembershipSingle(cy, { containers, networks, volumes, planned_services: plannedServices }, memberships, groups);
 
-    const bandNodes = cy.nodes().filter((node) => nodeIds.has(node.data('rawId')));
+    const bandNodes = cy.nodes().filter((node) => nodeIds.has(node.id()));
     const bounds = bandNodes.boundingBox({ includeLabels: false });
     bandNodes.shift({ x: 0, y: nextTop - bounds.y1 });
     nextTop += bounds.h + 180;
@@ -698,7 +728,7 @@ function layoutMembership(
 
 function layoutMembershipSingle(
   cy: cytoscape.Core,
-  topology: Pick<Topology, 'containers' | 'networks' | 'planned_services'>,
+  topology: Pick<Topology, 'containers' | 'networks' | 'volumes' | 'planned_services'>,
   memberships: Map<string, Set<string>>,
   groups: Map<string, ContainerGroup>,
 ): void {
@@ -785,6 +815,13 @@ function layoutMembershipSingle(
     cy.getElementById(plannedGraphId(service.id)).position({
       x: isolatedOrigin + (index % isolatedColumns) * slotStepX,
       y: isolatedTop + Math.floor(index / isolatedColumns) * slotStepY,
+    });
+  });
+  const volumeTop = isolatedTop + (Math.ceil(topology.planned_services.length / isolatedColumns) + 1) * slotStepY;
+  topology.volumes.forEach((volume, index) => {
+    cy.getElementById(volumeGraphId(volume.id)).position({
+      x: isolatedOrigin + (index % isolatedColumns) * slotStepX,
+      y: volumeTop + Math.floor(index / isolatedColumns) * slotStepY,
     });
   });
 }
@@ -875,7 +912,7 @@ function GraphVisualization({
       const kind = node.data('kind');
       if (
         typeof rawId === 'string' &&
-        (kind === 'container' || kind === 'network' || kind === 'planned-service')
+        (kind === 'container' || kind === 'network' || kind === 'planned-service' || kind === 'volume')
       ) {
         if (kind === 'planned-service') {
           const project = node.data('project');
@@ -990,7 +1027,7 @@ function GraphVisualization({
   };
 
   const nodeCount = topology
-    ? topology.containers.length + topology.networks.length + topology.planned_services.length
+    ? topology.containers.length + topology.networks.length + topology.planned_services.length + topology.volumes.length
     : 0;
   const showEmptyState = nodeCount === 0;
   const noMembershipCount = useMemo(() => {
@@ -1017,7 +1054,7 @@ function GraphVisualization({
         <div>
           <h2 id="graph-heading">Docker network membership</h2>
           <p className="graph-subtitle" data-testid="graph-membership-note">
-            Select a container, network, or planned service to see its details. Compose dependency edges show configured startup ordering and conditions; they do not show runtime health, traffic, or reachability. Namespace edges show Docker's
+            Select a container, network, named volume, or planned service to see its details. Compose dependency edges show configured startup ordering and conditions; they do not show runtime health, traffic, or reachability. Namespace edges show Docker's
             saved network configuration. They do not prove current namespace
             identity, traffic, or reachability.
           </p>
@@ -1036,8 +1073,16 @@ function GraphVisualization({
               Network
             </span>
             <span className="legend-item">
+              <span className="legend-icon volume-icon" aria-hidden="true" />
+              Named volume
+            </span>
+            <span className="legend-item">
               <span className="legend-icon edge-icon" aria-hidden="true" />
               Membership edge
+            </span>
+            <span className="legend-item">
+              <span className="legend-icon mount-edge-icon" aria-hidden="true" />
+              Volume mount
             </span>
             <span className="legend-item">
               <span className="legend-icon namespace-edge-icon" aria-hidden="true" />
