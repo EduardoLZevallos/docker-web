@@ -187,7 +187,9 @@ export function graphEdgeInternalId(
       `edge ${edge.containerId}->${edge.networkId} references an unknown Docker node`,
     );
   }
-  return `edge:${edge.kind ?? 'membership'}:${sourceKind}:${edge.containerId}->${targetKind}:${edge.networkId}`;
+  return edge.kind === 'namespace_share'
+    ? `edge:namespace_share:${sourceKind}:${edge.containerId}->${targetKind}:${edge.networkId}`
+    : `edge:${sourceKind}:${edge.containerId}->${targetKind}:${edge.networkId}`;
 }
 
 export function expectedContainer(
