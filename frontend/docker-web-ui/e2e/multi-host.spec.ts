@@ -40,6 +40,8 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'beta:network-b')).toBeVisible();
   await expect(listButton(page, 'network', 'gamma:network-only')).toBeVisible();
 
+  // GIVEN duplicate container and network names exist on two configured hosts.
+  // WHEN the table view is selected and a host-specific container is chosen.
   await page.getByRole('button', { name: 'Table', exact: true }).click();
   const containerTable = page.getByRole('table', { name: 'Container inventory' });
   const networkTable = page.getByRole('table', { name: 'Network inventory' });
@@ -64,6 +66,8 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(betaNetworkRow.getByRole('cell').first()).toHaveText('Beta');
   await containerTable.getByRole('button', { name: 'Select container same-name on Alpha' }).click();
   await expect(page.getByTestId('details-container-host')).toHaveText('Alpha');
+
+  // THEN filtering to Beta leaves its duplicate row visible and labels it with Beta.
   await hostFilter.selectOption('beta');
   await expect(containerTable.getByRole('row').filter({ hasText: 'same-name' })).toHaveCount(1);
   await expect(containerTable.getByRole('cell').filter({ hasText: 'Beta' })).toHaveCount(1);
