@@ -153,12 +153,24 @@ function distinctEndpointAddresses(endpoint: Container["networks"][string]): str
   return [endpoint.ipv4_address, endpoint.ipv6_address, endpoint.ip_address]
     .filter((address): address is string => Boolean(address))
     .filter((address) => {
-      const parsed = parseIpAddress(address);
-      const key = parsed ? `${parsed.kind()}:${parsed.toByteArray().join(".")}` : address;
+      const key = canonicalAddressKey(address);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
+}
+
+function canonicalAddressKey(address: string): string {
+  const parsed = parseIpAddress(address);
+  return parsed ? `${parsed.kind()}:${parsed.toByteArray().join(".")}` : address;
+}
+
+function containerAddressEntries(container: Container): Array<[string, string]> {
+  return Object.entries(container.networks).flatMap(([network, endpoint]) =>
+    distinctEndpointAddresses(endpoint).map(
+      (address): [string, string] => [network, address],
+    ),
+  );
 }
 
 function networkSubnets(network: Network): string[] {
@@ -225,9 +237,14 @@ function TopologyTable({
             case "project":
               return container.compose_project;
             case "addresses":
-              const addresses = Object.values(container.networks)
-                .flatMap(distinctEndpointAddresses)
-                .filter((address, index, all) => all.indexOf(address) === index)
+              const addresses = [
+                ...new Map(
+                  containerAddressEntries(container).map(([, address]) => [
+                    canonicalAddressKey(address),
+                    address,
+                  ]),
+                ).values(),
+              ]
                 .sort(compareIp);
               return addresses.length > 0 ? addresses : null;
             case "ports":
@@ -351,12 +368,8 @@ function TopologyTable({
                 <td>{textOrDash(container.state || container.status)}</td>
                 <td>{textOrDash(container.compose_project)}</td>
                 <td>
-                  {Object.entries(container.networks)
-                    .flatMap(([network, endpoint]) =>
-                      distinctEndpointAddresses(endpoint).map(
-                        (address) => `${network}: ${address}`,
-                      ),
-                    )
+                  {containerAddressEntries(container)
+                    .map(([network, address]) => `${network}: ${address}`)
                     .join(", ") || "—"}
                 </td>
                 <td>
