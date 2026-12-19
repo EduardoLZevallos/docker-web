@@ -17,8 +17,8 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
   });
   const alphaNetworkNodeId = `alpha:${alphaNetwork.id}`;
   const alphaContainerNodeId = `alpha:${alphaContainer.id}`;
-  const betaNetwork = networkName;
-  const betaContainer = containerName;
+  const betaNetwork = alphaNetwork.name;
+  const betaContainer = alphaContainer.name;
   let betaNetworkId = '';
   let betaContainerId = '';
 
@@ -43,14 +43,14 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
     await page.getByRole('button', { name: 'Table', exact: true }).click();
     const containerTable = page.getByRole('table', { name: 'Container inventory' });
     const alphaContainerRow = containerTable
-      .getByRole('button', { name: `Select container ${containerName} on Alpha` })
+      .getByRole('button', { name: `Select container ${alphaContainer.name} on Alpha` })
       .locator('xpath=ancestor::tr');
     const betaContainerRow = containerTable
-      .getByRole('button', { name: `Select container ${containerName} on Beta` })
+      .getByRole('button', { name: `Select container ${alphaContainer.name} on Beta` })
       .locator('xpath=ancestor::tr');
     await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
     await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
-    await betaContainerRow.getByRole('button', { name: `Select container ${containerName} on Beta` }).click();
+    await betaContainerRow.getByRole('button', { name: `Select container ${alphaContainer.name} on Beta` }).click();
     await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
     await page.getByRole('button', { name: 'Graph', exact: true }).click();
 

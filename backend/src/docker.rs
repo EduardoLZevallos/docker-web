@@ -143,12 +143,19 @@ enum EngineConnection {
 }
 
 #[derive(Clone)]
+enum EventConnection {
+    Shared,
+    Unix { path: String, timeout: u64 },
+}
+
+#[derive(Clone)]
 struct EngineClient {
     id: String,
     name: String,
     lan_address: Option<String>,
     lan_subnets: Vec<String>,
     connection: EngineConnection,
+    event_connection: EventConnection,
     named: bool,
 }
 
@@ -166,6 +173,15 @@ impl EngineClient {
                 })
                 .await
                 .cloned(),
+        }
+    }
+
+    async fn event_client(&self) -> Result<Docker, bollard::errors::Error> {
+        match &self.event_connection {
+            EventConnection::Shared => self.client().await,
+            EventConnection::Unix { path, timeout } => {
+                Docker::connect_with_socket(path, *timeout, &docker_api_version())
+            }
         }
     }
 }
@@ -207,6 +223,10 @@ impl DockerClient {
                     config.docker_timeout_seconds,
                     &version,
                 )?),
+                event_connection: EventConnection::Unix {
+                    path: config.docker_socket_path.clone(),
+                    timeout: config.docker_timeout_seconds,
+                },
                 named: false,
             }]
         } else {
@@ -214,17 +234,23 @@ impl DockerClient {
                 .docker_hosts
                 .iter()
                 .map(|host| {
-                    let connection = Self::connect_endpoint(
-                        parse_docker_endpoint(host)?,
-                        config.docker_timeout_seconds,
-                        &version,
-                    )?;
+                    let endpoint = parse_docker_endpoint(host)?;
+                    let event_connection = match &endpoint {
+                        DockerEndpoint::Unix { path } => EventConnection::Unix {
+                            path: (*path).to_owned(),
+                            timeout: config.docker_timeout_seconds,
+                        },
+                        DockerEndpoint::MutualTls { .. } => EventConnection::Shared,
+                    };
+                    let connection =
+                        Self::connect_endpoint(endpoint, config.docker_timeout_seconds, &version)?;
                     Ok(EngineClient {
                         id: host.id.clone(),
                         name: host.name.clone(),
                         lan_address: host.lan_address.clone(),
                         lan_subnets: host.lan_subnets.clone(),
                         connection,
+                        event_connection,
                         named: true,
                     })
                 })
@@ -262,7 +288,7 @@ impl DockerClient {
                     if *stop.borrow() || stop.has_changed().is_err() {
                         break;
                     }
-                    let Ok(client) = engine.client().await else {
+                    let Ok(client) = engine.event_client().await else {
                         if wait_or_stop(&mut stop, backoff).await {
                             break;
                         }

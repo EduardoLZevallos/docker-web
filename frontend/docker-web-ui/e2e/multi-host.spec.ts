@@ -23,11 +23,25 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
       ],
       timestamp: '2026-12-07T10:00:00Z',
   };
-  await page.route('**/api/topology', (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify(topologyResponse),
-  }));
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const body = path === '/api/auth/status'
+      ? { enabled: false, authenticated: true }
+      : path === '/api/config'
+        ? { theme: 'light', demo_mode: false, discovery_interval: 30 }
+        : path === '/api/topology'
+          ? topologyResponse
+          : null;
+    if (body === null) {
+      await route.abort();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(body),
+    });
+  });
 
   await openApp(page);
   const hostFilter = page.getByTestId('host-filter');
