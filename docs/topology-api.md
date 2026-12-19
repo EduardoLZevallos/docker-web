@@ -72,8 +72,8 @@ reconciliation event and reconciles again after every stream reconnect. Docker
 event streams use the configured Bollard connection and retry after stream
 failures with exponential backoff capped at 30 seconds. Since Bollard exposes the
 event body but not response headers, the client timeout bounds response-header
-connection attempts; a quiet stream also triggers reconciliation after five
-seconds. Browser EventSource uses native network retry and bounded retries for
+connection attempts; a quiet stream triggers reconciliation after a six-second
+grace, and a failed established stream reconciles after reconnect. Browser EventSource uses native network retry and bounded retries for
 terminal HTTP failures. The one-second authenticated heartbeat closes revoked or
 expired sessions.
 

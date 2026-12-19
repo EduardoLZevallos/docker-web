@@ -41,19 +41,34 @@ function compareText(left: string, right: string): number {
   });
 }
 
-function compareIp(left: string, right: string): number {
-  const a = parseIpAddress(left);
-  const b = parseIpAddress(right);
-  if (a && b) {
-    const aa = a.toByteArray();
-    const bb = b.toByteArray();
-    if (aa.length !== bb.length) return aa.length - bb.length;
-    for (let index = 0; index < aa.length; index += 1) {
-      const difference = (aa[index] ?? 0) - (bb[index] ?? 0);
+interface IpRank {
+  text: string;
+  bytes: number[] | null;
+}
+
+function ipRank(value: string, cidr = false): IpRank {
+  const address = cidr ? value.split("/", 1)[0] ?? value : value;
+  return { text: value, bytes: parseIpAddress(address)?.toByteArray() ?? null };
+}
+
+function compareIpRanks(left: IpRank, right: IpRank): number {
+  if (left.bytes && right.bytes) {
+    if (left.bytes.length !== right.bytes.length) {
+      return left.bytes.length - right.bytes.length;
+    }
+    for (let index = 0; index < left.bytes.length; index += 1) {
+      const difference = (left.bytes[index] ?? 0) - (right.bytes[index] ?? 0);
       if (difference !== 0) return difference;
     }
   }
-  return compareText(left, right);
+  return compareText(left.text, right.text);
+}
+
+function sortIpAddresses(addresses: string[], cidr = false): string[] {
+  return addresses
+    .map((address) => ipRank(address, cidr))
+    .sort(compareIpRanks)
+    .map((rank) => rank.text);
 }
 
 function sortInventory<T>(
@@ -68,30 +83,24 @@ function sortInventory<T>(
     value: value(item, key),
     tie: canonical(item),
   }));
-  const ipRanks = new Map<string, number[] | null>();
+  const ipRanks = new Map<string, IpRank>();
   for (const { value: rankValue } of ranked) {
     const addresses = Array.isArray(rankValue)
       ? rankValue
       : key === "subnet" && typeof rankValue === "string"
-        ? [rankValue.split("/", 1)[0] ?? rankValue]
+        ? [rankValue]
         : [];
     for (const address of addresses) {
       if (!ipRanks.has(address)) {
-        ipRanks.set(address, parseIpAddress(address)?.toByteArray() ?? null);
+        ipRanks.set(address, ipRank(address, key === "subnet"));
       }
     }
   }
   const compareRankedIp = (left: string, right: string): number => {
-    const leftBytes = ipRanks.get(left) ?? null;
-    const rightBytes = ipRanks.get(right) ?? null;
-    if (leftBytes && rightBytes) {
-      if (leftBytes.length !== rightBytes.length) return leftBytes.length - rightBytes.length;
-      for (let index = 0; index < leftBytes.length; index += 1) {
-        const difference = (leftBytes[index] ?? 0) - (rightBytes[index] ?? 0);
-        if (difference !== 0) return difference;
-      }
-    }
-    return compareText(left, right);
+    return compareIpRanks(
+      ipRanks.get(left) ?? ipRank(left, key === "subnet"),
+      ipRanks.get(right) ?? ipRank(right, key === "subnet"),
+    );
   };
   return ranked.sort((left, right) => {
     const a = left.value;
@@ -106,7 +115,7 @@ function sortInventory<T>(
           : key === "addresses" && Array.isArray(a) && Array.isArray(b)
             ? compareAddressLists(a, b, compareRankedIp)
             : key === "subnet"
-              ? compareSubnetRanked(String(a), String(b), compareRankedIp)
+              ? compareRankedIp(String(a), String(b))
               : compareText(String(a), String(b));
       if (result !== 0) return direction === "ascending" ? result : -result;
     }
@@ -138,18 +147,6 @@ function compareAddressLists(
   return 0;
 }
 
-function compareSubnetRanked(
-  left: string,
-  right: string,
-  compare: (left: string, right: string) => number,
-): number {
-  const result = compare(
-    left.split("/", 1)[0] ?? left,
-    right.split("/", 1)[0] ?? right,
-  );
-  return result || compareText(left, right);
-}
-
 function distinctEndpointAddresses(endpoint: Container["networks"][string]): string[] {
   const seen = new Set<string>();
   return [endpoint.ipv4_address, endpoint.ipv6_address, endpoint.ip_address]
@@ -176,10 +173,12 @@ function containerAddressEntries(container: Container): Array<[string, string]> 
 }
 
 function networkSubnets(network: Network): string[] {
-  return getNetworkIpamConfigs(network)
+  return sortIpAddresses(
+    getNetworkIpamConfigs(network)
     .map((config) => config.subnet)
-    .filter((subnet): subnet is string => Boolean(subnet))
-    .sort(compareIp);
+    .filter((subnet): subnet is string => Boolean(subnet)),
+    true,
+  );
 }
 
 function formatTableBinding(
@@ -272,15 +271,14 @@ function TopologyTable({
             case "project":
               return container.compose_project;
             case "addresses":
-              const addresses = [
+              const addresses = sortIpAddresses([
                 ...new Map(
                   containerAddressEntries(container).map(([, address]) => [
                     canonicalAddressKey(address),
                     address,
                   ]),
                 ).values(),
-              ]
-                .sort(compareIp);
+              ]);
               return addresses.length > 0 ? addresses : null;
             case "ports":
               return (
@@ -316,7 +314,7 @@ function TopologyTable({
             case "driver":
               return network.driver || null;
             case "subnet":
-              return networkSubnets(network).sort(compareIp)[0] ?? null;
+              return networkSubnets(network)[0] ?? null;
             case "id":
               return network.id;
             case "scope":

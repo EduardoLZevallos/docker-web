@@ -46,18 +46,18 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   const containerTable = page.getByRole('table', { name: 'Container inventory' });
   const networkTable = page.getByRole('table', { name: 'Network inventory' });
   await expect(containerTable.getByRole('row').filter({ hasText: 'same-name' })).toHaveCount(2);
-  const alphaContainerRow = containerTable.getByRole('row').filter({
-    has: containerTable.getByRole('button', { name: 'Select container same-name on Alpha' }),
-  });
-  const betaContainerRow = containerTable.getByRole('row').filter({
-    has: containerTable.getByRole('button', { name: 'Select container same-name on Beta' }),
-  });
-  const alphaNetworkRow = networkTable.getByRole('row').filter({
-    has: networkTable.getByRole('button', { name: 'Select network same-network on Alpha' }),
-  });
-  const betaNetworkRow = networkTable.getByRole('row').filter({
-    has: networkTable.getByRole('button', { name: 'Select network same-network on Beta' }),
-  });
+  const alphaContainerRow = containerTable
+    .getByRole('button', { name: 'Select container same-name on Alpha' })
+    .locator('xpath=ancestor::tr');
+  const betaContainerRow = containerTable
+    .getByRole('button', { name: 'Select container same-name on Beta' })
+    .locator('xpath=ancestor::tr');
+  const alphaNetworkRow = networkTable
+    .getByRole('button', { name: 'Select network same-network on Alpha' })
+    .locator('xpath=ancestor::tr');
+  const betaNetworkRow = networkTable
+    .getByRole('button', { name: 'Select network same-network on Beta' })
+    .locator('xpath=ancestor::tr');
   await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
   await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
   await expect(alphaContainerRow.getByRole('cell').nth(2)).toHaveText('same-project · Alpha');
