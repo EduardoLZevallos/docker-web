@@ -6,15 +6,15 @@ import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
 import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
-import type { AuthStatus } from './services/api';
 import type {
+  AuthStatus,
   LastSuccess,
   NodeSelection,
   RuntimeConfig,
   ThemeName,
   Topology,
 } from './types';
-import { containerIsMemberOfNetwork, filterTopology, formatTimestamp } from './utils/topology';
+import { composeProjectKey, composeServiceInstances, filterTopology, formatTimestamp } from './utils/topology';
 import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
@@ -68,28 +68,30 @@ function App() {
   const [lastSuccess, setLastSuccess] = useState<LastSuccess | null>(null);
   const [query, setQuery] = useState('');
   const [networkId, setNetworkId] = useState('');
-  const [projectName, setProjectName] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
   const [profileStateFilter, setProfileStateFilter] = useState<'all' | 'default' | 'active' | 'inactive'>('all');
+  const [hostId, setHostId] = useState('');
+  const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
-  const [selectionNotice, setSelectionNotice] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [isSigningOut, setIsSigningOut] = useState(false);
 
   const configRef = useRef<RuntimeConfig | null>(null);
   const intervalRef = useRef(FALLBACK_INTERVAL_SECONDS);
   const timerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
-  const trailingInvalidationRef = useRef(false);
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
+  const authStatusRequestRef = useRef(0);
 
   const invalidateSession = useCallback(() => {
+    authStatusRequestRef.current += 1;
     authenticatedRef.current = false;
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
@@ -103,41 +105,16 @@ function App() {
     setSelection(null);
     setLastSuccess(null);
     setQuery('');
+    setProfileStateFilter('all');
+    setHostId('');
     setNetworkId('');
     setPublishedOnly(false);
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
   }, []);
 
-  const scheduleAuthExpiry = useCallback((status: AuthStatus) => {
-    authenticatedRef.current = status.authenticated;
-    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
-    authExpiryTimerRef.current = null;
-    if (
-      status.enabled &&
-      status.authenticated &&
-      typeof status.expires_in_seconds === 'number' &&
-      Number.isFinite(status.expires_in_seconds)
-    ) {
-      const wakeAfter = Math.min(
-        status.expires_in_seconds * 1000 + 250,
-        2_147_000_000,
-      );
-      authExpiryTimerRef.current = window.setTimeout(
-        () => window.dispatchEvent(new Event('docker-web-auth-check')),
-        wakeAfter,
-      );
-    }
-  }, []);
-
   const runRefreshCycle = useCallback(async () => {
-    if (!mountedRef.current || !authenticatedRef.current) {
+    if (refreshInFlightRef.current || !mountedRef.current) {
       return;
-    }
-    if (refreshInFlightRef.current) { trailingInvalidationRef.current = true; return; }
-
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
     }
 
     refreshInFlightRef.current = true;
@@ -154,6 +131,10 @@ function App() {
         nextConfig = await fetchRuntimeConfig(controller.signal);
       } catch (error) {
         if (controller.signal.aborted) {
+          return;
+        }
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
           return;
         }
         nextInterval = normalizeDiscoveryInterval(configRef.current);
@@ -189,6 +170,10 @@ function App() {
         if (controller.signal.aborted) {
           return;
         }
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
+          return;
+        }
         setTopologyError(describeError(error));
       }
     } finally {
@@ -199,16 +184,7 @@ function App() {
         setIsInitialLoad(false);
         setIsRefreshing(false);
         intervalRef.current = nextInterval;
-      }
 
-      if (trailingInvalidationRef.current && mountedRef.current && authenticatedRef.current) {
-        trailingInvalidationRef.current = false;
-        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-        timerRef.current = window.setTimeout(() => { timerRef.current = null; void runRefreshCycle(); }, 0);
-        return;
-      }
-
-      if (mountedRef.current && !controller.signal.aborted && authenticatedRef.current) {
         if (timerRef.current !== null) {
           window.clearTimeout(timerRef.current);
         }
@@ -218,36 +194,46 @@ function App() {
         }, nextInterval * 1000);
       }
     }
-  }, []);
+  }, [invalidateSession]);
+
+  const checkAuthStatus = useCallback(async () => {
+    const request = ++authStatusRequestRef.current;
+    try {
+      const status = await fetchAuthStatus();
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return null;
+      setAuthStatus(status);
+      authenticatedRef.current = status.authenticated;
+      if (status.enabled && !status.authenticated) invalidateSession();
+      return status;
+    } catch (error) {
+      if (!mountedRef.current || authStatusRequestRef.current !== request) return null;
+      invalidateSession();
+      setAuthError(describeError(error));
+      throw error;
+    }
+  }, [invalidateSession]);
 
   useEffect(() => {
-    if (!authStatus?.authenticated) return;
-    return openTopologyEventStream(() => {
-      trailingInvalidationRef.current = false;
-      void runRefreshCycle();
-    });
-  }, [authStatus?.authenticated, runRefreshCycle]);
+    if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+    authExpiryTimerRef.current = null;
+    const expiry = authStatus?.expires_in_seconds;
+    if (authStatus?.enabled && authStatus.authenticated && typeof expiry === 'number' && Number.isFinite(expiry)) {
+      const wakeAfter = Math.min(expiry * 1000 + 250, 2_147_000_000);
+      authExpiryTimerRef.current = window.setTimeout(() => {
+        void checkAuthStatus().catch(() => {});
+      }, wakeAfter);
+    }
+    return () => {
+      if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
+      authExpiryTimerRef.current = null;
+    };
+  }, [authStatus, checkAuthStatus]);
 
   useEffect(() => {
     mountedRef.current = true;
-    window.addEventListener('docker-web-auth-required', invalidateSession);
-    const recheckSession = () => {
-      void fetchAuthStatus().then((status) => {
-        setAuthStatus(status);
-        scheduleAuthExpiry(status);
-        if (status.enabled && !status.authenticated) invalidateSession();
-      }).catch((error: unknown) => {
-        invalidateSession();
-        setAuthError(describeError(error));
-      });
-    };
-    window.addEventListener('docker-web-auth-check', recheckSession);
-    void fetchAuthStatus().then((status) => {
-      if (!mountedRef.current) return;
-      setAuthStatus(status);
-      scheduleAuthExpiry(status);
-      if (status.authenticated) void runRefreshCycle();
-    }).catch((error: unknown) => setAuthError(describeError(error)));
+    void checkAuthStatus().then((status) => {
+      if (status?.authenticated) void runRefreshCycle();
+    }).catch(() => {});
 
     return () => {
       mountedRef.current = false;
@@ -256,70 +242,87 @@ function App() {
         timerRef.current = null;
       }
       abortRef.current?.abort();
-      if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
-      window.removeEventListener('docker-web-auth-required', invalidateSession);
-      window.removeEventListener('docker-web-auth-check', recheckSession);
+      authStatusRequestRef.current += 1;
     };
-  }, [runRefreshCycle, invalidateSession, scheduleAuthExpiry]);
+  }, [checkAuthStatus, runRefreshCycle]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
   }, [theme]);
 
-  const projects = useMemo(() => [...new Set(
-    [...(topology?.containers ?? []).map((container) => container.compose_project), ...(topology?.planned_services ?? []).map((service) => service.project)].filter((project): project is string => Boolean(project)),
-  )].sort((left, right) => left.localeCompare(right)), [topology]);
-
-  const networkOptions = useMemo(() => {
-    if (!topology || !projectName) return topology?.networks ?? [];
-    const projectContainers = topology.containers.filter((container) => container.compose_project === projectName);
-    return topology.networks.filter((network) => projectContainers.some((container) =>
-      containerIsMemberOfNetwork(topology, container.id, network.id),
-    ));
-  }, [topology, projectName]);
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    return openTopologyEventStream(() => { void runRefreshCycle(); });
+  }, [authStatus?.authenticated, runRefreshCycle]);
 
   useEffect(() => {
-    if (networkId && !networkOptions.some((network) => network.id === networkId)) {
+    if (hostId && topology && !topology.hosts.some((host) => host.id === hostId)) {
+      setHostId('');
       setNetworkId('');
     }
-  }, [networkId, networkOptions]);
+  }, [hostId, topology]);
 
+  const projects = useMemo(() => {
+    const namesByProject = new Map<string, { name: string; hostId: string | null }>();
+    const hostsByName = new Map<string, Set<string | null>>();
+    const projectSources = [
+      ...(topology?.containers ?? []).map((container) => ({ hostId: container.host_id ?? null, name: container.compose_project })),
+      ...(topology?.planned_services ?? []).map((service) => ({ hostId: service.host_id, name: service.project })),
+    ];
+    for (const source of projectSources) {
+      const name = source.name;
+      if (!name || !name.trim() || (hostId && source.hostId !== hostId)) continue;
+      const key = composeProjectKey(source.hostId, name);
+      namesByProject.set(key, { name, hostId: source.hostId });
+      const hosts = hostsByName.get(name) ?? new Set<string | null>();
+      hosts.add(source.hostId);
+      hostsByName.set(name, hosts);
+    }
+    return [...namesByProject].map(([key, { name, hostId: projectHostId }]) => {
+      const host = topology?.hosts.find((item) => item.id === projectHostId);
+      const duplicate = (hostsByName.get(name)?.size ?? 0) > 1;
+      return { key, label: duplicate ? `${name} · ${host?.name ?? 'Legacy host'} (${projectHostId ?? 'local'})` : name };
+    }).sort((left, right) => left.label.localeCompare(right.label));
+  }, [topology, hostId]);
+
+  const networkOptions = useMemo(() => {
+    if (!topology) return [];
+    return filterTopology(topology, '', { hostId, projectKey, profileState: profileStateFilter }).topology.networks;
+  }, [topology, hostId, projectKey, profileStateFilter]);
   useEffect(() => {
-    if (projectName && !projects.includes(projectName)) setProjectName('');
-  }, [projectName, projects]);
+    if (networkId && !networkOptions.some((network) => network.id === networkId)) setNetworkId('');
+  }, [networkId, networkOptions]);
+  useEffect(() => {
+    if (projectKey && !projects.some((project) => project.key === projectKey)) setProjectKey('');
+  }, [projectKey, projects]);
 
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
 
   const display = useMemo(
-    () =>
-      topology
-        ? filterTopology(topology, query, {
-            networkId: networkId || null,
-            projectName: projectName || null,
-            publishedOnly,
-            profileState: profileStateFilter,
-            pinnedNetworkId,
-          })
-        : null,
-    [topology, query, networkId, projectName, publishedOnly, profileStateFilter, pinnedNetworkId],
-  );
-  const visibleContainerIds = useMemo(
-    () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
-    [display],
+    () => topology ? filterTopology(topology, query, {
+      hostId,
+      projectKey: projectKey || null,
+      networkId: networkId || null,
+      publishedOnly,
+      profileState: profileStateFilter,
+      pinnedNetworkId,
+    }) : null,
+    [topology, hostId, query, networkId, projectKey, publishedOnly, profileStateFilter, pinnedNetworkId],
   );
 
   const publishedCount = useMemo(
     () =>
       topology
         ? filterTopology(topology, query, {
+            hostId,
+            projectKey: projectKey || null,
             networkId: networkId || null,
-            projectName: projectName || null,
             publishedOnly: true,
           }).visibleContainers
         : 0,
-    [topology, query, networkId, projectName],
+    [topology, hostId, query, networkId, projectKey],
   );
 
   useEffect(() => {
@@ -328,22 +331,20 @@ function App() {
     }
 
     if (selection.kind === 'planned-service' && topology) {
-      const project = selection.project ?? topology.planned_services.find((service) => service.id === selection.id)?.project;
-      const serviceName = selection.service ?? topology.planned_services.find((service) => service.id === selection.id)?.service;
-      if (project && serviceName) {
-        const replicas = topology.containers.filter((container) =>
-          container.compose_project === project && container.compose_service === serviceName,
-        ).sort((left, right) => left.id.localeCompare(right.id));
-        if (!topology.planned_services.some((service) => service.id === selection.id)) {
-          if (replicas.length === 0 && topology.compose_diagnostics.some((diagnostic) => !diagnostic.project || diagnostic.project === project)) {
-            setSelectionNotice(`Keeping ${project}/${serviceName} selected: its Compose source is currently unavailable.`);
-            return;
-          }
-          if (replicas.length === 0) {
-            setSelection(null);
-            setSelectionNotice(`Cleared ${project}/${serviceName}: the service and its containers are no longer present.`);
-            return;
-          }
+      const service = topology.planned_services.find((item) => item.id === selection.id);
+      const project = selection.project ?? service?.project;
+      const serviceName = selection.service ?? service?.service;
+      const selectedHostId = selection.hostId ?? service?.host_id;
+      if (project && serviceName && selectedHostId) {
+        const instances = composeServiceInstances(topology.containers, project, serviceName, selectedHostId);
+        if (!service && instances.length === 0) {
+          const unavailable = topology.compose_diagnostics.some((diagnostic) =>
+            diagnostic.project === '' ||
+            (diagnostic.project === project && (!diagnostic.host_id || diagnostic.host_id === selectedHostId)),
+          );
+          if (unavailable) return;
+          setSelection(null);
+          return;
         }
       }
     }
@@ -354,9 +355,10 @@ function App() {
             (container) => container.id === selection.id,
           )
         : selection.kind === 'planned-service'
-          ? Boolean(topology?.planned_services.some((service) => service.id === selection.id)) || Boolean(topology?.containers.some((container) => container.compose_project === selection.project && container.compose_service === selection.service))
+          ? Boolean(topology?.planned_services.some((service) => service.id === selection.id)) ||
+            Boolean(topology && selection.project && selection.service && selection.hostId && composeServiceInstances(topology.containers, selection.project, selection.service, selection.hostId).length > 0)
         : Boolean(
-            topology?.networks.some((network) => network.id === selection.id),
+            display.topology.networks.some((network) => network.id === selection.id),
           )
       : false;
 
@@ -367,7 +369,6 @@ function App() {
 
   const handleRefresh = useCallback(() => {
     if (refreshInFlightRef.current) {
-      trailingInvalidationRef.current = true;
       return;
     }
     if (timerRef.current !== null) {
@@ -386,7 +387,6 @@ function App() {
 
   const handleSelect = useCallback(
     (nextSelection: NodeSelection | null) => {
-      setSelectionNotice('');
       setSelection(nextSelection);
     },
     [],
@@ -395,45 +395,52 @@ function App() {
   const handleClearFilters = useCallback(() => {
     setQuery('');
     setNetworkId('');
-    setProjectName('');
     setPublishedOnly(false);
     setProfileStateFilter('all');
+    setHostId('');
+    setProjectKey('');
   }, []);
 
   const handleSignIn = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setAuthError(null);
+    invalidateSession();
     try {
       await signIn(password);
-      const status = await fetchAuthStatus();
-      setAuthStatus(status);
-      scheduleAuthExpiry(status);
+      const status = await checkAuthStatus();
       setPassword('');
-      if (status.enabled && !status.authenticated) {
+      if (!status?.authenticated) {
         throw new Error(
           'Sign-in did not establish a session. Check that cookies are enabled for this origin.',
         );
       }
-      if (status.authenticated) handleRefresh();
+      handleRefresh();
     } catch (error) {
       setAuthError(describeError(error));
     }
   };
   const handleSignOut = async () => {
+    setIsSigningOut(true);
+    invalidateSession();
     try {
       await signOut();
-      invalidateSession();
     } catch (error) {
       setAuthError(describeError(error));
+      try {
+        const status = await checkAuthStatus();
+        if (status?.authenticated) handleRefresh();
+      } catch {
+        // The status check keeps the session invalidated and displays its own error.
+      }
+    } finally {
+      setIsSigningOut(false);
     }
   };
   const handleAuthRetry = async () => {
     setAuthError(null);
     try {
-      const status = await fetchAuthStatus();
-      setAuthStatus(status);
-      scheduleAuthExpiry(status);
-      if (status.authenticated) handleRefresh();
+      const status = await checkAuthStatus();
+      if (status?.authenticated) handleRefresh();
     } catch (error) { setAuthError(describeError(error)); }
   };
 
@@ -443,9 +450,9 @@ function App() {
       <form className="auth-card" onSubmit={(event) => void handleSignIn(event)}>
         <h1>Docker Web</h1><p>Sign in to view Docker inventory.</p>
         <label htmlFor="auth-password">Password</label>
-        <input id="auth-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required autoFocus />
+        <input id="auth-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required autoFocus disabled={isSigningOut} />
         {authError && <p role="alert">{authError}</p>}
-        <button type="submit">Sign in</button>
+        <button type="submit" disabled={isSigningOut}>{isSigningOut ? 'Signing out…' : 'Sign in'}</button>
       </form>
     </main>
   );
@@ -456,15 +463,15 @@ function App() {
   const totalPlannedServices = topology?.planned_services.length ?? 0;
   const visiblePlannedServices = display?.visiblePlannedServices ?? 0;
   const visibleProfileCounts = {
-    default: display?.topology.planned_services.filter((service) => service.profile_state === 'default').length ?? 0,
-    active: display?.topology.planned_services.filter((service) => service.profile_state === 'active').length ?? 0,
-    inactive: display?.topology.planned_services.filter((service) => service.profile_state === 'inactive').length ?? 0,
+    default: display?.plannedServices.filter((item) => item.profile_state === 'default').length ?? 0,
+    active: display?.plannedServices.filter((item) => item.profile_state === 'active').length ?? 0,
+    inactive: display?.plannedServices.filter((item) => item.profile_state === 'inactive').length ?? 0,
   };
   const visibleContainers = display?.visibleContainers ?? 0;
   const visibleNetworks = display?.visibleNetworks ?? 0;
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
-  const hasAdvancedFilters = Boolean(networkId || projectName || publishedOnly || profileStateFilter !== 'all');
+  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly || profileStateFilter !== 'all');
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -490,8 +497,8 @@ function App() {
     : topology
       ? {
           testId: 'topology-graph-empty',
-          title: 'No containers or networks',
-          description: 'The backend returned an empty topology response.',
+        title: 'No topology nodes',
+        description: 'The backend returned no containers, networks, or planned Compose services.',
         }
       : topologyError
         ? {
@@ -508,9 +515,12 @@ function App() {
 
   const containerTotal = `${totalContainers} ${totalContainers === 1 ? 'container' : 'containers'}`;
   const networkTotal = `${totalNetworks} ${totalNetworks === 1 ? 'network' : 'networks'}`;
+  const plannedSummary = totalPlannedServices
+    ? ` · ${visiblePlannedServices} of ${totalPlannedServices} planned (${visibleProfileCounts.default} default, ${visibleProfileCounts.active} active, ${visibleProfileCounts.inactive} inactive)`
+    : '';
   const topologySummary = filtersActive
-    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${totalPlannedServices ? ` · ${visiblePlannedServices} of ${totalPlannedServices} planned (${visibleProfileCounts.default} default, ${visibleProfileCounts.active} active, ${visibleProfileCounts.inactive} inactive)` : ''}`
-    : `${containerTotal} · ${networkTotal}${totalPlannedServices ? ` · ${totalPlannedServices} planned (${visibleProfileCounts.default} default, ${visibleProfileCounts.active} active, ${visibleProfileCounts.inactive} inactive)` : ''}`;
+    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${plannedSummary}`
+    : `${containerTotal} · ${networkTotal}${plannedSummary}`;
 
   return (
     <div
@@ -533,19 +543,7 @@ function App() {
 
       <main className="app-main">
         <div className="notice-stack">
-
-          {selectionNotice && <div className="notice notice-info" role="status" data-testid="selection-reconciled-notice">{selectionNotice}</div>}
-          {(topology?.compose_diagnostics.length ?? 0) > 0 && (
-            <div className="notice notice-warning" role="status" data-testid="compose-source-diagnostics">
-              <strong>Some Compose sources could not be read.</strong>
-              <ul>{topology?.compose_diagnostics.map((diagnostic, index) => (
-                <li key={`${diagnostic.project}-${index}`}>{diagnostic.project || 'Configured source'} ({diagnostic.source || 'path unavailable'}): {diagnostic.error}</li>
-              ))}</ul>
-              Docker inventory remains available; planned services from failed sources are omitted.
-            </div>
-          )}
-{authError && <div className="notice notice-error" role="alert">{authError}</div>}
-
+          {authError && <div className="notice notice-error" role="alert">{authError}</div>}
           {isInitialLoad && (
             <div
               className="notice notice-info"
@@ -607,26 +605,56 @@ function App() {
               <span className="notice-detail">{topologyError}</span>
             </div>
           )}
+          {(topology?.compose_diagnostics.length ?? 0) > 0 && (
+            <div className="notice notice-warning" role="status" data-testid="compose-source-diagnostics">
+              <strong>Some Compose sources could not be read.</strong>
+              <ul>{topology?.compose_diagnostics.map((diagnostic, index) => {
+                const host = topology.hosts.find((item) => item.id === diagnostic.host_id);
+                return <li key={`${diagnostic.host_id}-${diagnostic.project}-${index}`}>
+                  {host ? `${host.name} · ` : ''}{diagnostic.project || 'Configured source'} ({diagnostic.source || 'path unavailable'}): {diagnostic.error}
+                </li>;
+              })}</ul>
+              Docker inventory remains available; planned services from failed or offline sources are omitted.
+            </div>
+          )}
         </div>
 
         <div className="filter-toolbar" data-testid="filter-toolbar">
           <SearchBar value={query} onChange={setQuery} />
           <TopologyFilters
+            hosts={topology?.hosts ?? []}
             networks={networkOptions}
-            networkId={networkId}
+            hostId={hostId}
             projects={projects}
-            projectName={projectName}
-            publishedOnly={publishedOnly}
+            projectKey={projectKey}
             profileStateFilter={profileStateFilter}
+            networkId={networkId}
+            publishedOnly={publishedOnly}
             publishedCount={publishedCount}
             query={query}
+            onChangeHost={(nextHostId) => { setHostId(nextHostId); setNetworkId(''); setProjectKey(''); }}
             onChangeNetwork={setNetworkId}
-            onChangeProject={setProjectName}
+            onChangeProject={setProjectKey}
             onChangePublishedOnly={setPublishedOnly}
             onChangeProfileState={setProfileStateFilter}
             onReset={handleClearFilters}
           />
         </div>
+
+        {topology && topology.hosts.length > 0 && (
+          <section className="engine-statuses" aria-label="Docker engine status" data-testid="engine-statuses">
+            {topology.hosts.map((host) => (
+              <div key={host.id} className="engine-status" data-testid={`engine-status-${host.id}`}>
+                <strong>{host.name}</strong>
+                <span>{host.online ? 'Online' : 'Offline'}</span>
+                {host.lan_address && <span>LAN address: {host.lan_address}</span>}
+                {host.lan_subnets.length > 0 && <span>LAN subnets: {host.lan_subnets.join(', ')}</span>}
+                {host.last_successful_refresh && <time dateTime={host.last_successful_refresh}>Last successful refresh: {formatTimestamp(host.last_successful_refresh)}</time>}
+                {!host.online && <span>Published ports are Docker metadata; reachability depends on routing and firewall rules.</span>}
+              </div>
+            ))}
+          </section>
+        )}
 
         <div className="workspace">
           <div className="graph-panel">
@@ -636,7 +664,7 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${query.trim().toLowerCase()}|${networkId}|${projectName}|${publishedOnly}`}
+              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${profileStateFilter}`}
             />
           </div>
 
@@ -645,6 +673,7 @@ function App() {
               containers={display?.topology.containers ?? []}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
+              hosts={topology?.hosts ?? []}
               selection={selection}
               onSelect={handleSelect}
               emptyContainerMessage={emptyContainerMessage}
@@ -656,9 +685,9 @@ function App() {
             {selection && (
               <DetailsPanel
                 topology={topology}
-                visibleContainerIds={visibleContainerIds}
+                visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
-                projectName={projectName || null}
+                projectKey={projectKey || null}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
               />
             )}

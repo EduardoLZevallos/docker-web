@@ -230,6 +230,7 @@ test.describe('real Docker topology rendered through the real backend', () => {
       networks: [`container:${shortParentId}`],
     });
     const bridge = docker.inspectNetwork('bridge');
+    const bridgeId = bridge.Id;
     expect(bridge.Name).toBe('bridge');
 
     const expected = docker.expectedTopology();
@@ -238,7 +239,7 @@ test.describe('real Docker topology rendered through the real backend', () => {
     expect(peerExpected.inspect.State?.Status).toBe('running');
     expect(companionExpected.inspect.State?.Status).toBe('running');
     expect(companionExpected.inspect.HostConfig?.NetworkMode).toBe(
-      `container:${peer.id}`,
+      `container:${peerExpected.inspect.Id}`,
     );
     const initialPeerNamespace = docker.networkNamespaceId(peer);
     const initialChildNamespace = docker.networkNamespaceId(companion);
@@ -254,8 +255,8 @@ test.describe('real Docker topology rendered through the real backend', () => {
         name: attachment.name,
         networkId: attachment.networkId,
       })),
-    ).toEqual([{ name: 'bridge', networkId: bridge.Id }]);
-    expect(expected.edges).toEqual([`${companion.id}->${peer.id}`, `${peer.id}->${bridge.Id}`].sort());
+    ).toEqual([{ name: 'bridge', networkId: bridgeId }]);
+    expect(expected.edges).toEqual([`${companion.id}->${peer.id}`, `${peer.id}->${bridgeId}`].sort());
 
     // WHEN the app renders the topology derived from real Docker inspect data
     await openApp(page);
@@ -305,8 +306,8 @@ test.describe('real Docker topology rendered through the real backend', () => {
     );
     await expect(page.getByTestId('details-container-port-0')).toBeVisible();
 
-    await listButton(page, 'network', bridge.Id).click();
-    await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
+    await listButton(page, 'network', bridgeId).click();
+    await expect(page.getByTestId('details-network-id')).toHaveText(bridgeId);
     await expect(
       page.getByTestId(`details-network-member-${peer.id}`),
     ).toBeVisible();

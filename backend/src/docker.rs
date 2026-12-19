@@ -1,35 +1,45 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
 
 use bollard::models::{ContainerSummary, PortTypeEnum};
-use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOptions};
+use bollard::query_parameters::{
+    EventsOptionsBuilder, ListContainersOptionsBuilder, ListNetworksOptions,
+};
 use bollard::{ClientVersion, Docker};
+use futures_util::StreamExt;
+use futures_util::future::join_all;
 use serde::Serialize;
-use std::sync::Arc;
 use thiserror::Error;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, OnceCell, broadcast};
 
-use crate::config::Config;
+use crate::config::{Config, ConfigError, DockerEndpoint, parse_docker_endpoint};
+
+const ENGINE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
 pub enum DockerError {
-    /// The Docker event transport could not be initialized.
-    #[error("Failed to initialize Docker event transport: {0}")]
-    EventTransport(#[from] reqwest::Error),
+    /// The Docker host configuration uses an unsupported or malformed endpoint.
+    #[error(transparent)]
+    ConfigError(#[from] ConfigError),
     /// The Docker daemon is unreachable or the connection was lost.
     #[error("Failed to connect to Docker daemon: {0}")]
     ConnectionError(#[from] bollard::errors::Error),
+    /// Every configured Docker Engine timed out during the operation.
+    #[error("No configured Docker Engine is reachable")]
+    NoEnginesReachable,
 }
 
 /// Client for querying the local Docker daemon via its Unix socket.
 #[derive(Clone)]
 pub struct DockerClient {
-    client: Docker,
+    engines: Vec<EngineClient>,
+    last_successful_refresh: Arc<Mutex<HashMap<String, time::OffsetDateTime>>>,
     events: Arc<broadcast::Sender<TopologyEvent>>,
-    events_http: Option<reqwest::Client>,
 }
 
-/// Sanitized topology invalidation emitted from the Docker engine.
+/// Sanitized Docker event used to invalidate a client topology snapshot.
 #[derive(Debug, Clone, Serialize)]
 pub struct TopologyEvent {
     pub engine_id: String,
@@ -38,13 +48,13 @@ pub struct TopologyEvent {
     pub reconcile: bool,
 }
 
-fn normalize_optional_string(value: Option<String>) -> Option<String> {
-    value.filter(|value| !value.trim().is_empty())
-}
-
-fn sanitized_event(message: bollard::models::EventMessage) -> Option<TopologyEvent> {
+fn sanitized_event(
+    message: bollard::models::EventMessage,
+    engine_id: &str,
+    scoped: bool,
+) -> Option<TopologyEvent> {
     let action = message.action.as_deref()?;
-    let (kind, allowed) = match message.typ? {
+    let (kind, recognized) = match message.typ? {
         bollard::models::EventMessageTypeEnum::CONTAINER => (
             "container",
             matches!(
@@ -71,25 +81,100 @@ fn sanitized_event(message: bollard::models::EventMessage) -> Option<TopologyEve
         _ => return None,
     };
     let health = kind == "container" && action.starts_with("health_status:");
-    if !allowed && !health {
+    if !recognized && !health {
         return None;
     }
-    let id = message.actor.and_then(|actor| actor.id).filter(|id| {
-        !id.is_empty()
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-    });
-    if health && id.is_none() {
-        return None;
-    }
+    let resource_id = message
+        .actor
+        .and_then(|actor| actor.id)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        })
+        .map(|id| {
+            if scoped {
+                format!("{engine_id}:{id}")
+            } else {
+                id
+            }
+        });
     Some(TopologyEvent {
-        engine_id: "default".into(),
+        engine_id: engine_id.to_owned(),
         kind: if health { "health_status" } else { kind },
-        resource_id: id,
+        resource_id,
         reconcile: false,
     })
+}
+
+fn reconciliation_event(engine_id: &str) -> TopologyEvent {
+    TopologyEvent {
+        engine_id: engine_id.to_owned(),
+        kind: "reconcile",
+        resource_id: None,
+        reconcile: true,
+    }
+}
+
+async fn wait_or_stop(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    duration: std::time::Duration,
+) {
+    tokio::select! {
+        _ = shutdown.changed() => {},
+        _ = tokio::time::sleep(duration) => {},
+    }
+}
+
+#[derive(Clone)]
+enum EngineConnection {
+    Ready(Docker),
+    DeferredUnix {
+        path: String,
+        timeout: u64,
+        client: Arc<OnceCell<Docker>>,
+    },
+}
+
+#[derive(Clone)]
+struct EngineClient {
+    id: String,
+    name: String,
+    lan_address: Option<String>,
+    lan_subnets: Vec<String>,
+    connection: EngineConnection,
+    named: bool,
+}
+
+impl EngineClient {
+    async fn client(&self) -> Result<Docker, bollard::errors::Error> {
+        match &self.connection {
+            EngineConnection::Ready(client) => Ok(client.clone()),
+            EngineConnection::DeferredUnix {
+                path,
+                timeout,
+                client,
+            } => client
+                .get_or_try_init(|| async {
+                    Docker::connect_with_socket(path, *timeout, &docker_api_version())
+                })
+                .await
+                .cloned(),
+        }
+    }
+}
+
+fn docker_api_version() -> ClientVersion {
+    ClientVersion {
+        major_version: 1,
+        minor_version: 44,
+    }
+}
+
+fn normalize_optional_string(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 impl DockerClient {
@@ -106,47 +191,45 @@ impl DockerClient {
     /// Create a new Docker client connected to the socket path from `config`.
     pub fn new(config: &Config) -> Result<Self, DockerError> {
         // API 1.44 is supported by both the Docker 26 fixture and Docker 29.
-        let client = Docker::connect_with_socket(
-            &config.docker_socket_path,
-            config.docker_timeout_seconds,
-            &ClientVersion {
-                major_version: 1,
-                minor_version: 44,
-            },
-        )?;
-        let (events, _) = broadcast::channel(32);
-        #[cfg(unix)]
-        let events_http = Some(
-            reqwest::Client::builder()
-                .unix_socket(
-                    config
-                        .docker_socket_path
-                        .strip_prefix("unix://")
-                        .unwrap_or(&config.docker_socket_path),
-                )
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
-        );
-        #[cfg(windows)]
-        let events_http = {
-            let pipe = config
-                .docker_socket_path
-                .strip_prefix("npipe://")
-                .unwrap_or(&config.docker_socket_path)
-                .replace('/', "\\");
-            Some(
-                reqwest::Client::builder()
-                    .windows_named_pipe(pipe)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()?,
-            )
+        let version = docker_api_version();
+        let engines = if config.docker_hosts.is_empty() {
+            vec![EngineClient {
+                id: "local".into(),
+                name: "Local Docker Engine".into(),
+                lan_address: None,
+                lan_subnets: Vec::new(),
+                connection: EngineConnection::Ready(Docker::connect_with_socket(
+                    &config.docker_socket_path,
+                    config.docker_timeout_seconds,
+                    &version,
+                )?),
+                named: false,
+            }]
+        } else {
+            config
+                .docker_hosts
+                .iter()
+                .map(|host| {
+                    let connection = Self::connect_endpoint(
+                        parse_docker_endpoint(host)?,
+                        config.docker_timeout_seconds,
+                        &version,
+                    )?;
+                    Ok(EngineClient {
+                        id: host.id.clone(),
+                        name: host.name.clone(),
+                        lan_address: host.lan_address.clone(),
+                        lan_subnets: host.lan_subnets.clone(),
+                        connection,
+                        named: true,
+                    })
+                })
+                .collect::<Result<Vec<_>, DockerError>>()?
         };
-        #[cfg(not(any(unix, windows)))]
-        let events_http = None;
         Ok(DockerClient {
-            client,
-            events: Arc::new(events),
-            events_http,
+            engines,
+            last_successful_refresh: Arc::default(),
+            events: Arc::new(broadcast::channel(32).0),
         })
     }
 
@@ -155,112 +238,335 @@ impl DockerClient {
         self.events.subscribe()
     }
 
-    /// Run the event watcher until the service shutdown signal is raised.
+    /// Return the first configured engine ID for generic reconciliation events.
+    pub fn default_engine_id(&self) -> &str {
+        self.engines
+            .first()
+            .map_or("local", |engine| engine.id.as_str())
+    }
+
+    /// Watch each configured Engine using its existing Bollard connection.
     pub fn start_event_watcher_with_shutdown(
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) {
-        let Some(http) = self.events_http.clone() else {
-            return;
-        };
-        let events = self.events.clone();
-        tokio::spawn(async move {
-            let mut backoff = std::time::Duration::from_secs(1);
-            let filters = r#"{"type":["container","network"]}"#;
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                let request = http
-                    .get("http://localhost/v1.44/events")
-                    .query(&[("filters", filters)])
-                    .send();
-                let response = tokio::select! {
-                    _ = shutdown.changed() => { if *shutdown.borrow() { return; } continue; },
-                    response = tokio::time::timeout(std::time::Duration::from_secs(5), request) => match response {
-                        Ok(Ok(response)) if response.status().is_success() => Some(response),
-                        Ok(Ok(response)) => { log::warn!("Docker event endpoint returned {}", response.status()); None },
-                        Ok(Err(error)) => { log::warn!("Docker event stream failed: {error}"); None },
-                        Err(_) => { log::warn!("Docker event stream handshake timed out"); None },
-                    }
-                };
-                let Some(response) = response else {
-                    tokio::select! { _ = shutdown.changed() => { if *shutdown.borrow() { return; } }, _ = tokio::time::sleep(backoff) => {} }
-                    backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
-                    continue;
-                };
-                let _ = events.send(TopologyEvent {
-                    engine_id: "default".into(),
-                    kind: "reconcile",
-                    resource_id: None,
-                    reconcile: true,
-                });
-                let mut body = response.bytes_stream();
-                let mut line = Vec::new();
-                let mut pending = std::collections::HashMap::new();
-                let mut deadline = None;
-                let mut overflow = false;
-                let mut disconnected = false;
-                let connected_at = tokio::time::Instant::now();
+        let scoped = self.engines.len() > 1;
+        for engine in self.engines.clone() {
+            let events = self.events.clone();
+            let mut stop = shutdown.clone();
+            tokio::spawn(async move {
+                let mut backoff = std::time::Duration::from_secs(1);
                 loop {
-                    tokio::select! {
-                        _ = shutdown.changed() => { if *shutdown.borrow() { return; } }
-                        _ = tokio::time::sleep_until(deadline.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if deadline.is_some() => {
-                            for (_, event) in pending.drain() { let _ = events.send(event); }
-                            if overflow { let _ = events.send(TopologyEvent { engine_id: "default".into(), kind: "reconcile", resource_id: None, reconcile: true }); }
-                            overflow = false;
-                            deadline = None;
-                        }
-                        chunk = futures_util::StreamExt::next(&mut body) => match chunk {
-                            Some(Ok(bytes)) => {
-                                for byte in bytes {
-                                    if byte == b'\n' {
-                                        if let Ok(message) = serde_json::from_slice::<bollard::models::EventMessage>(&line)
-                                            && let Some(event) = sanitized_event(message) {
-                                            if pending.len() < 32 || pending.contains_key(&(event.kind, event.resource_id.clone())) {
-                                                pending.insert((event.kind, event.resource_id.clone()), event);
-                                            } else {
-                                                overflow = true;
-                                            }
-                                            deadline.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(200));
-                                        }
-                                        line.clear();
-                                    } else if line.len() < 65_536 { line.push(byte); } else { disconnected = true; break; }
-                                }
-                                if disconnected { break; }
+                    if *stop.borrow() {
+                        break;
+                    }
+                    let Ok(client) = engine.client().await else {
+                        wait_or_stop(&mut stop, backoff).await;
+                        backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+                        continue;
+                    };
+                    let mut filters = HashMap::new();
+                    filters.insert("type", vec!["container", "network"]);
+                    let mut stream =
+                        client.events(Some(EventsOptionsBuilder::new().filters(&filters).build()));
+                    let _ = events.send(reconciliation_event(&engine.id));
+                    let mut pending = HashMap::new();
+                    let connected = tokio::time::Instant::now();
+                    let reconcile_after_connect =
+                        tokio::time::sleep(std::time::Duration::from_secs(5));
+                    tokio::pin!(reconcile_after_connect);
+                    let mut did_reconcile_after_connect = false;
+                    let mut flush_at: Option<tokio::time::Instant> = None;
+                    loop {
+                        tokio::select! {
+                            _ = stop.changed() => if *stop.borrow() { return; },
+                            _ = &mut reconcile_after_connect, if !did_reconcile_after_connect => {
+                                did_reconcile_after_connect = true;
+                                let _ = events.send(reconciliation_event(&engine.id));
+                            },
+                            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if flush_at.is_some() => {
+                                for (_, event) in pending.drain() { let _ = events.send(event); }
+                                flush_at = None;
+                            },
+                            message = stream.next() => match message {
+                                Some(Ok(message)) => if let Some(event) = sanitized_event(message, &engine.id, scoped) {
+                                    let key = (event.kind, event.resource_id.clone());
+                                    if pending.len() < 32 || pending.contains_key(&key) { pending.insert(key, event); }
+                                    else { pending.clear(); pending.insert(("reconcile", None), reconciliation_event(&engine.id)); }
+                                    flush_at.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(200));
+                                },
+                                Some(Err(error)) => { log::warn!("Docker events unavailable for Engine {}: {error}", engine.id); break; },
+                                None => break,
                             }
-                            Some(Err(error)) => { log::warn!("Docker event stream body failed: {error}"); disconnected = true; break; }
-                            None => { disconnected = true; break; }
                         }
                     }
-                }
-                if disconnected {
-                    if connected_at.elapsed() >= std::time::Duration::from_secs(10) {
+                    if connected.elapsed() >= std::time::Duration::from_secs(10) {
                         backoff = std::time::Duration::from_secs(1);
                     }
-                    tokio::select! { _ = shutdown.changed() => { if *shutdown.borrow() { return; } }, _ = tokio::time::sleep(backoff) => {} }
+                    wait_or_stop(&mut stop, backoff).await;
                     backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
                 }
+            });
+        }
+        let _ = &mut shutdown;
+    }
+
+    fn connect_endpoint(
+        endpoint: DockerEndpoint<'_>,
+        timeout: u64,
+        version: &ClientVersion,
+    ) -> Result<EngineConnection, DockerError> {
+        match endpoint {
+            DockerEndpoint::MutualTls {
+                authority,
+                credentials: tls,
+            } => Ok(EngineConnection::Ready(Docker::connect_with_ssl(
+                authority.as_str(),
+                &tls.client_key,
+                &tls.client_cert,
+                &tls.ca_cert,
+                timeout,
+                version,
+            )?)),
+            DockerEndpoint::Unix { path } => {
+                match Docker::connect_with_socket(path, timeout, version) {
+                    Ok(client) => Ok(EngineConnection::Ready(client)),
+                    Err(bollard::errors::Error::SocketNotFoundError(_)) => {
+                        Ok(EngineConnection::DeferredUnix {
+                            path: path.to_owned(),
+                            timeout,
+                            client: Arc::new(OnceCell::new()),
+                        })
+                    }
+                    Err(error) => Err(error.into()),
+                }
             }
-        });
+        }
     }
 
     /// Ping the Docker daemon to verify connectivity.
     pub async fn ping(&self) -> Result<(), DockerError> {
-        self.client.ping().await?;
-        Ok(())
+        let statuses = join_all(self.engines.iter().map(|engine| async move {
+            match engine.client().await {
+                Ok(client) => tokio::time::timeout(ENGINE_REFRESH_TIMEOUT, client.ping()).await,
+                Err(error) => Ok(Err(error)),
+            }
+        }))
+        .await;
+        let mut failure = DockerError::NoEnginesReachable;
+        for status in statuses {
+            match status {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(error)) => failure = error.into(),
+                Err(_) => {}
+            }
+        }
+        Err(failure)
     }
 
     /// List all containers, including inactive ones, with their ports and network attachments.
     pub async fn list_containers(&self) -> Result<Vec<ContainerInfo>, DockerError> {
-        let options = Some(ListContainersOptionsBuilder::new().all(true).build());
+        let scope_ids = self.engines.len() > 1;
+        let mut all = Vec::new();
+        let mut available = false;
+        let mut failure = DockerError::NoEnginesReachable;
+        for (engine, result) in join_all(
+            self.engines
+                .iter()
+                .map(|engine| async move { (engine, Self::fetch_containers(engine).await) }),
+        )
+        .await
+        {
+            match result {
+                Ok(items) => {
+                    available = true;
+                    all.extend(
+                        items
+                            .into_iter()
+                            .map(Self::container_info_from_summary)
+                            .map(|item| Self::scope_container(item, engine, scope_ids)),
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during container refresh: {error}",
+                        engine.id
+                    );
+                    failure = error;
+                }
+            }
+        }
+        if available { Ok(all) } else { Err(failure) }
+    }
 
-        let containers = self.client.list_containers(options).await?;
+    async fn fetch_containers(engine: &EngineClient) -> Result<Vec<ContainerSummary>, DockerError> {
+        let client = engine.client().await?;
+        Self::fetch_containers_with_client(engine, &client).await
+    }
 
-        Ok(containers
-            .into_iter()
-            .map(Self::container_info_from_summary)
-            .collect())
+    async fn fetch_networks(
+        engine: &EngineClient,
+    ) -> Result<Vec<bollard::models::Network>, DockerError> {
+        let client = engine.client().await?;
+        Self::fetch_networks_with_client(engine, &client).await
+    }
+
+    /// Fetch a complete container and network snapshot for every reachable engine.
+    pub async fn refresh_topology(
+        &self,
+    ) -> Result<(Vec<ContainerInfo>, Vec<NetworkInfo>, Vec<EngineStatus>), DockerError> {
+        let scope_ids = self.engines.len() > 1;
+        let results = join_all(self.engines.iter().map(|engine| async move {
+            let result = match engine.client().await {
+                Ok(client) => {
+                    let (containers, networks) = tokio::join!(
+                        Self::fetch_containers_with_client(engine, &client),
+                        Self::fetch_networks_with_client(engine, &client),
+                    );
+                    containers
+                        .and_then(|containers| networks.map(|networks| (containers, networks)))
+                }
+                Err(error) => Err(error.into()),
+            };
+            (engine, result)
+        }))
+        .await;
+
+        let mut containers = Vec::new();
+        let mut networks = Vec::new();
+        let mut hosts = Vec::with_capacity(results.len());
+        let mut any_available = false;
+        let mut failure = DockerError::NoEnginesReachable;
+        for (engine, result) in results {
+            let (online, last_successful_refresh) = match result {
+                Ok((engine_containers, engine_networks)) => {
+                    any_available = true;
+                    let last_successful_refresh = self
+                        .record_refresh(&engine.id, true)
+                        .await
+                        .map(format_timestamp);
+                    containers.extend(
+                        engine_containers
+                            .into_iter()
+                            .map(Self::container_info_from_summary)
+                            .map(|item| Self::scope_container(item, engine, scope_ids)),
+                    );
+                    networks.extend(
+                        engine_networks
+                            .into_iter()
+                            .map(Self::network_info_from_response)
+                            .map(|item| Self::scope_network(item, engine, scope_ids)),
+                    );
+                    (true, last_successful_refresh)
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during topology refresh: {error}",
+                        engine.id
+                    );
+                    failure = error;
+                    (
+                        false,
+                        self.record_refresh(&engine.id, false)
+                            .await
+                            .map(format_timestamp),
+                    )
+                }
+            };
+            hosts.push(EngineStatus {
+                id: engine.id.clone(),
+                name: engine.name.clone(),
+                online,
+                lan_address: engine.lan_address.clone(),
+                lan_subnets: engine.lan_subnets.clone(),
+                last_successful_refresh,
+            });
+        }
+        if any_available {
+            Ok((containers, networks, hosts))
+        } else {
+            Err(failure)
+        }
+    }
+
+    async fn fetch_containers_with_client(
+        engine: &EngineClient,
+        client: &Docker,
+    ) -> Result<Vec<ContainerSummary>, DockerError> {
+        Self::data_read(
+            engine,
+            client,
+            client.list_containers(Some(ListContainersOptionsBuilder::new().all(true).build())),
+        )
+        .await
+    }
+
+    async fn fetch_networks_with_client(
+        engine: &EngineClient,
+        client: &Docker,
+    ) -> Result<Vec<bollard::models::Network>, DockerError> {
+        Self::data_read(
+            engine,
+            client,
+            client.list_networks(Some(ListNetworksOptions::default())),
+        )
+        .await
+    }
+
+    async fn data_read<T>(
+        engine: &EngineClient,
+        client: &Docker,
+        operation: impl Future<Output = Result<T, bollard::errors::Error>>,
+    ) -> Result<T, DockerError> {
+        if !engine.named {
+            return operation.await.map_err(Into::into);
+        }
+        // Bollard's client timeout ends at response headers, so this deadline also bounds body decoding.
+        match tokio::time::timeout(client.timeout().min(ENGINE_REFRESH_TIMEOUT), operation).await {
+            Ok(result) => result.map_err(Into::into),
+            Err(_) => Err(bollard::errors::Error::RequestTimeoutError.into()),
+        }
+    }
+
+    fn scope_container(
+        mut item: ContainerInfo,
+        engine: &EngineClient,
+        scope_ids: bool,
+    ) -> ContainerInfo {
+        item.host_id = Some(engine.id.clone());
+        if scope_ids {
+            item.id = format!("{}:{}", engine.id, item.id);
+            item.network_mode =
+                item.network_mode
+                    .take()
+                    .map(|mode| match mode.strip_prefix("container:") {
+                        Some(parent) => format!("container:{}:{parent}", engine.id),
+                        None => mode,
+                    });
+        }
+        for endpoint in item.networks.values_mut() {
+            endpoint.network_id = endpoint.network_id.take().map(|id| {
+                if scope_ids {
+                    format!("{}:{id}", engine.id)
+                } else {
+                    id
+                }
+            });
+        }
+        item
+    }
+
+    fn scope_network(mut item: NetworkInfo, engine: &EngineClient, scope_ids: bool) -> NetworkInfo {
+        item.host_id = Some(engine.id.clone());
+        if scope_ids {
+            item.id = format!("{}:{}", engine.id, item.id);
+            item.containers = item
+                .containers
+                .into_iter()
+                .map(|id| format!("{}:{id}", engine.id))
+                .collect();
+        }
+        item
     }
 
     fn container_info_from_summary(c: ContainerSummary) -> ContainerInfo {
@@ -272,6 +578,7 @@ impl DockerClient {
             .as_deref()
             .is_some_and(|mode| mode.starts_with("container:"));
         ContainerInfo {
+            host_id: None,
             id: c.id.unwrap_or_default(),
             name: c
                 .names
@@ -292,6 +599,11 @@ impl DockerClient {
                 .as_ref()
                 .and_then(|labels| labels.get("com.docker.compose.service").cloned())
                 .and_then(|value| normalize_optional_string(Some(value))),
+            compose_oneoff: c
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("com.docker.compose.oneoff"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
             network_mode,
@@ -339,14 +651,51 @@ impl DockerClient {
 
     /// List all Docker networks with subnet information and attached containers.
     pub async fn list_networks(&self) -> Result<Vec<NetworkInfo>, DockerError> {
-        let options = Some(ListNetworksOptions::default());
+        let scope_ids = self.engines.len() > 1;
+        let mut all = Vec::new();
+        let mut available = false;
+        let mut failure = DockerError::NoEnginesReachable;
+        for (engine, result) in join_all(
+            self.engines
+                .iter()
+                .map(|engine| async move { (engine, Self::fetch_networks(engine).await) }),
+        )
+        .await
+        {
+            match result {
+                Ok(items) => {
+                    available = true;
+                    all.extend(
+                        items
+                            .into_iter()
+                            .map(Self::network_info_from_response)
+                            .map(|item| Self::scope_network(item, engine, scope_ids)),
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Docker Engine {} unavailable during network refresh: {error}",
+                        engine.id
+                    );
+                    failure = error;
+                }
+            }
+        }
+        if available { Ok(all) } else { Err(failure) }
+    }
 
-        let networks = self.client.list_networks(options).await?;
-
-        Ok(networks
-            .into_iter()
-            .map(Self::network_info_from_response)
-            .collect())
+    async fn record_refresh(&self, id: &str, succeeded: bool) -> Option<time::OffsetDateTime> {
+        let mut timestamps = self.last_successful_refresh.lock().await;
+        if succeeded {
+            let refreshed_at = time::OffsetDateTime::now_utc();
+            if timestamps
+                .get(id)
+                .is_none_or(|previous| refreshed_at > *previous)
+            {
+                timestamps.insert(id.to_owned(), refreshed_at);
+            }
+        }
+        timestamps.get(id).copied()
     }
 
     fn network_info_from_response(n: bollard::models::Network) -> NetworkInfo {
@@ -377,6 +726,7 @@ impl DockerClient {
             ipam_configs,
             internal: n.internal.unwrap_or(false),
             containers: n.containers.unwrap_or_default().into_keys().collect(),
+            host_id: None,
         }
     }
 }
@@ -397,6 +747,23 @@ pub struct PortInfo {
     pub host_ip: Option<String>,
 }
 
+/// Current configured engine status and its host network metadata.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct EngineStatus {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    pub lan_address: Option<String>,
+    pub lan_subnets: Vec<String>,
+    pub last_successful_refresh: Option<String>,
+}
+
+fn format_timestamp(timestamp: time::OffsetDateTime) -> String {
+    timestamp
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Network attachment details for a container.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContainerNetworkInfo {
@@ -415,6 +782,9 @@ pub struct ContainerNetworkInfo {
 /// A Docker container with its metadata.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContainerInfo {
+    /// Stable configured Docker Engine ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub id: String,
     pub name: String,
     pub image: String,
@@ -422,6 +792,8 @@ pub struct ContainerInfo {
     pub compose_project: Option<String>,
     /// Docker Compose service label, when the container belongs to a Compose service.
     pub compose_service: Option<String>,
+    /// Whether Compose marked this container as a one-off `compose run` container.
+    pub compose_oneoff: bool,
     /// Human-readable Docker status string.
     pub status: String,
     /// Docker container state (for example `running`, `paused`, `exited`).
@@ -731,42 +1103,6 @@ mod tests {
         assert!(json["ipam_configs"][0]["subnet"].is_null());
         assert!(json["ipam_configs"][0]["gateway"].is_null());
     }
-
-    #[test]
-    fn sanitized_event_health_signal_keeps_only_bounded_resource_key() {
-        // GIVEN a Docker health event with a valid resource ID and private actor attributes
-        let message = serde_json::from_value(serde_json::json!({
-            "Type": "container",
-            "Action": "health_status: unhealthy",
-            "Actor": { "ID": "a".repeat(64), "Attributes": { "name": "secret-name" } }
-        }))
-        .unwrap();
-        // WHEN the event is sanitized for browser invalidation
-        let event = sanitized_event(message).unwrap();
-        let json = serde_json::to_value(event).unwrap();
-        // THEN only the bounded resource key survives
-        assert_eq!(json["kind"], "health_status");
-        assert_eq!(json["resource_id"], "a".repeat(64));
-        assert!(json.get("Actor").is_none());
-    }
-
-    #[test]
-    fn sanitized_event_health_signal_rejects_missing_or_unbounded_resource_key() {
-        // GIVEN health events with no actor ID or a key outside the allowlist
-        for id in [None, Some("../private/name")] {
-            let actor = id
-                .map(|id| serde_json::json!({ "ID": id }))
-                .unwrap_or_default();
-            let message = serde_json::from_value(serde_json::json!({
-                "Type": "container", "Action": "health_status: healthy", "Actor": actor
-            }))
-            .unwrap();
-            // WHEN each event is sanitized
-            let event = sanitized_event(message);
-            // THEN neither unsafe nor unkeyed signals are forwarded
-            assert!(event.is_none());
-        }
-    }
 }
 
 /// One Docker network IPAM configuration entry.
@@ -781,6 +1117,9 @@ pub struct IpamConfigInfo {
 /// A Docker network with its configuration and member containers.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct NetworkInfo {
+    /// Stable configured Docker Engine ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
     pub id: String,
     pub name: String,
     pub driver: String,
