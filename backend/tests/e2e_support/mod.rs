@@ -109,6 +109,7 @@ pub struct HarnessOverrides {
     engine_count: usize,
     missing_second_socket_at_startup: bool,
     password_file: Option<String>,
+    compose_sources: Vec<(Option<String>, String, String, Vec<String>)>,
 }
 
 impl HarnessOverrides {
@@ -126,6 +127,48 @@ impl HarnessOverrides {
 
     pub fn password_file_from_environment(mut self, contents: impl Into<String>) -> Self {
         self.password_file = Some(contents.into());
+        self
+    }
+
+    pub fn compose_source(self, project: &str, contents: &str, active_profiles: &[&str]) -> Self {
+        self.add_compose_source(None, project, contents, active_profiles)
+    }
+
+    pub fn additional_compose_source(
+        self,
+        project: &str,
+        contents: &str,
+        active_profiles: &[&str],
+    ) -> Self {
+        self.compose_source(project, contents, active_profiles)
+    }
+
+    pub fn compose_source_on_engine(
+        self,
+        host_id: &str,
+        project: &str,
+        contents: &str,
+        active_profiles: &[&str],
+    ) -> Self {
+        self.add_compose_source(Some(host_id), project, contents, active_profiles)
+    }
+
+    fn add_compose_source(
+        mut self,
+        host_id: Option<&str>,
+        project: &str,
+        contents: &str,
+        active_profiles: &[&str],
+    ) -> Self {
+        self.compose_sources.push((
+            host_id.map(str::to_owned),
+            project.to_owned(),
+            contents.to_owned(),
+            active_profiles
+                .iter()
+                .map(|profile| (*profile).to_owned())
+                .collect(),
+        ));
         self
     }
 
@@ -423,6 +466,37 @@ impl E2eHarness {
                 .config
                 .push(("docker_hosts".into(), hosts.join("\n")));
             apply_config_overrides(&config_path, &config)?;
+        }
+
+        if !overrides.compose_sources.is_empty() {
+            let mut sources = Vec::new();
+            for (index, (host_id, project, contents, active_profiles)) in
+                overrides.compose_sources.iter().enumerate()
+            {
+                let path = format!("/app/config/compose-input-{index}.yaml");
+                std::fs::write(
+                    config_dir
+                        .path()
+                        .join(format!("compose-input-{index}.yaml")),
+                    contents,
+                )
+                .map_err(|error| format!("write private Compose fixture: {error}"))?;
+                let mut source = serde_json::json!({
+                    "project": project,
+                    "path": path,
+                    "active_profiles": active_profiles,
+                });
+                if let Some(host_id) = host_id {
+                    source["host_id"] = serde_json::Value::String(host_id.clone());
+                }
+                sources.push(source);
+            }
+            let compose_sources = serde_yaml::to_string(&sources)
+                .map_err(|error| format!("serialize Compose source fixture: {error}"))?;
+            apply_config_overrides(
+                &config_path,
+                &HarnessOverrides::new().config("compose_sources", compose_sources),
+            )?;
         }
 
         let mut harness = Self {

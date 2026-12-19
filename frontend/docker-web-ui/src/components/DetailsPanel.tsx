@@ -9,6 +9,7 @@ import {
   getContainerNetworkAttachments,
   getNetworkIpamConfigs,
   getNetworkMembersWithAttachments,
+  composeServiceInstances,
   composeProjectKey,
   isCurrentBindingState,
   isInactiveState,
@@ -38,13 +39,51 @@ function configuredNamespaceParent(
 
 interface DetailsPanelProps {
   topology: Topology | null;
+  visibleContainers: Topology['containers'];
   selection: NodeSelection | null;
   projectKey: string | null;
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, selection, projectKey, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, visibleContainers, selection, projectKey, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
+
+  if (selection.kind === 'planned-service') {
+    const service = topology.planned_services.find((item) => item.id === selection.id);
+    const project = selection.project ?? service?.project ?? '';
+    const serviceName = selection.service ?? service?.service ?? '';
+    const hostId = selection.hostId ?? service?.host_id ?? '';
+    const instances = composeServiceInstances(topology.containers, project, serviceName, hostId);
+    const visibleInstances = composeServiceInstances(visibleContainers, project, serviceName, hostId);
+    const representative = visibleInstances[0] ?? instances[0];
+    const host = topology.hosts.find((item) => item.id === hostId);
+    return (
+      <section className="details-panel" aria-labelledby="details-heading" data-testid="details-panel">
+        <p className="details-kind">{instances.length ? 'Compose service instance' : 'Planned Compose service'}</p>
+        <h2 id="details-heading">{service?.service ?? (serviceName || 'Service no longer present')}</h2>
+        {(service || instances.length > 0) && <dl className="details-grid">
+          <div><dt>Engine</dt><dd>{host?.name ?? hostId}</dd></div>
+          <div><dt>Project</dt><dd>{service?.project ?? project}</dd></div>
+          {service && <>
+            <div><dt>Profile state</dt><dd>{service.profile_state}</dd></div>
+            <div><dt>Profiles</dt><dd>{service.profiles.join(', ') || 'Default'}</dd></div>
+            <div><dt>Compose source</dt><dd className="mono">{service.source}</dd></div>
+          </>}
+          {instances.length > 0 && representative ? <>
+            <div><dt>Selected container</dt><dd className="mono">{representative.id}</dd></div>
+            <div><dt>Docker state</dt><dd>{representative.state ?? representative.status}</dd></div>
+            <div><dt>Replicas</dt><dd>{instances.length}</dd></div>
+          </> : <div><dt>Runtime data</dt><dd>No container, network, IP address, or published port exists yet.</dd></div>}
+        </dl>}
+        {instances.length > 0 && visibleInstances.length === 0 && <p role="status" data-testid="planned-selection-filtered">
+          The service’s containers are hidden by current filters. The logical service selection is retained.
+        </p>}
+        {!service && topology.compose_diagnostics.some((diagnostic) =>
+          diagnostic.host_id === hostId && diagnostic.project === project,
+        ) && <p role="status">The Compose source is currently unavailable; this selection is retained.</p>}
+      </section>
+    );
+  }
 
   if (selection.kind === 'container') {
     const container = topology.containers.find(

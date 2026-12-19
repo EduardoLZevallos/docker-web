@@ -58,6 +58,7 @@ const containerSchema = v.object({
   image: v.string(),
   compose_project: optionalNullableString,
   compose_service: optionalNullableString,
+  compose_oneoff: v.optional(v.boolean(), false),
   status: v.string(),
   state: optionalNullableString,
   network_mode: v.optional(nullableString),
@@ -100,6 +101,11 @@ const engineSchema = v.object({
 
 export const topologySchema = v.object({
   containers: v.array(containerSchema),
+  planned_services: v.optional(v.array(v.object({
+    id: v.string(), host_id: v.string(), project: v.string(), service: v.string(), profiles: v.array(v.string()),
+    profile_state: v.picklist(['default', 'active', 'inactive']), source: v.string(),
+  })), []),
+  compose_diagnostics: v.optional(v.array(v.object({ host_id: optionalNullableString, project: v.string(), source: v.string(), error: v.string() })), []),
   networks: v.array(networkSchema),
   edges: v.array(topologyEdgeSchema),
   hosts: v.optional(v.array(engineSchema), []),
@@ -138,6 +144,8 @@ export type Network = v.InferOutput<typeof networkSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
 export type EngineStatus = v.InferOutput<typeof engineSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;
+export type PlannedService = Topology['planned_services'][number];
+export type ComposeDiagnostic = Topology['compose_diagnostics'][number];
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {

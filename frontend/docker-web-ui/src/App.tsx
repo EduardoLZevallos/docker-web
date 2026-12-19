@@ -14,7 +14,7 @@ import type {
   ThemeName,
   Topology,
 } from './types';
-import { composeProjectKey, filterTopology, formatTimestamp } from './utils/topology';
+import { composeProjectKey, composeServiceInstances, filterTopology, formatTimestamp } from './utils/topology';
 import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
@@ -69,6 +69,7 @@ function App() {
   const [query, setQuery] = useState('');
   const [networkId, setNetworkId] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
+  const [profileStateFilter, setProfileStateFilter] = useState<'all' | 'default' | 'active' | 'inactive'>('all');
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
@@ -104,6 +105,7 @@ function App() {
     setSelection(null);
     setLastSuccess(null);
     setQuery('');
+    setProfileStateFilter('all');
     setHostId('');
     setNetworkId('');
     setPublishedOnly(false);
@@ -257,16 +259,19 @@ function App() {
   }, [hostId, topology]);
 
   const projects = useMemo(() => {
-    const containers = (topology?.containers ?? []).filter((container) => !hostId || container.host_id === hostId);
     const namesByProject = new Map<string, { name: string; hostId: string | null }>();
     const hostsByName = new Map<string, Set<string | null>>();
-    for (const container of containers) {
-      const name = container.compose_project;
-      if (!name?.trim()) continue;
-      const key = composeProjectKey(container.host_id, name);
-      namesByProject.set(key, { name, hostId: container.host_id ?? null });
+    const projectSources = [
+      ...(topology?.containers ?? []).map((container) => ({ hostId: container.host_id ?? null, name: container.compose_project })),
+      ...(topology?.planned_services ?? []).map((service) => ({ hostId: service.host_id, name: service.project })),
+    ];
+    for (const source of projectSources) {
+      const name = source.name;
+      if (!name || !name.trim() || (hostId && source.hostId !== hostId)) continue;
+      const key = composeProjectKey(source.hostId, name);
+      namesByProject.set(key, { name, hostId: source.hostId });
       const hosts = hostsByName.get(name) ?? new Set<string | null>();
-      hosts.add(container.host_id ?? null);
+      hosts.add(source.hostId);
       hostsByName.set(name, hosts);
     }
     return [...namesByProject].map(([key, { name, hostId: projectHostId }]) => {
@@ -278,8 +283,8 @@ function App() {
 
   const networkOptions = useMemo(() => {
     if (!topology) return [];
-    return filterTopology(topology, '', { hostId, projectKey }).topology.networks;
-  }, [topology, hostId, projectKey]);
+    return filterTopology(topology, '', { hostId, projectKey, profileState: profileStateFilter }).topology.networks;
+  }, [topology, hostId, projectKey, profileStateFilter]);
   useEffect(() => {
     if (networkId && !networkOptions.some((network) => network.id === networkId)) setNetworkId('');
   }, [networkId, networkOptions]);
@@ -296,9 +301,10 @@ function App() {
       projectKey: projectKey || null,
       networkId: networkId || null,
       publishedOnly,
+      profileState: profileStateFilter,
       pinnedNetworkId,
     }) : null,
-    [topology, hostId, query, networkId, projectKey, publishedOnly, pinnedNetworkId],
+    [topology, hostId, query, networkId, projectKey, publishedOnly, profileStateFilter, pinnedNetworkId],
   );
 
   const publishedCount = useMemo(
@@ -319,11 +325,33 @@ function App() {
       return;
     }
 
+    if (selection.kind === 'planned-service' && topology) {
+      const service = topology.planned_services.find((item) => item.id === selection.id);
+      const project = selection.project ?? service?.project;
+      const serviceName = selection.service ?? service?.service;
+      const selectedHostId = selection.hostId ?? service?.host_id;
+      if (project && serviceName && selectedHostId) {
+        const instances = composeServiceInstances(topology.containers, project, serviceName, selectedHostId);
+        if (!service && instances.length === 0) {
+          const unavailable = topology.compose_diagnostics.some((diagnostic) =>
+            diagnostic.project === '' ||
+            (diagnostic.project === project && (!diagnostic.host_id || diagnostic.host_id === selectedHostId)),
+          );
+          if (unavailable) return;
+          setSelection(null);
+          return;
+        }
+      }
+    }
+
     const exists = display
       ? selection.kind === 'container'
         ? display.topology.containers.some(
             (container) => container.id === selection.id,
           )
+        : selection.kind === 'planned-service'
+          ? Boolean(topology?.planned_services.some((service) => service.id === selection.id)) ||
+            Boolean(topology && selection.project && selection.service && selection.hostId && composeServiceInstances(topology.containers, selection.project, selection.service, selection.hostId).length > 0)
         : Boolean(
             display.topology.networks.some((network) => network.id === selection.id),
           )
@@ -363,6 +391,7 @@ function App() {
     setQuery('');
     setNetworkId('');
     setPublishedOnly(false);
+    setProfileStateFilter('all');
     setHostId('');
     setProjectKey('');
   }, []);
@@ -426,11 +455,18 @@ function App() {
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
   const totalNetworks = display?.totalNetworks ?? topology?.networks.length ?? 0;
+  const totalPlannedServices = topology?.planned_services.length ?? 0;
+  const visiblePlannedServices = display?.visiblePlannedServices ?? 0;
+  const visibleProfileCounts = {
+    default: display?.plannedServices.filter((item) => item.profile_state === 'default').length ?? 0,
+    active: display?.plannedServices.filter((item) => item.profile_state === 'active').length ?? 0,
+    inactive: display?.plannedServices.filter((item) => item.profile_state === 'inactive').length ?? 0,
+  };
   const visibleContainers = display?.visibleContainers ?? 0;
   const visibleNetworks = display?.visibleNetworks ?? 0;
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
-  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly);
+  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly || profileStateFilter !== 'all');
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -456,8 +492,8 @@ function App() {
     : topology
       ? {
           testId: 'topology-graph-empty',
-          title: 'No containers or networks',
-          description: 'The backend returned an empty topology response.',
+        title: 'No topology nodes',
+        description: 'The backend returned no containers, networks, or planned Compose services.',
         }
       : topologyError
         ? {
@@ -474,9 +510,12 @@ function App() {
 
   const containerTotal = `${totalContainers} ${totalContainers === 1 ? 'container' : 'containers'}`;
   const networkTotal = `${totalNetworks} ${totalNetworks === 1 ? 'network' : 'networks'}`;
+  const plannedSummary = totalPlannedServices
+    ? ` · ${visiblePlannedServices} of ${totalPlannedServices} planned (${visibleProfileCounts.default} default, ${visibleProfileCounts.active} active, ${visibleProfileCounts.inactive} inactive)`
+    : '';
   const topologySummary = filtersActive
-    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}`
-    : `${containerTotal} · ${networkTotal}`;
+    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${plannedSummary}`
+    : `${containerTotal} · ${networkTotal}${plannedSummary}`;
 
   return (
     <div
@@ -561,6 +600,18 @@ function App() {
               <span className="notice-detail">{topologyError}</span>
             </div>
           )}
+          {(topology?.compose_diagnostics.length ?? 0) > 0 && (
+            <div className="notice notice-warning" role="status" data-testid="compose-source-diagnostics">
+              <strong>Some Compose sources could not be read.</strong>
+              <ul>{topology?.compose_diagnostics.map((diagnostic, index) => {
+                const host = topology.hosts.find((item) => item.id === diagnostic.host_id);
+                return <li key={`${diagnostic.host_id}-${diagnostic.project}-${index}`}>
+                  {host ? `${host.name} · ` : ''}{diagnostic.project || 'Configured source'} ({diagnostic.source || 'path unavailable'}): {diagnostic.error}
+                </li>;
+              })}</ul>
+              Docker inventory remains available; planned services from failed or offline sources are omitted.
+            </div>
+          )}
         </div>
 
         <div className="filter-toolbar" data-testid="filter-toolbar">
@@ -571,6 +622,7 @@ function App() {
             hostId={hostId}
             projects={projects}
             projectKey={projectKey}
+            profileStateFilter={profileStateFilter}
             networkId={networkId}
             publishedOnly={publishedOnly}
             publishedCount={publishedCount}
@@ -579,6 +631,7 @@ function App() {
             onChangeNetwork={setNetworkId}
             onChangeProject={setProjectKey}
             onChangePublishedOnly={setPublishedOnly}
+            onChangeProfileState={setProfileStateFilter}
             onReset={handleClearFilters}
           />
         </div>
@@ -606,13 +659,14 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}`}
+              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${profileStateFilter}`}
             />
           </div>
 
           <aside className="sidebar" aria-label="Topology browser">
             <TopologyList
               containers={display?.topology.containers ?? []}
+              plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
               hosts={topology?.hosts ?? []}
               selection={selection}
@@ -626,6 +680,7 @@ function App() {
             {selection && (
               <DetailsPanel
                 topology={topology}
+                visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectKey={projectKey || null}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}

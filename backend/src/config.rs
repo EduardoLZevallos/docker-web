@@ -106,9 +106,28 @@ pub struct Config {
     #[serde(default)]
     pub demo_mode: bool,
 
+    /// Explicit read-only Compose model sources, keyed to a Docker Engine and project.
+    #[serde(default)]
+    pub compose_sources: Vec<ComposeSource>,
+
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
+}
+
+/// One explicitly configured, pre-resolved Compose YAML file.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ComposeSource {
+    /// Docker Engine ID for this Compose project when multiple engines are configured.
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[validate(length(min = 1))]
+    pub project: String,
+    #[validate(length(min = 1))]
+    pub path: String,
+    /// Profiles explicitly activated for this project. Omitted profiles remain inactive.
+    #[serde(default)]
+    pub active_profiles: Vec<String>,
 }
 
 /// Connection and LAN metadata for one named Docker Engine.
@@ -433,6 +452,53 @@ impl Config {
             }
         }
 
+        if let Ok(sources) = std::env::var("DOCKER_WEB_COMPOSE_SOURCES") {
+            config.compose_sources = serde_json::from_str(&sources).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_COMPOSE_SOURCES must be a JSON array of Compose source objects: {error}"
+                ))
+            })?;
+        }
+        let engine_ids: Vec<&str> = if config.docker_hosts.is_empty() {
+            vec!["local"]
+        } else {
+            config
+                .docker_hosts
+                .iter()
+                .map(|host| host.id.as_str())
+                .collect()
+        };
+        for source in &mut config.compose_sources {
+            if source.host_id.is_none() {
+                if engine_ids.len() != 1 {
+                    return Err(ConfigError::ValidationError(format!(
+                        "Compose source {} must set host_id when multiple Docker hosts are configured",
+                        source.project
+                    )));
+                }
+                source.host_id = engine_ids.first().map(|id| (*id).to_owned());
+            }
+            let host_id = source.host_id.as_deref().unwrap_or_default();
+            if !engine_ids.contains(&host_id) {
+                return Err(ConfigError::ValidationError(format!(
+                    "Compose source {} references unknown Docker host {host_id}",
+                    source.project
+                )));
+            }
+            if !valid_compose_identifier(&source.project)
+                || source.path.len() > 512
+                || !Path::new(&source.path).is_absolute()
+                || source.active_profiles.len() > 64
+                || source.active_profiles.iter().any(|profile| {
+                    profile.len() > 128 || (profile != "*" && !valid_compose_profile(profile))
+                })
+            {
+                return Err(ConfigError::ValidationError(
+                    "Compose sources require a valid project identifier, an absolute path up to 512 bytes, and at most 64 valid active profiles".into(),
+                ));
+            }
+        }
+
         // Validate configuration
         debug!("Validating configuration...");
         if let Err(errors) = config.validate() {
@@ -444,6 +510,23 @@ impl Config {
         info!("Configuration loaded and validated successfully");
         Ok(config)
     }
+}
+
+fn valid_compose_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn valid_compose_profile(value: &str) -> bool {
+    !value.is_empty()
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
 fn auth_environment_value(

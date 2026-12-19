@@ -42,6 +42,7 @@ fn tls_config(endpoint: String, cert_dir: &Path, missing_client_credentials: boo
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
         demo_mode: false,
+        compose_sources: Vec::new(),
         auth: None,
     }
 }

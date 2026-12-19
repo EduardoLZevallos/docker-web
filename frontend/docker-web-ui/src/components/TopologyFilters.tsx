@@ -8,6 +8,7 @@ interface TopologyFiltersProps {
   hostId: string;
   projects: { key: string; label: string }[];
   projectKey: string;
+  profileStateFilter: 'all' | 'default' | 'active' | 'inactive';
   networkId: string;
   publishedOnly: boolean;
   publishedCount: number;
@@ -16,6 +17,7 @@ interface TopologyFiltersProps {
   onChangeProject: (projectKey: string) => void;
   onChangeNetwork: (networkId: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
+  onChangeProfileState: (state: 'all' | 'default' | 'active' | 'inactive') => void;
   onReset: () => void;
 }
 
@@ -25,6 +27,7 @@ function TopologyFilters({
   hostId,
   projects,
   projectKey,
+  profileStateFilter,
   networkId,
   publishedOnly,
   publishedCount,
@@ -33,6 +36,7 @@ function TopologyFilters({
   onChangeProject,
   onChangeNetwork,
   onChangePublishedOnly,
+  onChangeProfileState,
   onReset,
 }: TopologyFiltersProps) {
   const sortedNetworks = sortNetworks(networks);
@@ -41,7 +45,7 @@ function TopologyFilters({
     const name = network.name.trim();
     if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
   }
-  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || projectKey || publishedOnly);
+  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || projectKey || publishedOnly || profileStateFilter !== 'all');
 
   return (
     <div
@@ -75,6 +79,20 @@ function TopologyFilters({
           <select id="project-filter" className="filter-select" value={projectKey} onChange={(event) => onChangeProject(event.target.value)} data-testid="project-filter">
             <option value="">All projects</option>
             {projects.map((project) => <option key={project.key} value={project.key}>{project.label}</option>)}
+          </select>
+        </span>
+      </label>
+
+      <label className="filter-field" htmlFor="profile-state-filter">
+        <span className="filter-label">Planned profile services</span>
+        <span className="filter-control">
+          <select id="profile-state-filter" className="filter-select" value={profileStateFilter}
+            onChange={(event) => onChangeProfileState(event.target.value as typeof profileStateFilter)}
+            data-testid="profile-state-filter">
+            <option value="all">All states</option>
+            <option value="default">Default</option>
+            <option value="active">Active profile</option>
+            <option value="inactive">Inactive profile</option>
           </select>
         </span>
       </label>
@@ -126,6 +144,7 @@ function TopologyFilters({
           checked or not; it does not indicate that a service is listening or
           reachable. Networks connected to matches stay visible, along with
           explicitly filtered or pinned networks.
+          Profile state scopes only planned services; active means a service profile matches the configured active-profile list.
         </p>
       </details>
 

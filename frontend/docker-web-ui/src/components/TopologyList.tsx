@@ -1,9 +1,10 @@
-import type { Container, ContainerPort, EngineStatus, Network, NodeSelection } from '../types';
+import type { Container, ContainerPort, EngineStatus, Network, NodeSelection, PlannedService } from '../types';
 import { composeProjectKey, formatHostAddress, sortContainers, sortNetworks, textOrDash } from '../utils/topology';
 import './TopologyList.css';
 
 interface TopologyListProps {
   containers: Container[];
+  plannedServices: PlannedService[];
   networks: Network[];
   hosts: EngineStatus[];
   selection: NodeSelection | null;
@@ -17,6 +18,7 @@ interface TopologyListProps {
 
 function TopologyList({
   containers,
+  plannedServices,
   networks,
   hosts,
   selection,
@@ -46,6 +48,23 @@ function TopologyList({
       data-testid="topology-list"
     >
       <h2 id="topology-list-heading">Topology nodes</h2>
+
+      <div className="topology-list-group" data-testid="topology-list-planned-services">
+        <h3>Planned Compose services</h3>
+        {plannedServices.length === 0 ? <p className="list-empty">No planned services.</p> : (
+          <ul className="node-list">{plannedServices.map((service) => {
+            const selected = selection?.kind === 'planned-service' && selection.id === service.id;
+            const host = hosts.find((item) => item.id === service.host_id);
+            return <li key={service.id}><button type="button" className={`node-list-button ${selected ? 'is-selected' : ''}`}
+              onClick={() => onSelect({ kind: 'planned-service', id: service.id, project: service.project, service: service.service, hostId: service.host_id })}
+              aria-pressed={selected} aria-label={`Select planned service ${service.project}/${service.service} on ${host?.name ?? service.host_id}`}
+              data-testid={`node-select-planned-${service.id}`}>
+              <span className="node-list-name">{service.service}</span>
+              <span className="node-list-meta">{host?.name ?? service.host_id} · Project: {service.project} · {service.profile_state === 'default' ? 'default profile' : `${service.profile_state} profile${service.profiles.length ? `: ${service.profiles.join(', ')}` : ''}`}</span>
+            </button></li>;
+          })}</ul>
+        )}
+      </div>
 
       <div
         className="topology-list-group"

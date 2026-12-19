@@ -426,6 +426,11 @@ impl DockerClient {
                 .as_ref()
                 .and_then(|labels| labels.get("com.docker.compose.service").cloned())
                 .and_then(|value| normalize_optional_string(Some(value))),
+            compose_oneoff: c
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get("com.docker.compose.oneoff"))
+                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
             network_mode,
@@ -614,6 +619,8 @@ pub struct ContainerInfo {
     pub compose_project: Option<String>,
     /// Docker Compose service label, when the container belongs to a Compose service.
     pub compose_service: Option<String>,
+    /// Whether Compose marked this container as a one-off `compose run` container.
+    pub compose_oneoff: bool,
     /// Human-readable Docker status string.
     pub status: String,
     /// Docker container state (for example `running`, `paused`, `exited`).

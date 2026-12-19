@@ -3,10 +3,13 @@ use std::time::Duration;
 
 use actix_web::{HttpResponse, Result as ActixResult, web};
 use serde::Serialize;
+use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 
 use crate::config::Config;
 use crate::docker::{ContainerInfo, DockerClient, NetworkInfo};
+
+static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 #[derive(Debug, Serialize)]
 struct Edge {
@@ -190,6 +193,7 @@ pub async fn get_networks(docker_client: web::Data<DockerClient>) -> ActixResult
 /// containers remain as nodes without edges.
 pub async fn get_network_topology(
     docker_client: web::Data<DockerClient>,
+    config: web::Data<Config>,
 ) -> ActixResult<HttpResponse> {
     match docker_client.refresh_topology().await {
         Ok((containers, networks, hosts)) => {
@@ -199,12 +203,65 @@ pub async fn get_network_topology(
                 networks.len()
             );
 
-            let edges = topology_edges(&containers, &networks);
+            let inventory = Arc::new(containers);
+            let edges = topology_edges(inventory.as_ref(), &networks);
+            let online_host_ids = hosts
+                .iter()
+                .filter(|host| host.online)
+                .map(|host| host.id.clone())
+                .collect::<HashSet<_>>();
+            let loaded = if config.compose_sources.is_empty() {
+                Ok((Vec::new(), Vec::new()))
+            } else {
+                let semaphore = COMPOSE_LOADER_PERMITS
+                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                    .clone();
+                match semaphore.try_acquire_owned() {
+                    Err(_) => Err("Compose loader is at capacity"),
+                    Ok(permit) => {
+                        let sources = config.compose_sources.clone();
+                        let inventory = Arc::clone(&inventory);
+                        let online_host_ids = online_host_ids.clone();
+                        let task = tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            crate::compose::planned_services(
+                                &sources,
+                                inventory.as_ref(),
+                                &online_host_ids,
+                            )
+                        });
+                        match tokio::time::timeout(Duration::from_millis(500), task).await {
+                            Ok(Ok(result)) => Ok(result),
+                            Ok(Err(_)) => Err("Compose loader failed"),
+                            Err(_) => {
+                                Err("Compose source loading exceeded the 500 ms request deadline")
+                            }
+                        }
+                    }
+                }
+            };
+            let (planned_services, compose_diagnostics) = match loaded {
+                Ok(result) => result,
+                Err(error) => {
+                    log::error!("Compose source loader failed: {error}");
+                    (
+                        Vec::new(),
+                        vec![crate::compose::ComposeDiagnostic {
+                            host_id: None,
+                            project: String::new(),
+                            source: String::new(),
+                            error: error.into(),
+                        }],
+                    )
+                }
+            };
 
             let topology = serde_json::json!({
-                "containers": containers,
+                "containers": inventory.as_ref(),
                 "networks": networks,
                 "edges": edges,
+                "planned_services": planned_services,
+                "compose_diagnostics": compose_diagnostics,
                 "hosts": hosts,
                 "timestamp": timestamp_now()
             });
@@ -278,6 +335,7 @@ mod tests {
             image: "alpine:3.20".to_string(),
             compose_project: None,
             compose_service: None,
+            compose_oneoff: false,
             status: "Up 1 minute".to_string(),
             state: state.map(str::to_string),
             network_mode: None,

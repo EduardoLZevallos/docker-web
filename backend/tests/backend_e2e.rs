@@ -366,6 +366,514 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
     .await;
 }
 
+#[tokio::test]
+async fn compose_services_reconcile_missing_profile_and_existing_instances() {
+    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running: {image: alpine}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n  oneoff: {image: alpine}\n";
+    let overrides = HarnessOverrides::new()
+        .compose_source("planned-project", compose, &["debug"])
+        .additional_compose_source(
+            "second-project",
+            "services:\n  pending: {image: alpine}\n",
+            &[],
+        );
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // GIVEN an explicit Compose source and an isolated DinD inventory with running,
+            // stopped, and replica service containers
+            fixtures::ensure_image(h).await;
+            let network = fixtures::create_network(
+                h,
+                &h.unique_name("planned-compose"),
+                "bridge",
+                false,
+                "compose-planned",
+            )
+            .await;
+            let running = fixtures::create_compose_container(
+                h,
+                &h.unique_name("planned-running"),
+                &network.name,
+                "planned-project",
+                "running",
+                "compose-planned",
+            )
+            .await;
+            let stopped = fixtures::create_compose_container(
+                h,
+                &h.unique_name("planned-stopped"),
+                &network.name,
+                "planned-project",
+                "stopped",
+                "compose-planned",
+            )
+            .await;
+            let replica_a = fixtures::create_compose_container(
+                h,
+                &h.unique_name("planned-replica-a"),
+                &network.name,
+                "planned-project",
+                "replica",
+                "compose-planned",
+            )
+            .await;
+            let replica_b = fixtures::create_compose_container(
+                h,
+                &h.unique_name("planned-replica-b"),
+                &network.name,
+                "planned-project",
+                "replica",
+                "compose-planned",
+            )
+            .await;
+            let oneoff = fixtures::create_compose_oneoff_container(
+                h,
+                &h.unique_name("planned-oneoff"),
+                &network.name,
+                "planned-project",
+                "oneoff",
+                "compose-planned",
+            )
+            .await;
+            fixtures::start_container(h, &running.id).await;
+            fixtures::start_container(h, &stopped.id).await;
+            h.docker
+                .stop_container(
+                    &stopped.id,
+                    None::<bollard::query_parameters::StopContainerOptions>,
+                )
+                .await
+                .expect("stop isolated Compose fixture");
+            fixtures::start_container(h, &replica_a.id).await;
+            fixtures::start_container(h, &replica_b.id).await;
+
+            // WHEN topology is read with a complete Docker inventory
+            let (status, before) = h.get("/api/topology").await;
+
+            // THEN absent services are separate planned entries while stopped containers
+            // and all replicas remain actual inventory records
+            assert_eq!(status, reqwest::StatusCode::OK, "{before}");
+            let planned = before["planned_services"].as_array().unwrap();
+            assert!(
+                planned.iter().any(|service| service["service"] == "pending"
+                    && service["profile_state"] == "default")
+            );
+            assert!(planned.iter().any(|service| {
+                service["host_id"] == "local" && service["service"] == "pending"
+            }));
+            assert!(
+                planned
+                    .iter()
+                    .any(|service| service["project"] == "second-project"
+                        && service["service"] == "pending")
+            );
+            assert!(
+                planned
+                    .iter()
+                    .any(|service| service["service"] == "diagnostics"
+                        && service["profile_state"] == "active")
+            );
+            assert!(
+                planned
+                    .iter()
+                    .any(|service| service["service"] == "optional"
+                        && service["profile_state"] == "inactive")
+            );
+            assert!(planned.iter().any(|service| service["service"] == "oneoff"));
+            assert!(
+                !planned.iter().any(|service| service["service"] == "stopped"
+                    || service["service"] == "replica"
+                    || service["service"] == "running")
+            );
+            for id in [&stopped.id, &replica_a.id, &replica_b.id] {
+                assert!(
+                    before["containers"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|container| container["id"] == *id)
+                );
+            }
+            assert!(
+                before["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| {
+                        container["id"] == oneoff.id && container["compose_oneoff"] == true
+                    })
+            );
+            assert!(before["compose_diagnostics"].as_array().unwrap().is_empty());
+
+            // WHEN a container appears with the planned service identity
+            let pending = fixtures::create_compose_container(
+                h,
+                &h.unique_name("planned-later"),
+                &network.name,
+                "planned-project",
+                "pending",
+                "compose-planned",
+            )
+            .await;
+            let (status, after) = h.get("/api/topology").await;
+
+            // THEN reconciliation removes the planned duplicate and keeps the real DTO
+            assert_eq!(status, reqwest::StatusCode::OK, "{after}");
+            assert!(
+                !after["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| service["project"] == "planned-project"
+                        && service["service"] == "pending")
+            );
+            assert!(
+                after["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| service["project"] == "second-project"
+                        && service["service"] == "pending")
+            );
+            assert!(
+                after["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| container["id"] == pending.id)
+            );
+
+            // WHEN the isolated Docker daemon goes offline while configured sources remain readable
+            h.pause_dind().await;
+            let (offline_status, offline) =
+                tokio::time::timeout(Duration::from_secs(8), h.get("/api/topology"))
+                    .await
+                    .expect("offline topology request must remain bounded");
+
+            // THEN no planned entries are fabricated from a partial or offline inventory
+            assert_eq!(
+                offline_status,
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                "{offline}"
+            );
+            assert!(
+                offline.get("planned_services").is_none(),
+                "offline response must not contain planned services: {offline}"
+            );
+
+            // WHEN the private daemon recovers
+            h.unpause_dind().await;
+            let (recovered_status, recovered) = h.get("/api/topology").await;
+
+            // THEN both Docker and Compose projections are available again
+            assert_eq!(recovered_status, reqwest::StatusCode::OK, "{recovered}");
+            assert!(
+                recovered["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| service["project"] == "planned-project"
+                        && service["service"] == "diagnostics")
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn planned_services_scope_identity_and_offline_inventory_by_engine() {
+    let compose = "services:\n  web: {image: alpine}\n";
+    let overrides = HarnessOverrides::new()
+        .with_engine_count(2)
+        .compose_source_on_engine("alpha", "shared-project", compose, &[])
+        .compose_source_on_engine("beta", "shared-project", compose, &[]);
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // GIVEN two isolated engines with the same Compose project and service configured
+            fixtures::ensure_image(h).await;
+            let alpha_container = fixtures::create_compose_container_on_engine(
+                h,
+                &h.docker,
+                &h.unique_name("alpha-web"),
+                "none",
+                "shared-project",
+                "web",
+                "compose-host-scope",
+            )
+            .await;
+
+            // WHEN both engines are online but only alpha has a matching container
+            let (status, online) = h.get("/api/topology").await;
+
+            // THEN alpha's instance does not suppress beta's host-scoped planned service
+            assert_eq!(status, reqwest::StatusCode::OK, "{online}");
+            assert!(
+                online["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| {
+                        container["id"] == format!("alpha:{}", alpha_container.id)
+                            && container["host_id"] == "alpha"
+                    })
+            );
+            assert!(
+                online["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| {
+                        service["host_id"] == "beta"
+                            && service["project"] == "shared-project"
+                            && service["service"] == "web"
+                    })
+            );
+            assert!(
+                !online["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| {
+                        service["host_id"] == "alpha" && service["service"] == "web"
+                    })
+            );
+
+            // WHEN beta goes offline
+            h.pause_second_dind().await;
+            let (offline_status, offline) = h.get("/api/topology").await;
+
+            // THEN alpha's complete inventory remains visible and beta's planned view is withheld
+            assert_eq!(offline_status, reqwest::StatusCode::OK, "{offline}");
+            assert!(
+                offline["hosts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|host| { host["id"] == "alpha" && host["online"] == true })
+            );
+            assert!(
+                offline["hosts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|host| { host["id"] == "beta" && host["online"] == false })
+            );
+            assert!(
+                offline["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| {
+                        container["id"] == format!("alpha:{}", alpha_container.id)
+                            && container["host_id"] == "alpha"
+                    })
+            );
+            assert!(
+                !offline["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| { service["host_id"] == "beta" })
+            );
+            assert!(
+                offline["compose_diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["host_id"] == "beta" && diagnostic["project"] == "shared-project"
+                    })
+            );
+
+            // WHEN beta recovers
+            h.unpause_second_dind().await;
+
+            // THEN its planned service is available again from the same source
+            let (recovered_status, recovered) = h.get("/api/topology").await;
+            assert_eq!(recovered_status, reqwest::StatusCode::OK, "{recovered}");
+            assert!(
+                recovered["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| { service["host_id"] == "beta" && service["service"] == "web" })
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn malformed_compose_source_preserves_complete_docker_inventory() {
+    let overrides = HarnessOverrides::new()
+        .compose_source("broken-project", "services: [\n", &[])
+        .additional_compose_source(
+            "alias-project",
+            "services:\n  base: &service {image: alpine}\n  alias: *service\n",
+            &[],
+        )
+        .additional_compose_source(
+            "duplicate-project",
+            "services:\n  same: {image: alpine}\n  same: {image: nginx}\n",
+            &[],
+        );
+    let overrides = overrides
+        .additional_compose_source(
+            "include-project",
+            "include: [common.yaml]\nservices: {}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "root-merge-project",
+            "<<: {services: {base: {image: alpine}}}\n",
+            &[],
+        )
+        .additional_compose_source("missing-services-project", "name: no-services\n", &[])
+        .additional_compose_source("services-type-project", "services: []\n", &[])
+        .additional_compose_source(
+            "service-name-project",
+            "services:\n  'bad/name': {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source("service-type-project", "services:\n  worker: null\n", &[])
+        .additional_compose_source(
+            "extends-project",
+            "services:\n  worker:\n    extends: base\n",
+            &[],
+        )
+        .additional_compose_source(
+            "service-merge-project",
+            "services:\n  worker:\n    <<: {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profiles-type-project",
+            "services:\n  worker:\n    profiles: debug\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profile-interpolation-project",
+            "services:\n  worker:\n    profiles: ['${DEBUG}']\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profile-name-project",
+            "services:\n  worker:\n    profiles: ['.debug']\n",
+            &[],
+        )
+        .additional_compose_source(
+            "service-interpolation-project",
+            "services:\n  '${SERVICE}': {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "broken-project",
+            "services:\n  still-broken: {image: alpine}\n",
+            &[],
+        );
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // GIVEN an invalid explicit Compose file and a real container in the private daemon
+            fixtures::ensure_image(h).await;
+            let network = fixtures::create_network(
+                h,
+                &h.unique_name("bad-compose"),
+                "bridge",
+                false,
+                "compose-bad",
+            )
+            .await;
+            let actual = fixtures::create_and_start_network_container(
+                h,
+                &h.unique_name("actual-survives"),
+                &network.name,
+                &DEMO_CONTAINER_COMMAND,
+                "compose-bad",
+            )
+            .await;
+
+            // WHEN topology loading encounters the malformed source
+            let (status, body) = h.get("/api/topology").await;
+
+            // THEN source diagnostics are explicit and the complete live inventory remains visible
+            assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+            assert!(
+                body["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == actual.id)
+            );
+            assert!(
+                body["networks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["id"] == network.id)
+            );
+            assert!(body["planned_services"].as_array().unwrap().is_empty());
+            assert!(!body["compose_diagnostics"].as_array().unwrap().is_empty());
+            assert!(
+                body["compose_diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["project"] == "alias-project"
+                            && diagnostic["error"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .contains("anchors or aliases")
+                    })
+            );
+            assert!(
+                body["compose_diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["project"] == "duplicate-project"
+                            && diagnostic["error"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .contains("duplicate")
+                    })
+            );
+            for (project, reason) in [
+                ("include-project", "include"),
+                ("root-merge-project", "merge"),
+                ("missing-services-project", "services mapping"),
+                ("services-type-project", "services mapping"),
+                ("service-name-project", "identifier"),
+                ("service-type-project", "expected a mapping"),
+                ("extends-project", "extends"),
+                ("service-merge-project", "merge keys"),
+                ("profiles-type-project", "invalid profiles"),
+                ("profile-interpolation-project", "interpolation"),
+                ("profile-name-project", "profile identifier"),
+                ("service-interpolation-project", "interpolation"),
+                ("broken-project", "duplicate Compose source project"),
+            ] {
+                assert!(
+                    body["compose_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|diagnostic| {
+                            diagnostic["project"] == project
+                                && diagnostic["error"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .contains(reason)
+                        }),
+                    "expected diagnostic for {project} containing {reason}: {}",
+                    body["compose_diagnostics"]
+                );
+            }
+        })
+    })
+    .await;
+}
+
 /// Seeds three networks with 2, 3, and 4 containers, prints the live API URL,
 /// and holds the isolated topology open for visual inspection.
 ///

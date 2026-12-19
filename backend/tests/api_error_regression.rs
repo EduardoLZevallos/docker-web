@@ -116,6 +116,7 @@ fn multi_engine_config(socket_dir: &std::path::Path) -> Config {
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
         demo_mode: false,
+        compose_sources: Vec::new(),
         auth: None,
     }
 }
@@ -132,6 +133,7 @@ fn broken_socket_client() -> (tempfile::TempDir, DockerClient) {
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
         demo_mode: false,
+        compose_sources: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -181,6 +183,7 @@ async fn configure_routes_registers_runtime_config_endpoint() {
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
         demo_mode: false,
+        compose_sources: Vec::new(),
         auth: None,
     };
     let app = test::init_service(
@@ -239,6 +242,7 @@ async fn topology_keeps_only_complete_engine_refresh_and_recovers_after_partial_
     let app = test::init_service(
         App::new()
             .app_data(web::Data::new(client))
+            .app_data(web::Data::new(multi_engine_config(socket_dir.path())))
             .route("/api/topology", web::get().to(api::get_network_topology))
             .route("/api/containers", web::get().to(api::get_containers)),
     )
