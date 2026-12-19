@@ -65,13 +65,10 @@ function compareIpRanks(left: IpRank, right: IpRank): number {
 }
 
 function sortIpAddresses(addresses: string[], cidr = false): string[] {
-  const ranks = new Map(addresses.map((address) => [address, ipRank(address, cidr)]));
-  return [...addresses].sort((left, right) =>
-    compareIpRanks(
-      ranks.get(left) ?? ipRank(left, cidr),
-      ranks.get(right) ?? ipRank(right, cidr),
-    ),
-  );
+  return addresses
+    .map((address) => ipRank(address, cidr))
+    .sort(compareIpRanks)
+    .map((rank) => rank.text);
 }
 
 function sortInventory<T>(
@@ -91,7 +88,7 @@ function sortInventory<T>(
     const addresses = Array.isArray(rankValue)
       ? rankValue
       : key === "subnet" && typeof rankValue === "string"
-        ? [rankValue.split("/", 1)[0] ?? rankValue]
+        ? [rankValue]
         : [];
     for (const address of addresses) {
       if (!ipRanks.has(address)) {
