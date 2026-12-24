@@ -1,5 +1,6 @@
 discovery_interval: 30
 docker_socket_path: "/e2e/docker.sock"
+docker_hosts: []
 docker_timeout_seconds: 2
 bind_address: "0.0.0.0:3000"
 frontend_theme: "light"

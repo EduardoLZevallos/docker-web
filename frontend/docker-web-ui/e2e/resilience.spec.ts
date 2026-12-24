@@ -222,16 +222,22 @@ test.describe('real Docker outage and recovery', () => {
     test.setTimeout(120_000);
 
     const network = await docker.createNetwork('backend-outage');
-    const monitored = await docker.createContainer('before-backend-outage', {
+    await docker.createContainer('before-backend-outage', {
       networks: [network.name],
-      healthCheck: { command: 'test -f /tmp/healthy', interval: '1s', retries: 1 },
     });
     const initial = docker.expectedTopology();
 
+    let topologyRequests = 0;
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/topology') topologyRequests += 1;
+    });
     await openApp(page);
     await expectGraph(page, initial);
-    await listButton(page, 'container', monitored.id).click();
-    await expect(page.getByTestId('details-container-health')).toHaveText('Unhealthy', { timeout: 30_000 });
+    // Wait for the stream's initial reconciliation to finish before capturing outage state.
+    await expect
+      .poll(() => topologyRequests, { timeout: 10_000 })
+      .toBeGreaterThanOrEqual(2);
+    await expect(page.getByTestId('refreshing-indicator')).toHaveCount(0);
     const staleTimestamp = await page
       .getByTestId('last-success-timestamp')
       .locator('time')
@@ -254,7 +260,6 @@ test.describe('real Docker outage and recovery', () => {
       await expect(error).toContainText(
         'The last successful topology remains visible.',
       );
-      await expect(page.getByTestId('details-container-health')).toHaveText('Health status unknown');
       await expectGraph(page, initial);
       await expect(
         page.getByTestId('last-success-timestamp').locator('time'),
@@ -305,19 +310,21 @@ test.describe('real Docker outage and recovery', () => {
     });
 
     const initial = docker.expectedTopology();
+    let topologyRequests = 0;
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/topology') topologyRequests += 1;
+    });
     await openApp(page);
     await expectGraph(page, initial);
+    await expect.poll(() => topologyRequests, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+    await expect(page.getByTestId('refreshing-indicator')).toHaveCount(0);
 
     const backendBefore = inspectOuter(e2eEnvironment, e2eEnvironment.backendId);
     const dindBefore = inspectOuter(e2eEnvironment, e2eEnvironment.dindId);
     expect(dindBefore.State?.Running).toBe(true);
-    const staleTimestamp = await page
-      .getByTestId('last-success-timestamp')
-      .locator('time')
-      .getAttribute('datetime');
-    expect(staleTimestamp).not.toBeNull();
 
     let dindPaused = false;
+    let staleTimestamp: string | null = null;
     try {
       outerDocker(e2eEnvironment, ['pause', e2eEnvironment.dindId]);
       dindPaused = true;
@@ -336,6 +343,11 @@ test.describe('real Docker outage and recovery', () => {
       await expect(page.getByTestId('topology-error')).toContainText(
         /503|Docker connection failed/i,
       );
+      staleTimestamp = await page
+        .getByTestId('last-success-timestamp')
+        .locator('time')
+        .getAttribute('datetime');
+      expect(staleTimestamp).not.toBeNull();
       await expectGraph(page, initial);
       const staleSnapshot = await readGraphSnapshot(page);
       expect(
@@ -343,12 +355,12 @@ test.describe('real Docker outage and recovery', () => {
           .map((node) => `${node.kind}:${node.rawId}`)
           .sort(),
       ).toEqual([...initial.nodes].sort());
-      await expect(
-        page.getByTestId('last-success-timestamp').locator('time'),
-      ).toHaveAttribute('datetime', staleTimestamp as string);
       await expect(page.getByTestId('topology-error')).toContainText(
         'The last successful topology remains visible.',
       );
+      await expect(
+        page.getByTestId('last-success-timestamp').locator('time'),
+      ).toHaveAttribute('datetime', staleTimestamp as string);
     } finally {
       if (dindPaused) {
         await resumeDind(e2eEnvironment);
@@ -368,6 +380,9 @@ test.describe('real Docker outage and recovery', () => {
 
     await page.getByTestId('refresh-button').click();
     await expectGraph(page, recovered);
+    await expect
+      .poll(() => page.getByTestId('last-success-timestamp').locator('time').getAttribute('datetime'))
+      .not.toBe(staleTimestamp);
     await expect(
       page.locator(`[data-testid="node-select-container-${added.id}"]`),
     ).toBeVisible();

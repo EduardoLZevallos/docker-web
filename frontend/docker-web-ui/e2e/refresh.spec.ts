@@ -26,12 +26,13 @@ test.describe('real Docker mutations and refresh behavior', () => {
     });
     const bridgePeer = await docker.createContainer('bridge-peer');
     const bridge = docker.inspectNetwork('bridge');
+    const bridgeId = bridge.Id;
     expect(bridge.Name).toBe('bridge');
 
     const initial = docker.expectedTopology();
-    expect(expectedNetwork(initial, bridge.Id).name).toBe('bridge');
+    expect(expectedNetwork(initial, bridgeId).name).toBe('bridge');
     expect(initial.edges).toEqual(
-      [`${first.id}->${network.id}`, `${bridgePeer.id}->${bridge.Id}`].sort(),
+      [`${first.id}->${network.id}`, `${bridgePeer.id}->${bridgeId}`].sort(),
     );
 
     // WHEN the app renders the initial inventory
@@ -50,8 +51,8 @@ test.describe('real Docker mutations and refresh behavior', () => {
     expect(afterCreate.edges).toEqual(
       [
         `${first.id}->${network.id}`,
-        `${bridgePeer.id}->${bridge.Id}`,
-        `${second.id}->${bridge.Id}`,
+        `${bridgePeer.id}->${bridgeId}`,
+        `${second.id}->${bridgeId}`,
       ].sort(),
     );
 
@@ -61,8 +62,8 @@ test.describe('real Docker mutations and refresh behavior', () => {
     // THEN the new container is inventoried with a real bridge edge and the
     // bridge details list both running members.
     await expect(listButton(page, 'container', second.id)).toBeVisible();
-    await listButton(page, 'network', bridge.Id).click();
-    await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
+    await listButton(page, 'network', bridgeId).click();
+    await expect(page.getByTestId('details-network-id')).toHaveText(bridgeId);
     await expect(
       page.getByTestId(`details-network-member-${second.id}`),
     ).toBeVisible();
@@ -74,7 +75,7 @@ test.describe('real Docker mutations and refresh behavior', () => {
     docker.stop(second);
     const afterStop = docker.expectedTopology();
     expect(afterStop.edges).toEqual(
-      [`${first.id}->${network.id}`, `${bridgePeer.id}->${bridge.Id}`].sort(),
+      [`${first.id}->${network.id}`, `${bridgePeer.id}->${bridgeId}`].sort(),
     );
     const stopped = expectedContainer(afterStop, second.id);
     expect(stopped.inspect.State?.Status).toBe('exited');
@@ -85,7 +86,7 @@ test.describe('real Docker mutations and refresh behavior', () => {
 
     // THEN the already-selected bridge details update in place: the stopped
     // member disappears while the bridge keeps the running peer.
-    await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
+    await expect(page.getByTestId('details-network-id')).toHaveText(bridgeId);
     await expect(
       page.getByTestId(`details-network-member-${bridgePeer.id}`),
     ).toBeVisible();
@@ -99,8 +100,8 @@ test.describe('real Docker mutations and refresh behavior', () => {
     );
 
     // WHEN the existing bridge selection is restored before the restart
-    await listButton(page, 'network', bridge.Id).click();
-    await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
+    await listButton(page, 'network', bridgeId).click();
+    await expect(page.getByTestId('details-network-id')).toHaveText(bridgeId);
 
     // WHEN the same container starts again and the user manually refreshes
     docker.start(second);
@@ -109,8 +110,8 @@ test.describe('real Docker mutations and refresh behavior', () => {
     expect(afterRestart.edges).toEqual(
       [
         `${first.id}->${network.id}`,
-        `${bridgePeer.id}->${bridge.Id}`,
-        `${second.id}->${bridge.Id}`,
+        `${bridgePeer.id}->${bridgeId}`,
+        `${second.id}->${bridgeId}`,
       ].sort(),
     );
 
@@ -119,7 +120,7 @@ test.describe('real Docker mutations and refresh behavior', () => {
 
     // THEN the already-selected bridge details regain the member in place for
     // the same container ID.
-    await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
+    await expect(page.getByTestId('details-network-id')).toHaveText(bridgeId);
     await expect(
       page.getByTestId(`details-network-member-${second.id}`),
     ).toBeVisible();
@@ -135,7 +136,7 @@ test.describe('real Docker mutations and refresh behavior', () => {
       afterRemove.containers.some((container) => container.id === second.id),
     ).toBe(false);
     expect(afterRemove.edges).toEqual(
-      [`${first.id}->${network.id}`, `${bridgePeer.id}->${bridge.Id}`].sort(),
+      [`${first.id}->${network.id}`, `${bridgePeer.id}->${bridgeId}`].sort(),
     );
 
     // THEN it is gone from the list and graph while the bridge and its running
@@ -143,8 +144,8 @@ test.describe('real Docker mutations and refresh behavior', () => {
     await page.getByTestId('refresh-button').click();
     await expectGraph(page, afterRemove);
     await expect(listButton(page, 'container', second.id)).toHaveCount(0);
-    await listButton(page, 'network', bridge.Id).click();
-    await expect(page.getByTestId('details-network-id')).toHaveText(bridge.Id);
+    await listButton(page, 'network', bridgeId).click();
+    await expect(page.getByTestId('details-network-id')).toHaveText(bridgeId);
     await expect(
       page.getByTestId(`details-network-member-${bridgePeer.id}`),
     ).toBeVisible();
