@@ -5,7 +5,8 @@ import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
-import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, signIn, signOut } from './services/api';
+import TopologyTable from './components/TopologyTable';
+import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
 import type {
   AuthStatus,
   LastSuccess,
@@ -73,6 +74,7 @@ function App() {
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
+  const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
@@ -85,6 +87,7 @@ function App() {
   const timerRef = useRef<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
+  const trailingInvalidationRef = useRef(false);
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
@@ -93,6 +96,7 @@ function App() {
   const invalidateSession = useCallback(() => {
     authStatusRequestRef.current += 1;
     authenticatedRef.current = false;
+    trailingInvalidationRef.current = false;
     if (timerRef.current !== null) window.clearTimeout(timerRef.current);
     if (authExpiryTimerRef.current !== null) window.clearTimeout(authExpiryTimerRef.current);
     timerRef.current = null;
@@ -193,8 +197,27 @@ function App() {
           void runRefreshCycle();
         }, nextInterval * 1000);
       }
+
+      if (trailingInvalidationRef.current) {
+        trailingInvalidationRef.current = false;
+        if (mountedRef.current && authenticatedRef.current && !controller.signal.aborted) {
+          if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+          timerRef.current = window.setTimeout(() => {
+            timerRef.current = null;
+            void runRefreshCycle();
+          }, 0);
+        }
+      }
     }
   }, [invalidateSession]);
+
+  const refreshAfterInvalidation = useCallback(() => {
+    if (refreshInFlightRef.current) {
+      trailingInvalidationRef.current = true;
+      return;
+    }
+    void runRefreshCycle();
+  }, [runRefreshCycle]);
 
   const checkAuthStatus = useCallback(async () => {
     const request = ++authStatusRequestRef.current;
@@ -237,6 +260,7 @@ function App() {
 
     return () => {
       mountedRef.current = false;
+      trailingInvalidationRef.current = false;
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -250,6 +274,11 @@ function App() {
     document.documentElement.dataset.theme = theme;
     document.documentElement.style.colorScheme = theme;
   }, [theme]);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    return openTopologyEventStream(refreshAfterInvalidation);
+  }, [authStatus?.authenticated, refreshAfterInvalidation]);
 
   useEffect(() => {
     if (hostId && topology && !topology.hosts.some((host) => host.id === hostId)) {
@@ -306,6 +335,15 @@ function App() {
     }) : null,
     [topology, hostId, query, networkId, projectKey, publishedOnly, profileStateFilter, pinnedNetworkId],
   );
+  const visibleNetworkMemberCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const edge of display?.topology.edges ?? []) {
+      if (edge.kind !== undefined && edge.kind !== 'membership') continue;
+      const networkId = display?.topology.networks.some((network) => network.id === edge.source) ? edge.source : display?.topology.networks.some((network) => network.id === edge.target) ? edge.target : null;
+      if (networkId) counts[networkId] = (counts[networkId] ?? 0) + 1;
+    }
+    return counts;
+  }, [display]);
 
   const publishedCount = useMemo(
     () =>
@@ -352,6 +390,8 @@ function App() {
         : selection.kind === 'planned-service'
           ? Boolean(topology?.planned_services.some((service) => service.id === selection.id)) ||
             Boolean(topology && selection.project && selection.service && selection.hostId && composeServiceInstances(topology.containers, selection.project, selection.service, selection.hostId).length > 0)
+        : selection.kind === 'volume'
+          ? Boolean(topology?.volumes.some((volume) => volume.id === selection.id))
         : Boolean(
             display.topology.networks.some((network) => network.id === selection.id),
           )
@@ -455,6 +495,8 @@ function App() {
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
   const totalNetworks = display?.totalNetworks ?? topology?.networks.length ?? 0;
+  const totalVolumes = topology?.volumes.length ?? 0;
+  const visibleVolumes = display?.topology.volumes.length ?? 0;
   const totalPlannedServices = topology?.planned_services.length ?? 0;
   const visiblePlannedServices = display?.visiblePlannedServices ?? 0;
   const visibleProfileCounts = {
@@ -493,7 +535,7 @@ function App() {
       ? {
           testId: 'topology-graph-empty',
         title: 'No topology nodes',
-        description: 'The backend returned no containers, networks, or planned Compose services.',
+        description: 'The backend returned no containers, networks, named volumes, or planned Compose services.',
         }
       : topologyError
         ? {
@@ -510,12 +552,13 @@ function App() {
 
   const containerTotal = `${totalContainers} ${totalContainers === 1 ? 'container' : 'containers'}`;
   const networkTotal = `${totalNetworks} ${totalNetworks === 1 ? 'network' : 'networks'}`;
+  const volumeTotal = totalVolumes ? ` · ${filtersActive ? `${visibleVolumes} of ` : ''}${totalVolumes} ${totalVolumes === 1 ? 'volume' : 'volumes'}` : '';
   const plannedSummary = totalPlannedServices
     ? ` · ${visiblePlannedServices} of ${totalPlannedServices} planned (${visibleProfileCounts.default} default, ${visibleProfileCounts.active} active, ${visibleProfileCounts.inactive} inactive)`
     : '';
   const topologySummary = filtersActive
-    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${plannedSummary}`
-    : `${containerTotal} · ${networkTotal}${plannedSummary}`;
+    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${volumeTotal}${plannedSummary}`
+    : `${containerTotal} · ${networkTotal}${volumeTotal}${plannedSummary}`;
 
   return (
     <div
@@ -575,6 +618,7 @@ function App() {
               </button>
             </div>
           )}
+          {topology?.volume_inventory_degraded && <div className="notice notice-warning" role="status" data-testid="volume-inventory-warning"><strong>Volume inventory is incomplete.</strong> Some named volume metadata or mount relationships may be unavailable.</div>}
 
           {config?.demo_mode && (
             <div
@@ -653,14 +697,27 @@ function App() {
 
         <div className="workspace">
           <div className="graph-panel">
-            <GraphVisualization
+            <div className="view-switch" role="group" aria-label="Topology view">
+              <button type="button" aria-pressed={topologyView === 'graph'} onClick={() => setTopologyView('graph')}>Graph</button>
+              <button type="button" aria-pressed={topologyView === 'table'} onClick={() => setTopologyView('table')}>Table</button>
+            </div>
+            {topologyView === 'graph' ? <GraphVisualization
               topology={display?.topology ?? null}
               theme={theme}
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
               layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${profileStateFilter}`}
-            />
+            /> : <TopologyTable
+              containers={display?.topology.containers ?? []}
+              networks={display?.topology.networks ?? []}
+              hosts={topology?.hosts ?? []}
+              selection={selection}
+              onSelect={handleSelect}
+              emptyContainerMessage={emptyContainerMessage}
+              emptyNetworkMessage={emptyNetworkMessage}
+              networkMemberCounts={visibleNetworkMemberCounts}
+            />}
           </div>
 
           <aside className="sidebar" aria-label="Topology browser">
@@ -668,6 +725,8 @@ function App() {
               containers={display?.topology.containers ?? []}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
+              volumes={display?.topology.volumes ?? []}
+              volumesUnavailable={Boolean(topology?.volume_inventory_degraded)}
               hosts={topology?.hosts ?? []}
               selection={selection}
               onSelect={handleSelect}
