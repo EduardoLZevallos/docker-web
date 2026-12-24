@@ -227,8 +227,15 @@ test.describe('real Docker outage and recovery', () => {
     });
     const initial = docker.expectedTopology();
 
+    let topologyRequests = 0;
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname === '/api/topology') topologyRequests += 1;
+    });
     await openApp(page);
     await expectGraph(page, initial);
+    // Wait for the stream's initial reconciliation to finish before capturing outage state.
+    await expect.poll(() => topologyRequests, { timeout: 10_000 }).toBeGreaterThanOrEqual(2);
+    await expect(page.getByTestId('refreshing-indicator')).toHaveCount(0);
     const staleTimestamp = await page
       .getByTestId('last-success-timestamp')
       .locator('time')

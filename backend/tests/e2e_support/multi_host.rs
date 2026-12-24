@@ -76,6 +76,67 @@ async fn topology(h: &E2eHarness) -> Value {
 }
 
 #[tokio::test]
+async fn given_multiple_engines_when_second_engine_changes_then_event_uses_scoped_engine_and_resource_ids()
+ {
+    // GIVEN a real multi-engine service with an event subscription and an isolated second engine.
+    E2eHarness::run_with_overrides(HarnessOverrides::new().with_engine_count(2), |h| {
+        Box::pin(async move {
+            let beta = h.second_docker.as_ref().expect("second engine fixture");
+            seed_engine(beta, "beta").await;
+            let response = h
+                .http
+                .get(format!("{}/api/topology/events", h.base_url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let mut body = response.bytes_stream();
+            let container_id = beta
+                .create_container(
+                    Some(CreateContainerOptions::<String> {
+                        name: "event-scoped-container".into(),
+                        platform: None,
+                    }),
+                    ContainerConfig::<String> {
+                        image: Some(fixtures::IMAGE.into()),
+                        cmd: Some(vec!["sh".into(), "-c".into(), "sleep 300".into()]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+                .id;
+
+            // WHEN a new container is created on the second engine.
+            let mut frame = String::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !frame.contains(&container_id) || !frame.contains("\"engine_id\":\"beta\"") {
+                    if let Some(chunk) = body.next().await {
+                        frame.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                    }
+                }
+            })
+            .await
+            .expect("the second engine should emit its scoped invalidation");
+
+            // THEN the event keeps the real engine and resource IDs used by the topology API.
+            assert!(frame.contains(&format!("beta:{container_id}")));
+            assert!(!frame.contains("Attributes"));
+            beta.remove_container(
+                &container_id,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn given_three_engines_with_duplicate_names_when_one_goes_offline_then_other_two_stay_visible_and_recover()
  {
     // GIVEN three independent Testcontainers Docker daemons with identical fixture names.

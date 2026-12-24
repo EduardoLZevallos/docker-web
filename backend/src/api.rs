@@ -1,13 +1,115 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use actix_web::{HttpRequest, http::header};
 use actix_web::{HttpResponse, Result as ActixResult, web};
+use futures_util::stream;
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
+use tokio::sync::broadcast;
 
+use crate::auth::{self, Sessions};
 use crate::config::Config;
-use crate::docker::{ContainerInfo, DockerClient, NetworkInfo};
+use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent};
+
+fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
+    let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+    web::Bytes::from(format!("event: invalidate\ndata: {data}\n\n"))
+}
+
+/// Stream sanitized invalidations; clients must reconcile from `/topology`.
+pub async fn topology_events(
+    request: HttpRequest,
+    docker_client: web::Data<DockerClient>,
+    config: web::Data<Config>,
+    sessions: web::Data<Sessions>,
+    shutdown: web::Data<tokio::sync::watch::Receiver<bool>>,
+) -> HttpResponse {
+    if config.auth.is_some() && !auth::session_valid(&request, &sessions) {
+        return HttpResponse::Unauthorized().finish();
+    }
+    let receiver = docker_client.subscribe_events();
+    let engine_id = docker_client.default_engine_id().to_owned();
+    let authenticated = config.auth.is_some();
+    let request = request.clone();
+    let stream = stream::unfold(
+        (
+            receiver,
+            request,
+            sessions.get_ref().clone(),
+            authenticated,
+            engine_id,
+            tokio::time::interval(Duration::from_secs(1)),
+            true,
+            shutdown.get_ref().clone(),
+        ),
+        |(
+            mut receiver,
+            request,
+            sessions,
+            authenticated,
+            engine_id,
+            mut heartbeat,
+            initial,
+            mut shutdown,
+        )| async move {
+            if initial {
+                if *shutdown.borrow()
+                    || (authenticated && !auth::session_valid(&request, &sessions))
+                {
+                    return None;
+                }
+                let event = TopologyEvent {
+                    engine_id: engine_id.clone(),
+                    kind: "reconcile",
+                    resource_id: None,
+                    reconcile: true,
+                };
+                return Some((
+                    Ok::<_, actix_web::Error>(invalidation_frame(&event)),
+                    (
+                        receiver,
+                        request,
+                        sessions,
+                        authenticated,
+                        engine_id,
+                        heartbeat,
+                        false,
+                        shutdown,
+                    ),
+                ));
+            }
+            loop {
+                tokio::select! {
+                    _ = heartbeat.tick() => {
+                        if authenticated && !auth::session_valid(&request, &sessions) { return None; }
+                        return Some((Ok::<_, actix_web::Error>(web::Bytes::from_static(b": keepalive\n\n")), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                    }
+                    _ = shutdown.changed() => { if *shutdown.borrow() { return None; } }
+                    message = receiver.recv() => match message {
+                        Ok(event) => {
+                            if authenticated && !auth::session_valid(&request, &sessions) { return None; }
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if authenticated && !auth::session_valid(&request, &sessions) { return None; }
+                            let event = TopologyEvent { engine_id: engine_id.clone(), kind: "reconcile", resource_id: None, reconcile: true };
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        },
+    );
+    HttpResponse::Ok()
+        .insert_header((header::CONTENT_TYPE, "text/event-stream"))
+        .insert_header((header::CACHE_CONTROL, "no-cache, no-store"))
+        .insert_header((header::CONNECTION, "keep-alive"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .streaming(stream)
+}
 
 static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
@@ -301,7 +403,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .route("/config", web::get().to(get_config))
         .route("/containers", web::get().to(get_containers))
         .route("/networks", web::get().to(get_networks))
-        .route("/topology", web::get().to(get_network_topology));
+        .route("/topology", web::get().to(get_network_topology))
+        .route("/topology/events", web::get().to(topology_events));
 }
 
 #[cfg(test)]

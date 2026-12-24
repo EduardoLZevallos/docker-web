@@ -121,9 +121,28 @@ def verify_proxy(inner, proxy):
                  "/_ping?x=1", "/networks?x=1"):
         code = curl_status(inner, proxy, "GET", path)
         require(code == b"400", f"unexpected query status for {path}: {code!r}")
-    for method, path, expected in (("GET", "/version", b"403"), ("POST", "/_ping", b"405")):
+    for method, path, expected in (("GET", "/version", b"403"), ("GET", "/v1.45/events?filters=%7B%7D", b"403"), ("POST", "/_ping", b"405")):
         code = curl_status(inner, proxy, method, path)
         require(code == expected, f"unexpected status for {method} {path}: {code!r}")
+
+    # GIVEN the proxy's one canonical container/network event filter
+    # WHEN the supported event paths are opened and malformed filters are requested
+    event_filter = "filters=%7B%22type%22%3A%5B%22container%22%2C%22network%22%5D%7D"
+    for path in (f"/events?{event_filter}", f"/v1.44/events?{event_filter}"):
+        result = inner(
+            "exec", proxy, "curl", "--silent", "--show-error", "--max-time", "1",
+            "--output", "/dev/null", "--write-out", "%{http_code}",
+            "--unix-socket", PROXY_SOCKET, f"http://localhost{path}",
+            capture=True, check=False,
+        )
+        require(result.stdout == b"200", f"canonical event filter was denied: {path}: {result.stdout!r}")
+    for path in ("/events", f"/events?{event_filter}&extra=1", "/events?filters=%7B%7D"):
+        code = curl_status(inner, proxy, "GET", path)
+        require(code == b"400", f"unexpected event filter status for {path}: {code!r}")
+    code = curl_status(inner, proxy, "POST", f"/events?{event_filter}")
+    require(code == b"405", f"event stream accepted non-GET request: {code!r}")
+    # THEN only the exact read-only filtered event GET reaches Docker
+
 
     # Each endpoint receives fewer than the burst allowance; together they exceed it.
     batch_args = [
@@ -137,6 +156,7 @@ def verify_proxy(inner, proxy):
     outcomes = inner(*batch_args, capture=True).stdout.splitlines()
     require(len(outcomes) == 36 and set(outcomes) == {b"200", b"429"},
             f"shared proxy limiter did not produce success and 429: {outcomes}")
+
 
 
 def curl_status(inner, proxy, method, path):
@@ -166,6 +186,18 @@ def verify_health(curl):
     require(health["status"] == "healthy" and health.get("docker", True) is True, f"unhealthy API: {health}")
 
 
+def verify_web_event_stream(curl, auth=False):
+    auth_args = ("-b", "/tmp/docker-web-cookies") if auth else ()
+    result = curl(
+        *auth_args, "--max-time", "1", "-o", "/dev/null", "-w", "%{http_code} %{content_type}",
+        f"{WEB_URL}/api/topology/events", check=False,
+    )
+    require(
+        result.stdout.strip() == b"200 text/event-stream",
+        f"production web event route did not serve SSE: {result.stdout!r}",
+    )
+
+
 def verify_password_auth(inner, compose, curl, backend, execute):
     status = json.loads(curl(f"{WEB_URL}/api/auth/status").stdout)
     require(status["enabled"] is True and status["authenticated"] is False, f"unexpected auth status: {status}")
@@ -174,8 +206,9 @@ def verify_password_auth(inner, compose, curl, backend, execute):
             f"direct backend inventory request was not denied: {direct.stdout!r}")
 
     # curl is installed in the DinD fixture itself, where 127.0.0.1:8080 is the published web port.
-    def http(*args):
-        return execute("curl", "--silent", "--show-error", *args, capture=True, check=False)
+    def http(*args, **kwargs):
+        kwargs.setdefault("check", False)
+        return execute("curl", "--silent", "--show-error", *args, capture=True, **kwargs)
 
     origin = "http://127.0.0.1:8080"
     wrong = http("-o", "/tmp/docker-web-auth", "-w", "%{http_code}", "-H", f"Origin: {origin}",
@@ -190,6 +223,7 @@ def verify_password_auth(inner, compose, curl, backend, execute):
     topology = http("-b", "/tmp/docker-web-cookies", "-o", "/tmp/docker-web-topology", "-w", "%{http_code}",
                     f"{WEB_URL}/api/topology")
     require(topology.stdout.strip() == b"200", f"authenticated inventory request failed: {topology.stdout!r}")
+    verify_web_event_stream(http, auth=True)
     logout = http("-b", "/tmp/docker-web-cookies", "-c", "/tmp/docker-web-cookies", "-o", "/tmp/docker-web-auth",
                   "-w", "%{http_code}", "-X", "POST", "-H", f"Origin: {origin}", f"{WEB_URL}/api/auth/logout")
     require(logout.stdout.strip() == b"204", f"sign-out failed: {logout.stdout!r}")
@@ -537,6 +571,8 @@ def smoke(mode, bundle, compose_file, homepage=False, auth=False):
         wait_for(proxy_healthy, 60, "proxy did not recover after recreation")
         verify_socket(inner, proxy)
         verify_health(curl)
+        if not auth:
+            verify_web_event_stream(curl)
         verify_web(curl)
         if auth:
             verify_password_auth(inner, compose, curl, container_id(compose, "backend"), execute)
