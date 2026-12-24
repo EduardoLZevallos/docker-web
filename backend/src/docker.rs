@@ -206,6 +206,19 @@ fn unavailable_metrics(id: &str, status: &'static str) -> ContainerMetrics {
     }
 }
 
+fn aged_metrics(sample: &ContainerMetrics, received: Instant) -> Option<ContainerMetrics> {
+    let age_ms = sample
+        .age_ms?
+        .saturating_add(received.elapsed().as_millis());
+    if age_ms > METRICS_STALE_TTL.as_millis() {
+        return None;
+    }
+    let mut stale = sample.clone();
+    stale.status = "stale";
+    stale.age_ms = Some(age_ms);
+    Some(stale)
+}
+
 async fn bounded_response(response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
     if response
         .content_length()
@@ -595,20 +608,11 @@ impl DockerClient {
                 if let Some((sampled_at, received)) = cache
                     .entries
                     .get(id)
-                    .map(|(previous, received)| (previous.sampled_at.clone(), *received))
-                    && sampled_at == metrics.sampled_at
+                    .map(|(previous, received)| (previous, *received))
+                    && sampled_at.sampled_at == metrics.sampled_at
                 {
-                    let age_ms = received.elapsed().as_millis();
-                    if age_ms > METRICS_STALE_TTL.as_millis() {
-                        return unavailable_metrics(id, "unavailable");
-                    }
-                    let mut stale = metrics;
-                    stale.status = "stale";
-                    stale.age_ms = Some(age_ms);
-                    cache
-                        .entries
-                        .insert(id.to_string(), (stale.clone(), received));
-                    return stale;
+                    return aged_metrics(sampled_at, received)
+                        .unwrap_or_else(|| unavailable_metrics(id, "unavailable"));
                 }
                 if cache.entries.len() >= 128
                     && !cache.entries.contains_key(id)
@@ -645,20 +649,8 @@ impl DockerClient {
     async fn stale_or_unavailable(&self, id: &str) -> ContainerMetrics {
         let cache = self.metrics_cache.lock().await;
         match cache.entries.get(id) {
-            Some((sample, received))
-                if sample
-                    .age_ms
-                    .unwrap_or(u128::MAX)
-                    .saturating_add(received.elapsed().as_millis())
-                    <= METRICS_STALE_TTL.as_millis() =>
-            {
-                let mut stale = sample.clone();
-                stale.status = "stale";
-                stale.age_ms = sample
-                    .age_ms
-                    .map(|age| age.saturating_add(received.elapsed().as_millis()));
-                stale
-            }
+            Some((sample, received)) => aged_metrics(sample, *received)
+                .unwrap_or_else(|| unavailable_metrics(id, "unavailable")),
             _ => unavailable_metrics(id, "unavailable"),
         }
     }

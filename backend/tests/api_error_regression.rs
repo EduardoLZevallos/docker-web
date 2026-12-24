@@ -259,6 +259,7 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
     );
     assert_eq!(initial["cpu_percent"].as_f64(), Some(0.0));
     assert_eq!(initial["memory_used_bytes"], 300);
+    let sample_received = std::time::Instant::now();
 
     // WHEN Docker repeats the same future-dated sample
     tokio::time::sleep(Duration::from_millis(2)).await;
@@ -267,6 +268,10 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
     // THEN the receipt age continues and the repeated sample is marked stale
     assert_eq!(repeated["status"], "stale");
     assert!(repeated["age_ms"].as_u64().unwrap_or_default() > 0);
+    assert!(
+        repeated["age_ms"].as_u64().unwrap_or_default()
+            <= sample_received.elapsed().as_millis() as u64 + 100
+    );
 
     // WHEN topology is requested with the next stats request already stalled
     let (metrics, topology) = tokio::join!(
@@ -296,6 +301,10 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
     assert_eq!(metrics["sampled_at"], initial["sampled_at"]);
     assert_eq!(metrics["memory_used_bytes"], initial["memory_used_bytes"]);
     assert!(metrics["age_ms"].as_u64() > repeated["age_ms"].as_u64());
+    assert!(
+        metrics["age_ms"].as_u64().unwrap_or_default()
+            <= sample_received.elapsed().as_millis() as u64 + 100
+    );
     drop(server);
 }
 
