@@ -57,6 +57,8 @@ function topology(containers: Container[], networks: Network[], edges: Topology[
   return {
     containers,
     networks,
+    volumes: [],
+    volume_inventory_degraded: false,
     edges,
     planned_services: [],
     compose_dependencies: [],

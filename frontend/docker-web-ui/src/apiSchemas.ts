@@ -65,7 +65,10 @@ const containerSchema = v.object({
   created: v.pipe(v.number(), v.finite()),
   ports: v.array(containerPortSchema),
   networks: containerNetworksSchema,
+  mounts: v.optional(v.array(v.object({ kind: v.string(), name: optionalNullableString, destination: v.string(), read_only: v.optional(v.nullable(v.boolean())) })), []),
 });
+
+const volumeSchema = v.object({ host_id: v.optional(nullableString, null), id: v.string(), name: v.string(), driver: v.string(), scope: optionalNullableString });
 
 const ipamConfigSchema = v.object({
   subnet: optionalNullableString,
@@ -87,8 +90,10 @@ const networkSchema = v.object({
 const topologyEdgeSchema = v.object({
   source: v.string(),
   target: v.string(),
-  kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency'])),
+  kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency', 'mount'])),
   condition: v.optional(v.nullable(v.string())),
+  destination: v.optional(v.string()),
+  read_only: v.optional(v.nullable(v.boolean())),
 });
 
 const engineSchema = v.object({
@@ -112,6 +117,8 @@ export const topologySchema = v.object({
     source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())),
   })), []),
   networks: v.array(networkSchema),
+  volumes: v.optional(v.array(volumeSchema), []),
+  volume_inventory_degraded: v.optional(v.boolean(), false),
   edges: v.array(topologyEdgeSchema),
   hosts: v.optional(v.array(engineSchema), []),
   timestamp: v.string(),
@@ -146,6 +153,7 @@ export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;
 export type IpamConfig = v.InferOutput<typeof ipamConfigSchema>;
 export type Network = v.InferOutput<typeof networkSchema>;
+export type Volume = v.InferOutput<typeof volumeSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
 export type EngineStatus = v.InferOutput<typeof engineSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;

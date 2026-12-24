@@ -4,8 +4,9 @@ use std::{collections::HashMap, time::Duration};
 
 use bollard::{
     container::{Config as ContainerConfig, CreateContainerOptions},
-    models::{HostConfig, PortBinding},
+    models::{HostConfig, Mount, MountTypeEnum, PortBinding},
     network::CreateNetworkOptions,
+    volume::{CreateVolumeOptions, RemoveVolumeOptions},
 };
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -73,6 +74,189 @@ async fn topology(h: &E2eHarness) -> Value {
     let (status, body) = h.get("/api/topology").await;
     assert_eq!(status, reqwest::StatusCode::OK, "topology response: {body}");
     body
+}
+
+#[tokio::test]
+async fn given_duplicate_volume_names_on_multiple_engines_when_topology_loaded_then_mount_edges_remain_host_scoped()
+ {
+    // GIVEN two isolated Docker engines with a same-named named volume and mounted container each.
+    E2eHarness::run_with_overrides(HarnessOverrides::new().with_engine_count(2), |h| {
+        Box::pin(async move {
+            let beta = h.second_docker.as_ref().expect("second engine fixture");
+            seed_engine(&h.docker, "alpha").await;
+            seed_engine(beta, "beta").await;
+            let volume_name = h.unique_name("same-named-volume");
+            for docker in [&h.docker, beta] {
+                docker
+                    .create_volume(CreateVolumeOptions {
+                        name: volume_name.clone(),
+                        driver: "local".into(),
+                        driver_opts: HashMap::new(),
+                        labels: HashMap::new(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            let alpha_id = create_volume_user(
+                &h.docker,
+                "alpha-volume-user",
+                &volume_name,
+                &["/data", "/backup"],
+            )
+            .await;
+            let beta_id =
+                create_volume_user(beta, "beta-volume-user", &volume_name, &["/data"]).await;
+
+            // WHEN topology is read from the actual Docker engines.
+            let result = topology(h).await;
+
+            // THEN each engine has a distinct volume identity and every mount edge stays on its owner.
+            let volumes = result["volumes"].as_array().unwrap();
+            let alpha_volume = format!("alpha:{volume_name}");
+            let beta_volume = format!("beta:{volume_name}");
+            assert!(
+                volumes
+                    .iter()
+                    .any(|volume| volume["id"] == alpha_volume && volume["host_id"] == "alpha")
+            );
+            assert!(
+                volumes
+                    .iter()
+                    .any(|volume| volume["id"] == beta_volume && volume["host_id"] == "beta")
+            );
+            let edges = result["edges"].as_array().unwrap();
+            let alpha_edges = edges
+                .iter()
+                .filter(|edge| {
+                    edge["kind"] == "mount" && edge["source"] == format!("alpha:{alpha_id}")
+                })
+                .collect::<Vec<_>>();
+            let beta_edges = edges
+                .iter()
+                .filter(|edge| {
+                    edge["kind"] == "mount" && edge["source"] == format!("beta:{beta_id}")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(alpha_edges.len(), 2, "{alpha_edges:?}");
+            assert_eq!(beta_edges.len(), 1, "{beta_edges:?}");
+            assert!(
+                alpha_edges
+                    .iter()
+                    .all(|edge| edge["target"] == alpha_volume)
+            );
+            assert!(beta_edges.iter().all(|edge| edge["target"] == beta_volume));
+            assert!(
+                alpha_edges
+                    .iter()
+                    .any(|edge| edge["destination"] == "/backup" && edge["read_only"] == true)
+            );
+        })
+    })
+    .await;
+}
+
+async fn create_volume_user(
+    docker: &bollard::Docker,
+    container_name: &str,
+    volume_name: &str,
+    destinations: &[&str],
+) -> String {
+    docker
+        .create_container(
+            Some(CreateContainerOptions::<String> {
+                name: container_name.into(),
+                platform: None,
+            }),
+            ContainerConfig::<String> {
+                image: Some(fixtures::IMAGE.into()),
+                host_config: Some(HostConfig {
+                    mounts: Some(
+                        destinations
+                            .iter()
+                            .map(|destination| Mount {
+                                typ: Some(MountTypeEnum::VOLUME),
+                                source: Some(volume_name.into()),
+                                target: Some((*destination).into()),
+                                read_only: Some(true),
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn given_named_volume_when_created_and_removed_then_scoped_events_invalidate_topology() {
+    // GIVEN a real two-engine service with an event stream subscribed.
+    E2eHarness::run_with_overrides(HarnessOverrides::new().with_engine_count(2), |h| {
+        Box::pin(async move {
+            let beta = h.second_docker.as_ref().expect("second engine fixture");
+            let response = h
+                .http
+                .get(format!("{}/api/topology/events", h.base_url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let mut body = response.bytes_stream();
+            let name = h.unique_name("volume-event");
+
+            // WHEN the named volume is created on beta.
+            beta.create_volume(CreateVolumeOptions {
+                name: name.clone(),
+                driver: "local".into(),
+                driver_opts: HashMap::new(),
+                labels: HashMap::new(),
+            })
+            .await
+            .unwrap();
+            let created = read_volume_event(&mut body, &name).await;
+
+            // THEN the invalidation identifies the configured engine and sanitized resource.
+            assert!(created.contains("\"engine_id\":\"beta\""), "{created}");
+            assert!(created.contains(&format!("beta:{name}")), "{created}");
+            assert!(!created.contains("Attributes"), "{created}");
+
+            // WHEN the named volume is removed on beta.
+            beta.remove_volume(&name, Some(RemoveVolumeOptions { force: false }))
+                .await
+                .unwrap();
+            let removed = read_volume_event(&mut body, &name).await;
+
+            // THEN Docker's destroy event also invalidates only the scoped volume identity.
+            assert!(removed.contains("\"engine_id\":\"beta\""), "{removed}");
+            assert!(removed.contains(&format!("beta:{name}")), "{removed}");
+            assert!(removed.contains("\"kind\":\"volume\""), "{removed}");
+        })
+    })
+    .await;
+}
+
+async fn read_volume_event<S, B>(body: &mut S, name: &str) -> String
+where
+    S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Unpin,
+    B: AsRef<[u8]>,
+{
+    let mut frame = String::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !frame.contains("\"kind\":\"volume\"")
+            || !frame.contains(name)
+            || !frame.contains("\"reconcile\":false")
+        {
+            let chunk = body.next().await.expect("event stream ended").unwrap();
+            frame.push_str(&String::from_utf8_lossy(chunk.as_ref()));
+        }
+    })
+    .await
+    .expect("named volume events should reach the browser stream");
+    frame
 }
 
 #[tokio::test]

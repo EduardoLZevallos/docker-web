@@ -390,6 +390,8 @@ function App() {
         : selection.kind === 'planned-service'
           ? Boolean(topology?.planned_services.some((service) => service.id === selection.id)) ||
             Boolean(topology && selection.project && selection.service && selection.hostId && composeServiceInstances(topology.containers, selection.project, selection.service, selection.hostId).length > 0)
+        : selection.kind === 'volume'
+          ? Boolean(topology?.volumes.some((volume) => volume.id === selection.id))
         : Boolean(
             display.topology.networks.some((network) => network.id === selection.id),
           )
@@ -493,6 +495,8 @@ function App() {
   const totalContainers =
     display?.totalContainers ?? topology?.containers.length ?? 0;
   const totalNetworks = display?.totalNetworks ?? topology?.networks.length ?? 0;
+  const totalVolumes = topology?.volumes.length ?? 0;
+  const visibleVolumes = display?.topology.volumes.length ?? 0;
   const totalPlannedServices = topology?.planned_services.length ?? 0;
   const visiblePlannedServices = display?.visiblePlannedServices ?? 0;
   const visibleProfileCounts = {
@@ -531,7 +535,7 @@ function App() {
       ? {
           testId: 'topology-graph-empty',
         title: 'No topology nodes',
-        description: 'The backend returned no containers, networks, or planned Compose services.',
+        description: 'The backend returned no containers, networks, named volumes, or planned Compose services.',
         }
       : topologyError
         ? {
@@ -548,12 +552,13 @@ function App() {
 
   const containerTotal = `${totalContainers} ${totalContainers === 1 ? 'container' : 'containers'}`;
   const networkTotal = `${totalNetworks} ${totalNetworks === 1 ? 'network' : 'networks'}`;
+  const volumeTotal = totalVolumes ? ` · ${filtersActive ? `${visibleVolumes} of ` : ''}${totalVolumes} ${totalVolumes === 1 ? 'volume' : 'volumes'}` : '';
   const plannedSummary = totalPlannedServices
     ? ` · ${visiblePlannedServices} of ${totalPlannedServices} planned (${visibleProfileCounts.default} default, ${visibleProfileCounts.active} active, ${visibleProfileCounts.inactive} inactive)`
     : '';
   const topologySummary = filtersActive
-    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${plannedSummary}`
-    : `${containerTotal} · ${networkTotal}${plannedSummary}`;
+    ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${volumeTotal}${plannedSummary}`
+    : `${containerTotal} · ${networkTotal}${volumeTotal}${plannedSummary}`;
 
   return (
     <div
@@ -613,6 +618,7 @@ function App() {
               </button>
             </div>
           )}
+          {topology?.volume_inventory_degraded && <div className="notice notice-warning" role="status" data-testid="volume-inventory-warning"><strong>Volume inventory is incomplete.</strong> Some named volume metadata or mount relationships may be unavailable.</div>}
 
           {config?.demo_mode && (
             <div
@@ -719,6 +725,8 @@ function App() {
               containers={display?.topology.containers ?? []}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
+              volumes={display?.topology.volumes ?? []}
+              volumesUnavailable={Boolean(topology?.volume_inventory_degraded)}
               hosts={topology?.hosts ?? []}
               selection={selection}
               onSelect={handleSelect}

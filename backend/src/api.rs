@@ -11,7 +11,7 @@ use tokio::sync::broadcast;
 
 use crate::auth::{self, Sessions};
 use crate::config::Config;
-use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent};
+use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent, VolumeInfo};
 
 fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
     let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
@@ -118,6 +118,10 @@ struct Edge {
     source: String,
     target: String,
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
 }
 
 fn timestamp_now() -> String {
@@ -181,6 +185,8 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
                     source: edge.0,
                     target: edge.1,
                     kind: "membership",
+                    destination: None,
+                    read_only: None,
                 });
             }
         }
@@ -201,7 +207,47 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
             source: child.id.clone(),
             target: parent_id.to_owned(),
             kind: "namespace_share",
+            destination: None,
+            read_only: None,
         });
+    }
+    edges
+}
+
+fn mount_edges(containers: &[ContainerInfo], volumes: &[VolumeInfo]) -> Vec<Edge> {
+    let volume_ids: HashMap<(Option<&str>, &str), &str> = volumes
+        .iter()
+        .map(|volume| {
+            (
+                (volume.host_id.as_deref(), volume.name.as_str()),
+                volume.id.as_str(),
+            )
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut edges = Vec::new();
+    for container in containers {
+        for mount in &container.mounts {
+            if mount.kind != "volume" {
+                continue;
+            }
+            let Some(name) = mount.name.as_deref() else {
+                continue;
+            };
+            let Some(target) = volume_ids.get(&(container.host_id.as_deref(), name)) else {
+                continue;
+            };
+            let key = (container.id.as_str(), *target, mount.destination.as_str());
+            if seen.insert(key) {
+                edges.push(Edge {
+                    source: container.id.clone(),
+                    target: (*target).to_owned(),
+                    kind: "mount",
+                    destination: Some(mount.destination.clone()),
+                    read_only: mount.read_only,
+                });
+            }
+        }
     }
     edges
 }
@@ -297,7 +343,11 @@ pub async fn get_network_topology(
     docker_client: web::Data<DockerClient>,
     config: web::Data<Config>,
 ) -> ActixResult<HttpResponse> {
-    match docker_client.refresh_topology().await {
+    let (snapshot, (volumes, volume_inventory_degraded)) = tokio::join!(
+        docker_client.refresh_topology(),
+        docker_client.list_volumes(),
+    );
+    match snapshot {
         Ok((containers, networks, hosts)) => {
             log::info!(
                 "Successfully retrieved {} containers and {} networks",
@@ -306,7 +356,8 @@ pub async fn get_network_topology(
             );
 
             let inventory = Arc::new(containers);
-            let edges = topology_edges(inventory.as_ref(), &networks);
+            let mut edges = topology_edges(inventory.as_ref(), &networks);
+            edges.extend(mount_edges(inventory.as_ref(), &volumes));
             let online_host_ids = hosts
                 .iter()
                 .filter(|host| host.online)
@@ -362,6 +413,8 @@ pub async fn get_network_topology(
             let topology = serde_json::json!({
                 "containers": inventory.as_ref(),
                 "networks": networks,
+                "volumes": volumes,
+                "volume_inventory_degraded": volume_inventory_degraded,
                 "edges": edges,
                 "planned_services": planned_services,
                 "compose_diagnostics": compose_diagnostics,
@@ -461,6 +514,7 @@ mod tests {
                     )
                 })
                 .collect::<HashMap<_, _>>(),
+            mounts: Vec::new(),
         }
     }
 

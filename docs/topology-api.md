@@ -21,17 +21,18 @@ and `/api/topology.networks`.
 
 ## Docker data source and packaging boundary
 
-Discovery is list-only. No container or network inspect requests are needed for
+Discovery is list-only. No container, network, or volume inspect requests are needed for
 the topology payload.
 
 | Backend method | Docker API path | Used for |
 | --- | --- | --- |
 | `DockerClient::list_containers()` | `GET /containers/json?all=true&size=false` | all containers, including inactive ones |
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
+| `DockerClient::list_volumes()` | `GET /volumes` | named volume metadata only |
 | Docker event watcher | `GET /events?filters=...` | bounded invalidation hints only |
 
-The production topology path calls the all-state container list and the network
-list concurrently. It does not call `/containers/{id}/json`,
+The production topology path calls the all-state container, network, and volume
+list endpoints concurrently. It does not call `/containers/{id}/json`,
 `/networks/{id}`, stats, logs, or events. Packaging therefore only needs
 read-only access to the Docker socket/API and the application HTTP port.
 
@@ -59,8 +60,8 @@ authoritative snapshot.
 
 ## Event invalidation and refresh timing
 
-The watcher accepts only container and network events. It forwards lifecycle
-and attachment changes, container renames, network removal, and
+The watcher accepts only container, network, and volume events. It forwards lifecycle
+and attachment changes, container renames, network and volume removal, and
 `health_status` changes. Health invalidations include only a bounded Docker
 resource ID; actor attributes and other raw event payload are discarded. Events
 use the configured engine ID, and resource IDs are host-scoped when multiple
@@ -378,3 +379,12 @@ New fields are additive: `container.state`, optional `container.network_mode`, `
 attachment `network_id`, `ipv4_address`, `ipv6_address`, and
 `network.ipam_configs`, and edge `kind`. Consumers that ignore unknown fields
 continue to work.
+
+
+## Named volumes and mounts
+
+`GET /api/topology` also returns `volumes`, `volume_inventory_degraded`, and typed `mount` edges. The backend uses only `GET /containers/json?all=true&size=false` and `GET /volumes`; it does not inspect containers or volumes. A volume node is emitted only when the volume list confirms its ID. Docker positively marked anonymous volumes are omitted from the named-volume collection. Mount edges connect a container ID to a volume ID and include `destination` and nullable `read_only`; multiple mount destinations produce separate edges. Bind, tmpfs, and other mounts remain in `container.mounts` for details and never become volume nodes. Host source paths, volume mountpoints, labels, and driver options are omitted.
+
+Container-list mount data is retained for stopped containers as saved configuration. The UI calls a mount current only when the Docker state is running or paused; restarting and other states are presented as configured because list-only data does not prove activity. Docker list responses may not include legacy tmpfs configuration on all Engine versions. Missing or warning-bearing volume inventory sets `volume_inventory_degraded`; the network and container inventory remains available and incomplete mount edges are omitted.
+
+When filters are clear, unmounted named volumes remain visible. With filters active, attached volumes follow the visibility of their containers; unmounted volumes appear only for a text search matching the volume name, and are excluded by network, project, published-port, and profile filters. Mount edges are retained only when both typed endpoints are visible. They are independent of network membership edges. The inventory table remains scoped to containers and networks.
