@@ -22,6 +22,7 @@ const HEALTH_INSPECT_TIMEOUT: Duration = Duration::from_millis(600);
 const HEALTH_CACHE_TTL: Duration = Duration::from_secs(120);
 const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const HEALTH_COLLECTION_BUDGET: usize = 2;
+const HEALTH_COLLECTION_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Sanitized health state, separate from Docker's container lifecycle state.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -40,6 +41,19 @@ pub enum ContainerHealth {
 #[derive(Default)]
 struct HealthCache {
     entries: HashMap<String, (ContainerHealth, Instant)>,
+    revisions: HashMap<String, u64>,
+    invalidated: HashSet<String>,
+    last_collection: Option<Instant>,
+    epoch: u64,
+}
+
+async fn invalidate_health_cache(cache: &Mutex<HealthCache>) {
+    let mut cache = cache.lock().await;
+    cache.epoch = cache.epoch.wrapping_add(1);
+    cache.entries.clear();
+    cache.revisions.clear();
+    cache.invalidated.clear();
+    cache.last_collection = None;
 }
 
 #[derive(serde::Deserialize)]
@@ -111,6 +125,13 @@ fn health_from_inspect(inspect: &SafeHealthInspect) -> ContainerHealth {
     }
 }
 
+fn valid_container_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
 pub enum DockerError {
@@ -131,7 +152,6 @@ pub struct DockerClient {
     engines: Vec<EngineClient>,
     last_successful_refresh: Arc<Mutex<HashMap<String, time::OffsetDateTime>>>,
     events: Arc<broadcast::Sender<TopologyEvent>>,
-    health_cache: Arc<Mutex<HealthCache>>,
 }
 
 /// Sanitized Docker event used to invalidate a client topology snapshot.
@@ -251,9 +271,23 @@ struct EngineClient {
     connection: EngineConnection,
     event_connection: EventConnection,
     named: bool,
+    health_cache: Arc<Mutex<HealthCache>>,
+    health_collector: Arc<Mutex<()>>,
+    health_http: Option<reqwest::Client>,
 }
 
 impl EngineClient {
+    fn health_http(event_connection: &EventConnection) -> Option<reqwest::Client> {
+        let EventConnection::Unix { path, .. } = event_connection else {
+            return None;
+        };
+        reqwest::Client::builder()
+            .unix_socket(path.strip_prefix("unix://").unwrap_or(path))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()
+    }
+
     async fn client(&self) -> Result<Docker, bollard::errors::Error> {
         match &self.connection {
             EngineConnection::Ready(client) => Ok(client.clone()),
@@ -307,6 +341,10 @@ impl DockerClient {
         // API 1.44 is supported by both the Docker 26 fixture and Docker 29.
         let version = docker_api_version();
         let engines = if config.docker_hosts.is_empty() {
+            let event_connection = EventConnection::Unix {
+                path: config.docker_socket_path.clone(),
+                timeout: config.docker_timeout_seconds,
+            };
             vec![EngineClient {
                 id: "local".into(),
                 name: "Local Docker Engine".into(),
@@ -317,11 +355,11 @@ impl DockerClient {
                     config.docker_timeout_seconds,
                     &version,
                 )?),
-                event_connection: EventConnection::Unix {
-                    path: config.docker_socket_path.clone(),
-                    timeout: config.docker_timeout_seconds,
-                },
+                health_http: EngineClient::health_http(&event_connection),
+                event_connection,
                 named: false,
+                health_cache: Arc::default(),
+                health_collector: Arc::default(),
             }]
         } else {
             config
@@ -338,6 +376,7 @@ impl DockerClient {
                     };
                     let connection =
                         Self::connect_endpoint(endpoint, config.docker_timeout_seconds, &version)?;
+                    let health_http = EngineClient::health_http(&event_connection);
                     Ok(EngineClient {
                         id: host.id.clone(),
                         name: host.name.clone(),
@@ -346,6 +385,9 @@ impl DockerClient {
                         connection,
                         event_connection,
                         named: true,
+                        health_http,
+                        health_cache: Arc::default(),
+                        health_collector: Arc::default(),
                     })
                 })
                 .collect::<Result<Vec<_>, DockerError>>()?
@@ -354,7 +396,6 @@ impl DockerClient {
             engines,
             last_successful_refresh: Arc::default(),
             events: Arc::new(broadcast::channel(32).0),
-            health_cache: Arc::new(Mutex::new(HealthCache::default())),
         })
     }
 
@@ -375,7 +416,7 @@ impl DockerClient {
         let scoped = self.engines.len() > 1;
         for engine in self.engines.clone() {
             let events = self.events.clone();
-            let health_cache = self.health_cache.clone();
+            let health_cache = engine.health_cache.clone();
             let mut stop = shutdown.clone();
             tokio::spawn(async move {
                 let mut backoff = std::time::Duration::from_secs(1);
@@ -385,6 +426,7 @@ impl DockerClient {
                         break;
                     }
                     let Ok(client) = engine.event_client().await else {
+                        invalidate_health_cache(&health_cache).await;
                         if wait_or_stop(&mut stop, backoff).await {
                             break;
                         }
@@ -426,13 +468,14 @@ impl DockerClient {
                                     }
                                     if let Some(event) = sanitized_event(message, &engine.id, scoped) {
                                         if event.reconcile {
-                                            health_cache.lock().await.entries.retain(|key, _| !key.starts_with(&format!("{}:", engine.id)));
-                                        } else if event.kind == "health_status" || event.kind == "container" {
-                                            if let Some(id) = event.resource_id.as_deref() {
-                                                let raw_id = id.strip_prefix(&format!("{}:", engine.id)).unwrap_or(id);
-                                                let key = format!("{}:{raw_id}", engine.id);
-                                                health_cache.lock().await.entries.remove(&key);
-                                            }
+                                            invalidate_health_cache(&health_cache).await;
+                                        } else if (event.kind == "health_status" || event.kind == "container")
+                                            && let Some(id) = event.resource_id.as_deref() {
+                                            let raw_id = id.strip_prefix(&format!("{}:", engine.id)).unwrap_or(id);
+                                            let mut cache = health_cache.lock().await;
+                                            cache.entries.remove(raw_id);
+                                            *cache.revisions.entry(raw_id.to_owned()).or_default() += 1;
+                                            cache.invalidated.insert(raw_id.to_owned());
                                         }
                                         let key = (event.kind, event.resource_id.clone());
                                         if pending.len() < 32 || pending.contains_key(&key) { pending.insert(key, event); }
@@ -441,11 +484,13 @@ impl DockerClient {
                                     }
                                 },
                                 Some(Err(error)) => {
+                                    invalidate_health_cache(&health_cache).await;
                                     if stream_established { reconciliation_pending = true; }
                                     log::warn!("Docker events unavailable for Engine {}: {error}", engine.id);
                                     break;
                                 },
                                 None => {
+                                    invalidate_health_cache(&health_cache).await;
                                     if stream_established { reconciliation_pending = true; }
                                     break;
                                 },
@@ -523,11 +568,23 @@ impl DockerClient {
             .engines
             .first()
             .ok_or(DockerError::NoEnginesReachable)?;
-        let client = engine.client().await?;
+        let client = match engine.client().await {
+            Ok(client) => client,
+            Err(error) => {
+                invalidate_health_cache(&engine.health_cache).await;
+                return Err(error.into());
+            }
+        };
         match tokio::time::timeout(ENGINE_REFRESH_TIMEOUT, client.ping()).await {
             Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(error.into()),
-            Err(_) => Err(bollard::errors::Error::RequestTimeoutError.into()),
+            Ok(Err(error)) => {
+                invalidate_health_cache(&engine.health_cache).await;
+                Err(error.into())
+            }
+            Err(_) => {
+                invalidate_health_cache(&engine.health_cache).await;
+                Err(bollard::errors::Error::RequestTimeoutError.into())
+            }
         }
     }
 
@@ -539,17 +596,16 @@ impl DockerClient {
             .first()
             .ok_or(DockerError::NoEnginesReachable)?;
         let scope_ids = self.engines.len() > 1;
-        let items = Self::fetch_containers(engine).await?;
-        let mut containers = Vec::with_capacity(items.len());
-        let mut health_budget = HEALTH_COLLECTION_BUDGET;
-        for summary in items {
-            let item = Self::container_info_from_summary(summary);
-            containers.push(
-                self.enrich_health(item, engine, scope_ids, &mut health_budget)
-                    .await,
-            );
-        }
-        Ok(containers)
+        let items = match Self::fetch_containers(engine).await {
+            Ok(items) => items,
+            Err(error) => {
+                invalidate_health_cache(&engine.health_cache).await;
+                return Err(error);
+            }
+        };
+        Ok(self
+            .project_engine_containers(engine, items, scope_ids)
+            .await)
     }
 
     /// List all containers, including inactive ones, with their ports and network attachments.
@@ -558,7 +614,6 @@ impl DockerClient {
         let mut all = Vec::new();
         let mut available = false;
         let mut failure = DockerError::NoEnginesReachable;
-        let mut health_budget = HEALTH_COLLECTION_BUDGET;
         for (engine, result) in join_all(
             self.engines
                 .iter()
@@ -569,20 +624,13 @@ impl DockerClient {
             match result {
                 Ok(items) => {
                     available = true;
-                    for summary in items {
-                        let item = Self::container_info_from_summary(summary);
-                        all.push(
-                            self.enrich_health(item, engine, scope_ids, &mut health_budget)
-                                .await,
-                        );
-                    }
+                    all.extend(
+                        self.project_engine_containers(engine, items, scope_ids)
+                            .await,
+                    );
                 }
                 Err(error) => {
-                    self.health_cache
-                        .lock()
-                        .await
-                        .entries
-                        .retain(|key, _| !key.starts_with(&format!("{}:", engine.id)));
+                    invalidate_health_cache(&engine.health_cache).await;
                     log::warn!(
                         "Docker Engine {} unavailable during container refresh: {error}",
                         engine.id
@@ -594,42 +642,109 @@ impl DockerClient {
         if available { Ok(all) } else { Err(failure) }
     }
 
-    async fn enrich_health(
+    async fn project_engine_containers(
         &self,
-        mut item: ContainerInfo,
         engine: &EngineClient,
+        summaries: Vec<ContainerSummary>,
         scope_ids: bool,
-        budget: &mut usize,
-    ) -> ContainerInfo {
-        let raw_id = item.id.clone();
-        let key = format!("{}:{raw_id}", engine.id);
-        let health = if !matches!(
-            item.state.as_deref(),
-            Some("running" | "paused" | "restarting")
-        ) {
-            ContainerHealth::Stopped
-        } else if let Some((health, at)) = self.health_cache.lock().await.entries.get(&key).copied()
-            && at.elapsed() < HEALTH_CACHE_TTL
-            && at.elapsed() < HEALTH_REFRESH_INTERVAL
-        {
-            health
-        } else if *budget > 0 {
-            *budget -= 1;
-            let health = self.inspect_health(engine, &raw_id).await;
-            self.health_cache
-                .lock()
-                .await
-                .entries
-                .insert(key, (health, Instant::now()));
-            health
-        } else {
-            ContainerHealth::Unknown
-        };
-        item.health = Some(health);
-        Self::scope_container(item, engine, scope_ids)
+    ) -> Vec<ContainerInfo> {
+        let mut containers: Vec<_> = summaries
+            .into_iter()
+            .map(Self::container_info_from_summary)
+            .collect();
+        let ids: HashSet<String> = containers
+            .iter()
+            .map(|container| container.id.clone())
+            .collect();
+        if let Ok(_collector) = engine.health_collector.try_lock() {
+            let mut candidates: Vec<(usize, u8, Option<Instant>)> = {
+                let cache = engine.health_cache.lock().await;
+                containers
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, container)| {
+                        if !matches!(
+                            container.state.as_deref(),
+                            Some("running" | "paused" | "restarting")
+                        ) || !valid_container_id(&container.id)
+                        {
+                            return None;
+                        }
+                        let observed = cache.entries.get(&container.id).map(|(_, at)| *at);
+                        if observed.is_some_and(|at| at.elapsed() < HEALTH_REFRESH_INTERVAL) {
+                            None
+                        } else {
+                            let priority = if cache.invalidated.contains(&container.id) {
+                                0
+                            } else if observed.is_none() {
+                                1
+                            } else {
+                                2
+                            };
+                            Some((index, priority, observed))
+                        }
+                    })
+                    .collect()
+            };
+            candidates.sort_by_key(|(_, priority, observed)| (*priority, *observed));
+            if !candidates.is_empty() {
+                let selected = {
+                    let mut cache = engine.health_cache.lock().await;
+                    if cache
+                        .last_collection
+                        .is_some_and(|at| at.elapsed() < HEALTH_COLLECTION_INTERVAL)
+                    {
+                        Vec::new()
+                    } else {
+                        cache.last_collection = Some(Instant::now());
+                        candidates
+                            .into_iter()
+                            .take(HEALTH_COLLECTION_BUDGET)
+                            .map(|(index, _, _)| index)
+                            .collect()
+                    }
+                };
+                for index in selected {
+                    let id = containers[index].id.clone();
+                    let (epoch, revision) = {
+                        let cache = engine.health_cache.lock().await;
+                        (cache.epoch, cache.revisions.get(&id).copied().unwrap_or(0))
+                    };
+                    let health = Self::inspect_health(engine, &id).await;
+                    let mut cache = engine.health_cache.lock().await;
+                    if cache.epoch == epoch
+                        && cache.revisions.get(&id).copied().unwrap_or(0) == revision
+                    {
+                        cache.entries.insert(id.clone(), (health, Instant::now()));
+                        cache.invalidated.remove(&id);
+                    }
+                }
+            }
+        }
+        let mut cache = engine.health_cache.lock().await;
+        cache.entries.retain(|id, _| ids.contains(id));
+        cache.revisions.retain(|id, _| ids.contains(id));
+        cache.invalidated.retain(|id| ids.contains(id));
+        for container in &mut containers {
+            let health = match container.state.as_deref() {
+                Some("running" | "paused" | "restarting") => cache
+                    .entries
+                    .get(&container.id)
+                    .filter(|(_, at)| at.elapsed() < HEALTH_CACHE_TTL)
+                    .map_or(ContainerHealth::Unknown, |(health, _)| *health),
+                Some(_) => ContainerHealth::Stopped,
+                None => ContainerHealth::Unknown,
+            };
+            container.health = Some(health);
+        }
+        drop(cache);
+        containers
+            .into_iter()
+            .map(|container| Self::scope_container(container, engine, scope_ids))
+            .collect()
     }
 
-    async fn inspect_health(&self, engine: &EngineClient, id: &str) -> ContainerHealth {
+    async fn inspect_health(engine: &EngineClient, id: &str) -> ContainerHealth {
         tokio::time::timeout(
             HEALTH_INSPECT_TIMEOUT,
             Self::inspect_health_response(engine, id),
@@ -639,18 +754,10 @@ impl DockerClient {
     }
 
     async fn inspect_health_response(engine: &EngineClient, id: &str) -> ContainerHealth {
-        if id.len() < 12 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !valid_container_id(id) {
             return ContainerHealth::Unknown;
         }
-        let EventConnection::Unix { path, .. } = &engine.event_connection else {
-            return ContainerHealth::Unknown;
-        };
-        let socket = path.strip_prefix("unix://").unwrap_or(path);
-        let Ok(client) = reqwest::Client::builder()
-            .unix_socket(socket)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        else {
+        let Some(client) = &engine.health_http else {
             return ContainerHealth::Unknown;
         };
         let Ok(response) = client
@@ -717,7 +824,6 @@ impl DockerClient {
         let mut hosts = Vec::with_capacity(results.len());
         let mut any_available = false;
         let mut failure = DockerError::NoEnginesReachable;
-        let mut health_budget = HEALTH_COLLECTION_BUDGET;
         for (engine, result) in results {
             let (online, last_successful_refresh) = match result {
                 Ok((engine_containers, engine_networks)) => {
@@ -726,13 +832,10 @@ impl DockerClient {
                         .record_refresh(&engine.id, true)
                         .await
                         .map(format_timestamp);
-                    for summary in engine_containers {
-                        let item = Self::container_info_from_summary(summary);
-                        containers.push(
-                            self.enrich_health(item, engine, scope_ids, &mut health_budget)
-                                .await,
-                        );
-                    }
+                    containers.extend(
+                        self.project_engine_containers(engine, engine_containers, scope_ids)
+                            .await,
+                    );
                     networks.extend(
                         engine_networks
                             .into_iter()
@@ -742,11 +845,7 @@ impl DockerClient {
                     (true, last_successful_refresh)
                 }
                 Err(error) => {
-                    self.health_cache
-                        .lock()
-                        .await
-                        .entries
-                        .retain(|key, _| !key.starts_with(&format!("{}:", engine.id)));
+                    invalidate_health_cache(&engine.health_cache).await;
                     log::warn!(
                         "Docker Engine {} unavailable during topology refresh: {error}",
                         engine.id

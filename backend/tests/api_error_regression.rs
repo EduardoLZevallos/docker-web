@@ -1,11 +1,14 @@
 #![cfg(unix)]
 
 use std::{
+    io::{Read, Write},
     os::unix::net::UnixListener,
+    os::unix::net::UnixStream,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -170,6 +173,143 @@ async fn list_networks_broken_socket_returns_generic_service_unavailable() {
         .expect("response timestamp is a string");
     time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
         .expect("response timestamp is RFC3339");
+}
+
+struct HealthFixtureServer {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for HealthFixtureServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[actix_web::test]
+async fn topology_inspect_failures_preserve_inventory_and_respect_collection_budget() {
+    // GIVEN an isolated Unix Docker fixture with three running containers and failing inspect responses
+    let socket_dir = tempfile::tempdir().expect("create temporary socket directory");
+    let socket_path = socket_dir.path().join("docker.sock");
+    let listener = UnixListener::bind(&socket_path).expect("bind temporary socket");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let ids = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+    let inspect_requests = Arc::new(AtomicUsize::new(0));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_requests = inspect_requests.clone();
+    let server_shutdown = shutdown.clone();
+    let server_ids = ids.clone();
+    let server_thread = thread::spawn(move || {
+        while !server_shutdown.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    serve_health_fixture(&mut stream, &server_ids, &server_requests)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let server = HealthFixtureServer {
+        shutdown: shutdown.clone(),
+        thread: Some(server_thread),
+    };
+    let config = Config {
+        discovery_interval: 30,
+        docker_socket_path: socket_path.to_string_lossy().into_owned(),
+        docker_hosts: Vec::new(),
+        docker_timeout_seconds: 1,
+        bind_address: "127.0.0.1:0".into(),
+        frontend_theme: "light".into(),
+        demo_mode: false,
+        compose_sources: Vec::new(),
+        auth: None,
+    };
+    let client = DockerClient::new(&config).expect("construct Docker client");
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(client))
+            .app_data(web::Data::new(config))
+            .route("/api/topology", web::get().to(api::get_network_topology)),
+    )
+    .await;
+
+    // WHEN topology is read repeatedly inside the health collection window
+    for _ in 0..2 {
+        let response = test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/topology").to_request(),
+        )
+        .await;
+        // THEN all inventory remains visible, health is unknown, and inspect internals stay private
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(body["containers"].as_array().map(Vec::len), Some(3));
+        assert_eq!(body["health_inventory_degraded"], true);
+        for id in &ids {
+            let row = body["containers"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+                .expect("container remains in topology");
+            assert_eq!(row["health"], "unknown");
+        }
+        assert!(!body.to_string().contains("private-inspect-secret"));
+    }
+    assert_eq!(inspect_requests.load(Ordering::Relaxed), 2);
+    drop(server);
+}
+
+fn serve_health_fixture(stream: &mut UnixStream, ids: &[String], inspect_requests: &AtomicUsize) {
+    let mut request = Vec::new();
+    let mut buffer = [0_u8; 2048];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => return,
+            Ok(length) => request.extend_from_slice(&buffer[..length]),
+        }
+        if request.len() > 16_384 {
+            return;
+        }
+    }
+    let path = String::from_utf8_lossy(&request)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let (status, body) = if path.contains("/containers/json") {
+        ("200 OK", serde_json::json!(ids.iter().enumerate().map(|(index, id)| serde_json::json!({
+            "Id": id, "Names": [format!("/synthetic-{index}")], "Image": "alpine:3.20",
+            "Created": 1_700_000_000, "State": "running", "Status": "Up",
+            "HostConfig": {"NetworkMode": "bridge"}, "NetworkSettings": {"Networks": {}}, "Mounts": [], "Ports": []
+        })).collect::<Vec<_>>()).to_string())
+    } else if path.contains("/networks") {
+        ("200 OK", "[]".into())
+    } else if path.contains("/volumes") {
+        ("200 OK", r#"{"Volumes":[],"Warnings":[]}"#.into())
+    } else if ids
+        .iter()
+        .any(|id| path.contains(&format!("/containers/{id}/json")))
+    {
+        inspect_requests.fetch_add(1, Ordering::Relaxed);
+        (
+            "500 Internal Server Error",
+            r#"{"message":"private-inspect-secret"}"#.into(),
+        )
+    } else {
+        ("404 Not Found", "{}".into())
+    };
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
 }
 
 #[actix_web::test]
