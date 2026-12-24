@@ -109,11 +109,17 @@ server logs.
 
 ## Selected container metrics
 
-The authenticated `GET /api/engines/default/containers/{full-id}/metrics`
+The authenticated `GET /api/engines/{engine-id}/containers/{full-id}/metrics`
 endpoint performs one bounded stats read for the selected full lowercase
-container ID. It does not alter `/api/topology` or poll containers in the
-background. The backend accepts no query string and returns `Cache-Control:
-no-store`. The Docker socket proxy permits only the exact read-only
+container ID on that configured engine. With no named engines, the engine ID
+is `local`; with named engines, the first configured engine is the default
+target for generic engine operations. Metrics are available for the implicit
+local engine and configured Unix socket engines. Other configured transports
+return unavailable without changing topology. In a multi-engine topology, the
+UI removes the `<engine-id>:` topology prefix before requesting the raw Docker ID.
+It does not alter `/api/topology` or poll containers in the background. The
+backend accepts no query string and returns `Cache-Control: no-store`. The
+Docker socket proxy permits only the exact read-only
 `GET /containers/{full-id}/stats?stream=false&one-shot=false` form (also with
 the pinned `/v1.44` prefix). That Docker request has its own configurable rate
 bucket; metrics work therefore does not consume the inventory bucket used by
@@ -122,15 +128,18 @@ topology and logs.
 The response includes `engine_id`, `container_id`, `status`, `sampled_at`, and
 `age_ms`. Status is `available`, `stopped`, `unavailable`, or `stale`. Stopped
 Docker stats return a canonical ID and a zero sample time; this is reported as
-`stopped`. Missing or malformed sample provenance is not replaced with the
-server's current time. If collection times out, the engine is rate limited, or
-Docker returns a server error, the backend may return the most recent sample
-for the same engine and container as `stale` for up to 30 seconds. Container
-lifecycle events and Docker event-stream reconnection invalidate cached samples.
-The bounded cache holds at most 128 container entries. Missing containers and
-stopped containers clear that container's cached values. The API is isolated
-from topology collection by its one-at-a-time metrics capacity and 2.5-second
-deadline.
+`stopped`. `sampled_at` preserves Docker's timestamp for display, while
+`age_ms` measures time since this service received the sample using a
+monotonic clock. A future Docker timestamp therefore does not reject a fresh
+sample. Replayed identical timestamps do not renew the cached sample's age.
+If collection times out, the engine is rate limited, or Docker returns a
+server error, the backend may return the most recent sample for the same
+engine and container as `stale` for up to 30 seconds. Missing containers,
+mismatched Docker IDs, and stopped containers clear that container's cached
+values. Container lifecycle events and Docker event-stream reconnection
+invalidate cached samples. Each engine has an at-most-one in-flight metrics
+request and a bounded cache of at most 128 container entries. The API is
+isolated from topology collection by a 2.5-second deadline.
 
 Metric values are omitted when Docker does not report sufficient data:
 
@@ -151,10 +160,10 @@ The Details panel requests metrics only while a running container is selected,
 refreshing five seconds after each completed request. Selection changes, a
 panel close, or a transition away from running aborts the in-flight request and
 timer. A failed refresh can show the last sample as stale until it reaches 30
-seconds of age, then the details show unavailable. A topology outage also clears
-the visible sample and pauses collection. A metrics error does not clear or
-delay topology data. Engines that omit the CPU or memory counters can still
-report network counters.
+seconds of age, then the details show unavailable. A whole-topology outage or
+selected-engine outage also clears the visible sample and pauses collection. A
+metrics error does not clear or delay topology data. Engines that omit the CPU
+or memory counters can still report network counters.
 
 ## Container object
 

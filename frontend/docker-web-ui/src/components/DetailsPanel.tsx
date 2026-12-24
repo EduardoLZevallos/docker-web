@@ -41,23 +41,21 @@ function ContainerMetricsPanel({ engineId, containerId, state, enabled }: { engi
     if (!running) return undefined;
     const controller = new AbortController();
     let timer: number | null = null;
-    let active = true;
     const sample = async () => {
       try {
         const next = await fetchContainerMetrics(engineId, containerId, controller.signal);
-        if (!active || controller.signal.aborted || next.container_id !== containerId) return;
+        if (controller.signal.aborted || next.container_id !== containerId) return;
         setMetrics({ value: next, receivedAt: performance.now(), expired: false });
         setError(null);
       } catch (requestError) {
-        if (!active || controller.signal.aborted) return;
+        if (controller.signal.aborted) return;
         setError(requestError instanceof ApiError ? requestError.message : 'Metrics are unavailable.');
       } finally {
-        if (active && !controller.signal.aborted) timer = window.setTimeout(() => { void sample(); }, METRICS_REFRESH_MS);
+        if (!controller.signal.aborted) timer = window.setTimeout(() => { void sample(); }, METRICS_REFRESH_MS);
       }
     };
     void sample();
     return () => {
-      active = false;
       controller.abort();
       if (timer !== null) window.clearTimeout(timer);
     };
@@ -222,8 +220,8 @@ function DetailsPanel({ topology, visibleContainers, selection, projectKey, metr
     }
 
     const attachments = getContainerNetworkAttachments(topology, container);
-    const engine = topology.hosts.find((host) => host.id === container.host_id);
     const engineId = container.host_id ?? topology.hosts[0]?.id ?? 'local';
+    const engine = topology.hosts.find((host) => host.id === engineId);
     const metricsContainerId = container.id.startsWith(`${engineId}:`)
       ? container.id.slice(engineId.length + 1)
       : container.id;

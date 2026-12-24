@@ -345,7 +345,7 @@ fn health_from_inspect(inspect: &SafeHealthInspect) -> ContainerHealth {
     }
 }
 
-fn valid_container_id(id: &str) -> bool {
+pub(crate) fn valid_container_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
