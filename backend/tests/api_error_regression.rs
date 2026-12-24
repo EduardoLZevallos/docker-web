@@ -185,7 +185,8 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
     let server = FixtureServer {
         shutdown,
         thread: Some(thread::spawn(move || {
-            let mut sent_sample = false;
+            let mut served_samples = 0;
+            let mut sample_body: Option<String> = None;
             let mut stalled = Some(stalled);
             let mut _stalled_stream = None;
             let inspect_requests = AtomicUsize::new(0);
@@ -197,11 +198,14 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
                         };
                         if path != expected {
                             serve_fixture_path(&mut stream, &path, &fixture_ids, &inspect_requests);
-                        } else if sent_sample {
+                        } else if served_samples >= 2 {
                             _stalled_stream = Some(stream);
                             if let Some(notify) = stalled.take() {
                                 let _ = notify.send(());
                             }
+                        } else if let Some(body) = sample_body.as_ref() {
+                            write_fixture_response(&mut stream, "200 OK", body);
+                            served_samples += 1;
                         } else {
                             let now = time::OffsetDateTime::now_utc();
                             let format = time::format_description::well_known::Rfc3339;
@@ -214,8 +218,10 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
                                 "memory_stats": {"usage": 400, "limit": 1000, "stats": {"inactive_file": 100}},
                                 "networks": {"eth0": {"rx_bytes": 20, "tx_bytes": 30}},
                             });
-                            write_fixture_response(&mut stream, "200 OK", &sample.to_string());
-                            sent_sample = true;
+                            let body = sample.to_string();
+                            write_fixture_response(&mut stream, "200 OK", &body);
+                            sample_body = Some(body);
+                            served_samples += 1;
                         }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -254,7 +260,15 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
     assert_eq!(initial["cpu_percent"].as_f64(), Some(0.0));
     assert_eq!(initial["memory_used_bytes"], 300);
 
-    // WHEN topology is requested with the exact second stats request already stalled
+    // WHEN Docker repeats the same future-dated sample
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let repeated: serde_json::Value = test::call_and_read_body_json(&app, request()).await;
+
+    // THEN the receipt age continues and the repeated sample is marked stale
+    assert_eq!(repeated["status"], "stale");
+    assert!(repeated["age_ms"].as_u64().unwrap_or_default() > 0);
+
+    // WHEN topology is requested with the next stats request already stalled
     let (metrics, topology) = tokio::join!(
         test::call_and_read_body_json::<_, _, serde_json::Value>(&app, request()),
         async {
@@ -281,7 +295,7 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
     assert_eq!(metrics["status"], "stale");
     assert_eq!(metrics["sampled_at"], initial["sampled_at"]);
     assert_eq!(metrics["memory_used_bytes"], initial["memory_used_bytes"]);
-    assert!(metrics["age_ms"].as_u64() > initial["age_ms"].as_u64());
+    assert!(metrics["age_ms"].as_u64() > repeated["age_ms"].as_u64());
     drop(server);
 }
 
