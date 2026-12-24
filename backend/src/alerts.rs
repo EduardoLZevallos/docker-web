@@ -21,6 +21,8 @@ fn now() -> String {
 #[derive(Debug, Clone, Serialize)]
 pub struct Alert {
     pub id: String,
+    #[serde(skip)]
+    sequence: u64,
     pub engine_id: String,
     pub condition: String,
     pub resource_kind: String,
@@ -189,12 +191,10 @@ impl AlertStore {
             .cloned()
             .chain(state.active.values().cloned())
             .collect();
-        alerts.sort_by(|left, right| {
-            right
-                .first_seen
-                .cmp(&left.first_seen)
-                .then_with(|| right.id.cmp(&left.id))
-        });
+        // Alert IDs are assigned monotonically by the reconciler, so they retain
+        // observation order even when RFC3339 timestamps use different fractional
+        // second widths or several conditions are observed in one pass.
+        alerts.sort_by(|left, right| right.sequence.cmp(&left.sequence));
         AlertsResponse {
             alerts,
             engine_id: "default".into(),
@@ -275,8 +275,10 @@ fn activate(
         return;
     }
     state.next_id += 1;
+    let sequence = state.next_id;
     let alert = Alert {
-        id: format!("alert-{}", state.next_id),
+        id: format!("alert-{sequence}"),
+        sequence,
         engine_id: "default".into(),
         condition: condition.to_owned(),
         resource_kind: kind.to_owned(),
