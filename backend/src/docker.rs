@@ -31,6 +31,7 @@ pub struct DockerClient {
     events: Arc<broadcast::Sender<TopologyEvent>>,
     events_http: Option<reqwest::Client>,
     metrics_http: Option<reqwest::Client>,
+    metrics_permit: Arc<tokio::sync::Semaphore>,
     metrics_cache: Arc<Mutex<MetricsCache>>,
     health_cache: Arc<Mutex<HealthCache>>,
     health_collector: Arc<Mutex<()>>,
@@ -39,8 +40,6 @@ pub struct DockerClient {
 const METRICS_TIMEOUT: Duration = Duration::from_millis(2500);
 const METRICS_STALE_TTL: Duration = Duration::from_secs(30);
 const METRICS_BODY_LIMIT: usize = 1024 * 1024;
-static METRICS_PERMITS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::OnceLock::new();
 
 #[derive(Default)]
 struct MetricsCache {
@@ -56,6 +55,8 @@ pub struct ContainerMetrics {
     pub container_id: String,
     pub status: &'static str,
     pub sampled_at: Option<String>,
+    /// Milliseconds since this service received the sample, measured monotonically.
+    /// Docker's wall clock is retained only for the display timestamp.
     pub age_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cpu_percent: Option<f64>,
@@ -174,20 +175,14 @@ fn metrics_from_stats(id: &str, stats: SafeStatsResponse) -> ContainerMetrics {
             read.format(&time::format_description::well_known::Rfc3339)
                 .ok()
         });
-    let age_ms = sampled_at
-        .as_deref()
-        .and_then(|value| {
-            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
-        })
-        .and_then(|sampled| {
-            u128::try_from((time::OffsetDateTime::now_utc() - sampled).whole_milliseconds()).ok()
-        });
     ContainerMetrics {
         engine_id: "default",
         container_id: id.to_string(),
         status: "available",
         sampled_at,
-        age_ms,
+        // Docker timestamps come from the daemon clock, which may be skewed
+        // from this process. Age is measured from monotonic receipt time below.
+        age_ms: Some(0),
         cpu_percent,
         memory_used_bytes,
         memory_limit_bytes,
@@ -495,6 +490,7 @@ impl DockerClient {
             events: Arc::new(events),
             events_http,
             metrics_http,
+            metrics_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             metrics_cache: Arc::new(Mutex::new(MetricsCache::default())),
             health_cache,
             health_collector,
@@ -506,8 +502,7 @@ impl DockerClient {
         if !valid_container_id(id) {
             return unavailable_metrics(id, "unavailable");
         }
-        let permits = METRICS_PERMITS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)));
-        let Ok(_permit) = permits.clone().try_acquire_owned() else {
+        let Ok(_permit) = self.metrics_permit.clone().try_acquire_owned() else {
             return self.stale_or_unavailable(id).await;
         };
         let Some(http) = self.metrics_http.as_ref() else {
@@ -577,13 +572,7 @@ impl DockerClient {
                 stats
             };
             let metrics = metrics_from_stats(id, stats);
-            if metrics.sampled_at.is_none() || metrics.age_ms.is_none() {
-                return Some(Err("unavailable".to_string()));
-            }
-            if metrics
-                .age_ms
-                .is_some_and(|age| age > METRICS_STALE_TTL.as_millis())
-            {
+            if metrics.sampled_at.is_none() {
                 return Some(Err("unavailable".to_string()));
             }
             Some(Ok(metrics))
