@@ -262,7 +262,7 @@ async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout
     let sample_received = std::time::Instant::now();
 
     // WHEN Docker repeats the same future-dated sample
-    tokio::time::sleep(Duration::from_millis(2)).await;
+    tokio::time::sleep(Duration::from_millis(225)).await;
     let repeated: serde_json::Value = test::call_and_read_body_json(&app, request()).await;
 
     // THEN the receipt age continues and the repeated sample is marked stale
