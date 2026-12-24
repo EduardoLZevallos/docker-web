@@ -111,34 +111,6 @@ function App() {
       .map((container) => container.id));
   }, [alertsSnapshot?.engine_id, topology, topologyError]);
 
-  useEffect(() => {
-    if (!authStatus?.authenticated) return;
-    const controller = new AbortController();
-    alertsAbortRef.current = controller;
-    let timer: number | undefined;
-    const refreshAlerts = async () => {
-      if (controller.signal.aborted) return;
-      try {
-        const snapshot = await fetchAlerts(controller.signal);
-        if (controller.signal.aborted) return;
-        setAlertsSnapshot(snapshot);
-        setAlertsError(null);
-      } catch {
-        if (controller.signal.aborted) return;
-        setAlertsError('Please try again shortly.');
-      }
-      setAlertsLoading(false);
-      if (!controller.signal.aborted) timer = window.setTimeout(() => void refreshAlerts(), ALERT_REFRESH_INTERVAL_MS);
-    };
-    setAlertsLoading(true);
-    void refreshAlerts();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-      alertsAbortRef.current = null;
-    };
-  }, [authStatus?.authenticated]);
-
   const showAlertResource = useCallback((alert: AlertItem) => {
     setQuery('');
     setHostId(alert.engine_id);
@@ -175,6 +147,38 @@ function App() {
     setPublishedOnly(false);
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
   }, []);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    const controller = new AbortController();
+    alertsAbortRef.current = controller;
+    let timer: number | undefined;
+    const refreshAlerts = async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const snapshot = await fetchAlerts(controller.signal);
+        if (controller.signal.aborted) return;
+        setAlertsSnapshot(snapshot);
+        setAlertsError(null);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
+          return;
+        }
+        setAlertsError('Please try again shortly.');
+      }
+      setAlertsLoading(false);
+      if (!controller.signal.aborted) timer = window.setTimeout(() => void refreshAlerts(), ALERT_REFRESH_INTERVAL_MS);
+    };
+    setAlertsLoading(true);
+    void refreshAlerts();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      alertsAbortRef.current = null;
+    };
+  }, [authStatus?.authenticated, invalidateSession]);
 
   const runRefreshCycle = useCallback(async () => {
     if (refreshInFlightRef.current || !mountedRef.current) {
