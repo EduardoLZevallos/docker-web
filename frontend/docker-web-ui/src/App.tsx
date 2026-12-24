@@ -324,8 +324,17 @@ function App() {
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
 
+  const visibleHealthTopology = useMemo(() => {
+    if (!topology || !topologyError) return topology;
+    return {
+      ...topology,
+      health_inventory_degraded: true,
+      containers: topology.containers.map((container) => ({ ...container, health: 'unknown' as const })),
+    };
+  }, [topology, topologyError]);
+
   const display = useMemo(
-    () => topology ? filterTopology(topology, query, {
+    () => visibleHealthTopology ? filterTopology(visibleHealthTopology, query, {
       hostId,
       projectKey: projectKey || null,
       networkId: networkId || null,
@@ -333,7 +342,7 @@ function App() {
       profileState: profileStateFilter,
       pinnedNetworkId,
     }) : null,
-    [topology, hostId, query, networkId, projectKey, publishedOnly, profileStateFilter, pinnedNetworkId],
+    [visibleHealthTopology, hostId, query, networkId, projectKey, publishedOnly, profileStateFilter, pinnedNetworkId],
   );
   const visibleNetworkMemberCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -619,6 +628,7 @@ function App() {
             </div>
           )}
           {topology?.volume_inventory_degraded && <div className="notice notice-warning" role="status" data-testid="volume-inventory-warning"><strong>Volume inventory is incomplete.</strong> Some named volume metadata or mount relationships may be unavailable.</div>}
+          {topology?.health_inventory_degraded && <div className="notice notice-info" role="status" data-testid="health-inventory-warning">Some container health checks are unknown because health collection is unavailable or bounded.</div>}
 
           {config?.demo_mode && (
             <div
@@ -738,7 +748,7 @@ function App() {
             />
             {selection && (
               <DetailsPanel
-                topology={topology}
+                topology={visibleHealthTopology}
                 visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectKey={projectKey || null}

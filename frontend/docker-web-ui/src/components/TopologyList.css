@@ -3,6 +3,8 @@
   padding: 0;
 }
 
+.health-unhealthy { color: var(--health-unhealthy); font-weight: 700; }
+
 .topology-list > h2 {
   margin-bottom: 14px;
   font-size: 1.02rem;

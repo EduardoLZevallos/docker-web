@@ -118,6 +118,7 @@ export interface FixtureContainerOptions {
   mounts?: string[];
   composeProject?: string;
   composeService?: string;
+  healthCheck?: { command: string; interval?: string; retries?: number };
 }
 
 export interface ExpectedPortBinding {
@@ -687,6 +688,12 @@ export class DockerFixture {
       );
     }
     for (const mount of options.mounts ?? []) args.push('--mount', mount);
+    if (options.healthCheck) {
+      args.push('--health-cmd', options.healthCheck.command);
+      args.push('--health-interval', options.healthCheck.interval ?? '1s');
+      args.push('--health-timeout', '1s');
+      args.push('--health-retries', String(options.healthCheck.retries ?? 1));
+    }
     for (const port of options.exposePorts ?? []) {
       args.push('--expose', `${port}/tcp`);
     }
