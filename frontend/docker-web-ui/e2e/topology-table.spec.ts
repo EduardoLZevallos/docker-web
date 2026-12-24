@@ -89,7 +89,8 @@ test("container_health_transition_is_visible_in_details_table_list_and_graph", a
   await page.getByRole("button", { name: "Table", exact: true }).click();
   await page.getByRole("table", { name: "Container inventory" }).getByRole("button", { name: container.name }).click();
   await expect(page.getByTestId("details-container-health")).toHaveText("Unhealthy");
-  await expect(page.getByTestId(`container-health-${container.id}`)).toHaveText("Unhealthy");
+  await expect(page.getByRole("table", { name: "Container inventory" }).getByTestId(`container-health-${container.id}`)).toHaveText("Unhealthy");
+  await expect(page.getByTestId("topology-list-containers").getByTestId(`container-health-${container.id}`)).toHaveText("Unhealthy");
   innerDocker(docker.env, ["exec", container.id, "touch", "/tmp/healthy"]);
   await waitForHealth("healthy");
   await expect(page.getByTestId("details-container-health")).toHaveText("Healthy", { timeout: 30_000 });
