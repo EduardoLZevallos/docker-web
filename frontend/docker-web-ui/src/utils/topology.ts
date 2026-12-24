@@ -241,11 +241,13 @@ export function filterTopology(
     ? (() => {
         const containers = topology.containers.filter((item) => (item.host_id ?? 'local') === hostId);
         const networks = topology.networks.filter((item) => (item.host_id ?? 'local') === hostId);
-        const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id)]);
+        const volumes = topology.volumes.filter((item) => (item.host_id ?? 'local') === hostId);
+        const nodeIds = new Set([...containers.map((item) => item.id), ...networks.map((item) => item.id), ...volumes.map((item) => item.id)]);
         return {
           ...topology,
           containers,
           networks,
+          volumes,
           edges: topology.edges.filter((edge) => nodeIds.has(edge.source) && nodeIds.has(edge.target)),
           planned_services: topology.planned_services.filter((service) => (service.host_id ?? 'local') === hostId),
           compose_diagnostics: topology.compose_diagnostics.filter((item) => !item.host_id || item.host_id === hostId),
@@ -280,7 +282,7 @@ export function filterTopology(
       hostId,
       networkId,
       publishedOnly,
-      hasMatches: totalContainers > 0 || totalNetworks > 0 || plannedServices.length > 0,
+      hasMatches: totalContainers > 0 || totalNetworks > 0 || scopedTopology.volumes.length > 0 || plannedServices.length > 0,
       totalContainers,
       totalNetworks,
       visibleContainers: totalContainers,
@@ -298,7 +300,19 @@ export function filterTopology(
     (!networkId || containerIsMemberOfNetwork(scopedTopology, container.id, networkId)) &&
     (!publishedOnly || hasCurrentPublishedBinding(container)),
   );
+  const mountedContainersByVolume = new Map<string, Set<string>>();
+  const mountedVolumesByContainer = new Map<string, Set<string>>();
+  for (const edge of scopedTopology.edges) {
+    if (edge.kind !== 'mount') continue;
+    const containerIds = mountedContainersByVolume.get(edge.target) ?? new Set<string>();
+    containerIds.add(edge.source);
+    mountedContainersByVolume.set(edge.target, containerIds);
+    const volumeIds = mountedVolumesByContainer.get(edge.source) ?? new Set<string>();
+    volumeIds.add(edge.target);
+    mountedVolumesByContainer.set(edge.source, volumeIds);
+  }
   const directNetworkIds = new Set<string>();
+  const directVolumeIds = new Set<string>();
   if (normalizedQuery) {
     for (const network of scopedTopology.networks) {
       if (
@@ -312,6 +326,22 @@ export function filterTopology(
         networkMatchReasons[network.id] = [`Network name: ${network.name}`];
       }
     }
+  }
+  if (normalizedQuery) {
+    const eligibleContainerIds = new Set(eligibleContainers.map((container) => container.id));
+    const eligibleMountedVolumeIds = new Set<string>();
+    for (const containerId of eligibleContainerIds) {
+      for (const volumeId of mountedVolumesByContainer.get(containerId) ?? []) eligibleMountedVolumeIds.add(volumeId);
+    }
+    for (const volume of scopedTopology.volumes) {
+      if (!volume.name.toLowerCase().includes(normalizedQuery)) continue;
+      const unrestricted = !networkId && !projectKey && !publishedOnly;
+      if (unrestricted || eligibleMountedVolumeIds.has(volume.id)) directVolumeIds.add(volume.id);
+    }
+  }
+  const directMountedContainerIds = new Set<string>();
+  for (const volumeId of directVolumeIds) {
+    for (const containerId of mountedContainersByVolume.get(volumeId) ?? []) directMountedContainerIds.add(containerId);
   }
   const matchedContainers = eligibleContainers.filter((container) => {
     const reasons: string[] = [];
@@ -334,9 +364,11 @@ export function filterTopology(
       const matchingBindings = numericPort === null ? [] : currentPublishedBindings(container).filter((port) => port.public === numericPort);
       containerMatchBindings[container.id] = matchingBindings;
       if (matchingBindings.length > 0) reasons.push(`Host port ${numericPort}`);
+      const mountedToDirectVolume = directMountedContainerIds.has(container.id);
+      if (mountedToDirectVolume) reasons.push('Mounted volume');
       containerMatchReasons[container.id] = reasons;
       const attachedToDirectNetwork = [...directNetworkIds].some((id) => containerIsMemberOfNetwork(scopedTopology, container.id, id));
-      if (reasons.length === 0 && !attachedToDirectNetwork) return false;
+      if (reasons.length === 0 && !attachedToDirectNetwork && !mountedToDirectVolume) return false;
     }
     return true;
   });
@@ -351,23 +383,36 @@ export function filterTopology(
   if (networkId && allNetworkIds.has(networkId)) connectedNetworkIds.add(networkId);
   if (pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)) connectedNetworkIds.add(pinnedNetworkId);
   const networks = scopedTopology.networks.filter((network) => connectedNetworkIds.has(network.id));
-  const includedIds = new Set<string>([
-    ...matchedContainerIds,
-    ...connectedNetworkIds,
-    ...plannedServices.map((service) => service.id),
-  ]);
+  const connectedVolumeIds = new Set<string>();
+  for (const id of matchedContainerIds) {
+    for (const volumeId of mountedVolumesByContainer.get(id) ?? []) connectedVolumeIds.add(volumeId);
+  }
+  const attachedVolumeIds = new Set(mountedContainersByVolume.keys());
+  const showAllVolumes = !normalizedQuery && !networkId && !projectKey && !publishedOnly && profileStateFilter === 'all';
+  const volumes = scopedTopology.volumes.filter((volume) =>
+    directVolumeIds.has(volume.id) || connectedVolumeIds.has(volume.id) || (showAllVolumes && !attachedVolumeIds.has(volume.id)),
+  );
+  const visibleNetworkIds = new Set(networks.map((network) => network.id));
+  const visibleVolumeIds = new Set(volumes.map((volume) => volume.id));
   const edges = [
-    ...scopedTopology.edges.filter((edge) => edge.kind !== 'compose_dependency' && includedIds.has(edge.source) && includedIds.has(edge.target)),
+    ...scopedTopology.edges.filter((edge) => {
+      if (edge.kind === 'compose_dependency') return false;
+      if (edge.kind === 'mount') return matchedContainerIds.has(edge.source) && visibleVolumeIds.has(edge.target);
+      if (edge.kind === 'namespace_share') return matchedContainerIds.has(edge.source) && matchedContainerIds.has(edge.target);
+      return edge.kind === undefined || edge.kind === 'membership'
+        ? ((matchedContainerIds.has(edge.source) && visibleNetworkIds.has(edge.target)) || (visibleNetworkIds.has(edge.source) && matchedContainerIds.has(edge.target)))
+        : false;
+    }),
     ...composeDependencyEdges(scopedTopology, matchedContainers, plannedServices),
   ];
   return {
-    topology: { ...scopedTopology, containers: matchedContainers, networks, edges, planned_services: plannedServices },
+    topology: { ...scopedTopology, containers: matchedContainers, networks, volumes, edges, planned_services: plannedServices },
     active,
     query,
     hostId,
     networkId,
     publishedOnly,
-    hasMatches: matchedContainers.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
+    hasMatches: matchedContainers.length > 0 || volumes.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
     totalContainers,
     totalNetworks,
     visibleContainers: matchedContainers.length,

@@ -1,13 +1,115 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use actix_web::{HttpRequest, http::header};
 use actix_web::{HttpResponse, Result as ActixResult, web};
+use futures_util::stream;
 use serde::Serialize;
 use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
+use tokio::sync::broadcast;
 
+use crate::auth::{self, Sessions};
 use crate::config::Config;
-use crate::docker::{ContainerInfo, DockerClient, NetworkInfo};
+use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent, VolumeInfo};
+
+fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
+    let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+    web::Bytes::from(format!("event: invalidate\ndata: {data}\n\n"))
+}
+
+/// Stream sanitized invalidations; clients must reconcile from `/topology`.
+pub async fn topology_events(
+    request: HttpRequest,
+    docker_client: web::Data<DockerClient>,
+    config: web::Data<Config>,
+    sessions: web::Data<Sessions>,
+    shutdown: web::Data<tokio::sync::watch::Receiver<bool>>,
+) -> HttpResponse {
+    if config.auth.is_some() && !auth::session_valid(&request, &sessions) {
+        return HttpResponse::Unauthorized().finish();
+    }
+    let receiver = docker_client.subscribe_events();
+    let engine_id = docker_client.default_engine_id().to_owned();
+    let authenticated = config.auth.is_some();
+    let request = request.clone();
+    let stream = stream::unfold(
+        (
+            receiver,
+            request,
+            sessions.get_ref().clone(),
+            authenticated,
+            engine_id,
+            tokio::time::interval(Duration::from_secs(1)),
+            true,
+            shutdown.get_ref().clone(),
+        ),
+        |(
+            mut receiver,
+            request,
+            sessions,
+            authenticated,
+            engine_id,
+            mut heartbeat,
+            initial,
+            mut shutdown,
+        )| async move {
+            if initial {
+                if *shutdown.borrow()
+                    || (authenticated && !auth::session_valid(&request, &sessions))
+                {
+                    return None;
+                }
+                let event = TopologyEvent {
+                    engine_id: engine_id.clone(),
+                    kind: "reconcile",
+                    resource_id: None,
+                    reconcile: true,
+                };
+                return Some((
+                    Ok::<_, actix_web::Error>(invalidation_frame(&event)),
+                    (
+                        receiver,
+                        request,
+                        sessions,
+                        authenticated,
+                        engine_id,
+                        heartbeat,
+                        false,
+                        shutdown,
+                    ),
+                ));
+            }
+            loop {
+                tokio::select! {
+                    _ = heartbeat.tick() => {
+                        if authenticated && !auth::session_valid(&request, &sessions) { return None; }
+                        return Some((Ok::<_, actix_web::Error>(web::Bytes::from_static(b": keepalive\n\n")), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                    }
+                    _ = shutdown.changed() => { if *shutdown.borrow() { return None; } }
+                    message = receiver.recv() => match message {
+                        Ok(event) => {
+                            if authenticated && !auth::session_valid(&request, &sessions) { return None; }
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if authenticated && !auth::session_valid(&request, &sessions) { return None; }
+                            let event = TopologyEvent { engine_id: engine_id.clone(), kind: "reconcile", resource_id: None, reconcile: true };
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        },
+    );
+    HttpResponse::Ok()
+        .insert_header((header::CONTENT_TYPE, "text/event-stream"))
+        .insert_header((header::CACHE_CONTROL, "no-cache, no-store"))
+        .insert_header((header::CONNECTION, "keep-alive"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .streaming(stream)
+}
 
 static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
@@ -16,6 +118,10 @@ struct Edge {
     source: String,
     target: String,
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
 }
 
 fn timestamp_now() -> String {
@@ -79,6 +185,8 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
                     source: edge.0,
                     target: edge.1,
                     kind: "membership",
+                    destination: None,
+                    read_only: None,
                 });
             }
         }
@@ -99,7 +207,47 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
             source: child.id.clone(),
             target: parent_id.to_owned(),
             kind: "namespace_share",
+            destination: None,
+            read_only: None,
         });
+    }
+    edges
+}
+
+fn mount_edges(containers: &[ContainerInfo], volumes: &[VolumeInfo]) -> Vec<Edge> {
+    let volume_ids: HashMap<(Option<&str>, &str), &str> = volumes
+        .iter()
+        .map(|volume| {
+            (
+                (volume.host_id.as_deref(), volume.name.as_str()),
+                volume.id.as_str(),
+            )
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut edges = Vec::new();
+    for container in containers {
+        for mount in &container.mounts {
+            if mount.kind != "volume" {
+                continue;
+            }
+            let Some(name) = mount.name.as_deref() else {
+                continue;
+            };
+            let Some(target) = volume_ids.get(&(container.host_id.as_deref(), name)) else {
+                continue;
+            };
+            let key = (container.id.as_str(), *target, mount.destination.as_str());
+            if seen.insert(key) {
+                edges.push(Edge {
+                    source: container.id.clone(),
+                    target: (*target).to_owned(),
+                    kind: "mount",
+                    destination: Some(mount.destination.clone()),
+                    read_only: mount.read_only,
+                });
+            }
+        }
     }
     edges
 }
@@ -195,7 +343,11 @@ pub async fn get_network_topology(
     docker_client: web::Data<DockerClient>,
     config: web::Data<Config>,
 ) -> ActixResult<HttpResponse> {
-    match docker_client.refresh_topology().await {
+    let (snapshot, (volumes, volume_inventory_degraded)) = tokio::join!(
+        docker_client.refresh_topology(),
+        docker_client.list_volumes(),
+    );
+    match snapshot {
         Ok((containers, networks, hosts)) => {
             log::info!(
                 "Successfully retrieved {} containers and {} networks",
@@ -204,7 +356,8 @@ pub async fn get_network_topology(
             );
 
             let inventory = Arc::new(containers);
-            let edges = topology_edges(inventory.as_ref(), &networks);
+            let mut edges = topology_edges(inventory.as_ref(), &networks);
+            edges.extend(mount_edges(inventory.as_ref(), &volumes));
             let online_host_ids = hosts
                 .iter()
                 .filter(|host| host.online)
@@ -260,6 +413,8 @@ pub async fn get_network_topology(
             let topology = serde_json::json!({
                 "containers": inventory.as_ref(),
                 "networks": networks,
+                "volumes": volumes,
+                "volume_inventory_degraded": volume_inventory_degraded,
                 "edges": edges,
                 "planned_services": planned_services,
                 "compose_diagnostics": compose_diagnostics,
@@ -301,7 +456,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .route("/config", web::get().to(get_config))
         .route("/containers", web::get().to(get_containers))
         .route("/networks", web::get().to(get_networks))
-        .route("/topology", web::get().to(get_network_topology));
+        .route("/topology", web::get().to(get_network_topology))
+        .route("/topology/events", web::get().to(topology_events));
 }
 
 #[cfg(test)]
@@ -358,6 +514,7 @@ mod tests {
                     )
                 })
                 .collect::<HashMap<_, _>>(),
+            mounts: Vec::new(),
         }
     }
 

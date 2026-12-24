@@ -23,11 +23,25 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
       ],
       timestamp: '2026-12-07T10:00:00Z',
   };
-  await page.route('**/api/topology', (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify(topologyResponse),
-  }));
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const body = path === '/api/auth/status'
+      ? { enabled: false, authenticated: true }
+      : path === '/api/config'
+        ? { theme: 'light', demo_mode: false, discovery_interval: 30 }
+        : path === '/api/topology'
+          ? topologyResponse
+          : null;
+    if (body === null) {
+      await route.abort();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(body),
+    });
+  });
 
   await openApp(page);
   const hostFilter = page.getByTestId('host-filter');
@@ -39,6 +53,40 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'alpha:network-a')).toBeVisible();
   await expect(listButton(page, 'network', 'beta:network-b')).toBeVisible();
   await expect(listButton(page, 'network', 'gamma:network-only')).toBeVisible();
+
+  // GIVEN duplicate container and network names exist on two configured hosts.
+  // WHEN the table view is selected and a host-specific container is chosen.
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
+  const containerTable = page.getByRole('table', { name: 'Container inventory' });
+  const networkTable = page.getByRole('table', { name: 'Network inventory' });
+  await expect(containerTable.getByRole('row').filter({ hasText: 'same-name' })).toHaveCount(2);
+  const alphaContainerRow = containerTable
+    .getByRole('button', { name: 'Select container same-name on Alpha' })
+    .locator('xpath=ancestor::tr');
+  const betaContainerRow = containerTable
+    .getByRole('button', { name: 'Select container same-name on Beta' })
+    .locator('xpath=ancestor::tr');
+  const alphaNetworkRow = networkTable
+    .getByRole('button', { name: 'Select network same-network on Alpha' })
+    .locator('xpath=ancestor::tr');
+  const betaNetworkRow = networkTable
+    .getByRole('button', { name: 'Select network same-network on Beta' })
+    .locator('xpath=ancestor::tr');
+  await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
+  await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
+  await expect(alphaContainerRow.getByRole('cell').nth(2)).toHaveText('same-project · Alpha');
+  await expect(betaContainerRow.getByRole('cell').nth(2)).toHaveText('same-project · Beta');
+  await expect(alphaNetworkRow.getByRole('cell').first()).toHaveText('Alpha');
+  await expect(betaNetworkRow.getByRole('cell').first()).toHaveText('Beta');
+  await containerTable.getByRole('button', { name: 'Select container same-name on Alpha' }).click();
+  await expect(page.getByTestId('details-container-host')).toHaveText('Alpha');
+
+  // THEN filtering to Beta leaves its duplicate row visible and labels it with Beta.
+  await hostFilter.selectOption('beta');
+  await expect(containerTable.getByRole('row').filter({ hasText: 'same-name' })).toHaveCount(1);
+  await expect(containerTable.getByRole('cell').filter({ hasText: 'Beta' })).toHaveCount(1);
+  await page.getByTestId('filter-reset').click();
+  await page.getByRole('button', { name: 'Graph', exact: true }).click();
 
   const projectFilter = page.getByTestId('project-filter');
   await expect(projectFilter.locator('option')).toContainText(['same-project · Alpha (alpha)', 'same-project · Beta (beta)']);
@@ -75,6 +123,7 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'alpha:network-a')).toHaveCount(0);
 
   const graph = page.getByTestId('topology-graph');
+  await graph.scrollIntoViewIfNeeded();
   const bounds = await graph.boundingBox();
   if (!bounds) throw new Error('graph canvas has no bounds');
   const beforePan = await readGraphSnapshot(page);

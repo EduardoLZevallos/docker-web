@@ -7,16 +7,18 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
   const betaDocker = docker.env.secondDockerHost;
   if (!betaDocker) throw new Error('multi-host browser fixture requires the beta Docker socket');
 
-  // GIVEN each isolated Docker engine has a real, uniquely named fixture.
-  const alphaNetwork = await docker.createNetwork('host-filter-alpha');
-  const alphaContainer = await docker.createContainer('host-filter-alpha-container', {
+  // GIVEN each isolated Docker engine has a real fixture with names duplicated across hosts.
+  const suffix = docker.env.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-12);
+  const networkName = `host-filter-network-${suffix}`;
+  const containerName = `host-filter-container-${suffix}`;
+  const alphaNetwork = await docker.createNetwork(networkName);
+  const alphaContainer = await docker.createContainer(containerName, {
     networks: [alphaNetwork.name],
   });
   const alphaNetworkNodeId = `alpha:${alphaNetwork.id}`;
   const alphaContainerNodeId = `alpha:${alphaContainer.id}`;
-  const suffix = docker.env.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-12);
-  const betaNetwork = `host-filter-beta-${suffix}`;
-  const betaContainer = `host-filter-beta-container-${suffix}`;
+  const betaNetwork = alphaNetwork.name;
+  const betaContainer = alphaContainer.name;
   let betaNetworkId = '';
   let betaContainerId = '';
 
@@ -36,6 +38,22 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
     const hostFilter = page.getByTestId('host-filter');
     await expect(hostFilter).toBeVisible();
     await expect(hostFilter.locator('option')).toHaveCount(3);
+
+    // WHEN the combined two-host inventory is shown in table view.
+    await page.getByRole('button', { name: 'Table', exact: true }).click();
+    const containerTable = page.getByRole('table', { name: 'Container inventory' });
+    const alphaContainerRow = containerTable
+      .getByRole('button', { name: `Select container ${alphaContainer.name} on Alpha` })
+      .locator('xpath=ancestor::tr');
+    const betaContainerRow = containerTable
+      .getByRole('button', { name: `Select container ${alphaContainer.name} on Beta` })
+      .locator('xpath=ancestor::tr');
+    await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
+    await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
+    await betaContainerRow.getByRole('button', { name: `Select container ${alphaContainer.name} on Beta` }).click();
+    await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
+    await page.getByRole('button', { name: 'Graph', exact: true }).click();
+
     const combined = await readGraphSnapshot(page);
     if (!combined) throw new Error('graph snapshot unavailable for both engines');
     const alphaNodes = combined.nodes.filter((node) => node.rawId.startsWith('alpha:'));
@@ -75,6 +93,7 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
       .toContain(betaContainerNodeId);
     await hostFilter.selectOption('beta');
     const canvas = page.getByTestId('topology-graph');
+    await canvas.scrollIntoViewIfNeeded();
     const bounds = await canvas.boundingBox();
     if (!bounds) throw new Error('graph canvas has no bounds');
     const beforePan = await readGraphSnapshot(page);

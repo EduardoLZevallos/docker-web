@@ -1,17 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
 use bollard::models::{ContainerSummary, PortTypeEnum};
-use bollard::query_parameters::{ListContainersOptionsBuilder, ListNetworksOptions};
+use bollard::query_parameters::{
+    EventsOptionsBuilder, ListContainersOptionsBuilder, ListNetworksOptions, ListVolumesOptions,
+};
 use bollard::{ClientVersion, Docker};
+use futures_util::StreamExt;
 use futures_util::future::join_all;
+use serde::Serialize;
 use thiserror::Error;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::{Mutex, OnceCell, broadcast};
 
 use crate::config::{Config, ConfigError, DockerEndpoint, parse_docker_endpoint};
 
 const ENGINE_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const EVENT_RECONCILE_GRACE: std::time::Duration = std::time::Duration::from_secs(6);
 
 /// Errors that can occur when interacting with the Docker daemon.
 #[derive(Debug, Error)]
@@ -32,6 +37,99 @@ pub enum DockerError {
 pub struct DockerClient {
     engines: Vec<EngineClient>,
     last_successful_refresh: Arc<Mutex<HashMap<String, time::OffsetDateTime>>>,
+    events: Arc<broadcast::Sender<TopologyEvent>>,
+}
+
+/// Sanitized Docker event used to invalidate a client topology snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct TopologyEvent {
+    pub engine_id: String,
+    pub kind: &'static str,
+    pub resource_id: Option<String>,
+    pub reconcile: bool,
+}
+
+fn sanitized_event(
+    message: bollard::models::EventMessage,
+    engine_id: &str,
+    scoped: bool,
+) -> Option<TopologyEvent> {
+    let action = message.action.as_deref()?;
+    let (kind, recognized) = match message.typ? {
+        bollard::models::EventMessageTypeEnum::CONTAINER => (
+            "container",
+            matches!(
+                action,
+                "create"
+                    | "destroy"
+                    | "start"
+                    | "die"
+                    | "stop"
+                    | "kill"
+                    | "restart"
+                    | "pause"
+                    | "unpause"
+                    | "rename"
+            ),
+        ),
+        bollard::models::EventMessageTypeEnum::NETWORK => (
+            "network",
+            matches!(
+                action,
+                "create" | "destroy" | "remove" | "connect" | "disconnect"
+            ),
+        ),
+        bollard::models::EventMessageTypeEnum::VOLUME => {
+            ("volume", matches!(action, "create" | "destroy"))
+        }
+        _ => return None,
+    };
+    let health = kind == "container" && action.starts_with("health_status:");
+    if !recognized && !health {
+        return None;
+    }
+    let resource_id = message
+        .actor
+        .and_then(|actor| actor.id)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        })
+        .map(|id| {
+            if scoped {
+                format!("{engine_id}:{id}")
+            } else {
+                id
+            }
+        });
+    Some(TopologyEvent {
+        engine_id: engine_id.to_owned(),
+        kind: if health { "health_status" } else { kind },
+        resource_id,
+        reconcile: false,
+    })
+}
+
+fn reconciliation_event(engine_id: &str) -> TopologyEvent {
+    TopologyEvent {
+        engine_id: engine_id.to_owned(),
+        kind: "reconcile",
+        resource_id: None,
+        reconcile: true,
+    }
+}
+
+async fn wait_or_stop(
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    duration: std::time::Duration,
+) -> bool {
+    tokio::select! {
+        changed = shutdown.changed() => changed.is_err() || *shutdown.borrow(),
+        _ = tokio::time::sleep(duration) => *shutdown.borrow(),
+    }
 }
 
 #[derive(Clone)]
@@ -45,12 +143,19 @@ enum EngineConnection {
 }
 
 #[derive(Clone)]
+enum EventConnection {
+    Shared,
+    Unix { path: String, timeout: u64 },
+}
+
+#[derive(Clone)]
 struct EngineClient {
     id: String,
     name: String,
     lan_address: Option<String>,
     lan_subnets: Vec<String>,
     connection: EngineConnection,
+    event_connection: EventConnection,
     named: bool,
 }
 
@@ -68,6 +173,15 @@ impl EngineClient {
                 })
                 .await
                 .cloned(),
+        }
+    }
+
+    async fn event_client(&self) -> Result<Docker, bollard::errors::Error> {
+        match &self.event_connection {
+            EventConnection::Shared => self.client().await,
+            EventConnection::Unix { path, timeout } => {
+                Docker::connect_with_socket(path, *timeout, &docker_api_version())
+            }
         }
     }
 }
@@ -109,6 +223,10 @@ impl DockerClient {
                     config.docker_timeout_seconds,
                     &version,
                 )?),
+                event_connection: EventConnection::Unix {
+                    path: config.docker_socket_path.clone(),
+                    timeout: config.docker_timeout_seconds,
+                },
                 named: false,
             }]
         } else {
@@ -116,17 +234,23 @@ impl DockerClient {
                 .docker_hosts
                 .iter()
                 .map(|host| {
-                    let connection = Self::connect_endpoint(
-                        parse_docker_endpoint(host)?,
-                        config.docker_timeout_seconds,
-                        &version,
-                    )?;
+                    let endpoint = parse_docker_endpoint(host)?;
+                    let event_connection = match &endpoint {
+                        DockerEndpoint::Unix { path } => EventConnection::Unix {
+                            path: (*path).to_owned(),
+                            timeout: config.docker_timeout_seconds,
+                        },
+                        DockerEndpoint::MutualTls { .. } => EventConnection::Shared,
+                    };
+                    let connection =
+                        Self::connect_endpoint(endpoint, config.docker_timeout_seconds, &version)?;
                     Ok(EngineClient {
                         id: host.id.clone(),
                         name: host.name.clone(),
                         lan_address: host.lan_address.clone(),
                         lan_subnets: host.lan_subnets.clone(),
                         connection,
+                        event_connection,
                         named: true,
                     })
                 })
@@ -135,7 +259,104 @@ impl DockerClient {
         Ok(DockerClient {
             engines,
             last_successful_refresh: Arc::default(),
+            events: Arc::new(broadcast::channel(32).0),
         })
+    }
+
+    /// Subscribe to sanitized topology invalidations.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<TopologyEvent> {
+        self.events.subscribe()
+    }
+
+    /// Return the first configured engine ID for generic reconciliation events.
+    pub fn default_engine_id(&self) -> &str {
+        self.engines
+            .first()
+            .map_or("local", |engine| engine.id.as_str())
+    }
+
+    /// Watch each configured Engine using its existing Bollard connection.
+    pub fn start_event_watcher_with_shutdown(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
+        let scoped = self.engines.len() > 1;
+        for engine in self.engines.clone() {
+            let events = self.events.clone();
+            let mut stop = shutdown.clone();
+            tokio::spawn(async move {
+                let mut backoff = std::time::Duration::from_secs(1);
+                let mut reconciliation_pending = true;
+                loop {
+                    if *stop.borrow() || stop.has_changed().is_err() {
+                        break;
+                    }
+                    let Ok(client) = engine.event_client().await else {
+                        if wait_or_stop(&mut stop, backoff).await {
+                            break;
+                        }
+                        backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+                        continue;
+                    };
+                    let mut filters = HashMap::new();
+                    filters.insert("type", vec!["container", "network", "volume"]);
+                    let mut stream =
+                        client.events(Some(EventsOptionsBuilder::new().filters(&filters).build()));
+                    let mut pending = HashMap::new();
+                    let connected = tokio::time::Instant::now();
+                    let quiet_reconciliation = tokio::time::sleep(EVENT_RECONCILE_GRACE);
+                    tokio::pin!(quiet_reconciliation);
+                    let mut stream_established = false;
+                    let mut flush_at: Option<tokio::time::Instant> = None;
+                    loop {
+                        tokio::select! {
+                            changed = stop.changed() => if changed.is_err() || *stop.borrow() { return; },
+                            _ = &mut quiet_reconciliation, if !stream_established => {
+                                stream_established = true;
+                                if reconciliation_pending {
+                                    let _ = events.send(reconciliation_event(&engine.id));
+                                    reconciliation_pending = false;
+                                }
+                            },
+                            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(|| tokio::time::Instant::now() + std::time::Duration::from_secs(86400))), if flush_at.is_some() => {
+                                for (_, event) in pending.drain() { let _ = events.send(event); }
+                                flush_at = None;
+                            },
+                            message = stream.next() => match message {
+                                Some(Ok(message)) => {
+                                    if !stream_established {
+                                        stream_established = true;
+                                        if reconciliation_pending {
+                                            let _ = events.send(reconciliation_event(&engine.id));
+                                            reconciliation_pending = false;
+                                        }
+                                    }
+                                    if let Some(event) = sanitized_event(message, &engine.id, scoped) {
+                                        let key = (event.kind, event.resource_id.clone());
+                                        if pending.len() < 32 || pending.contains_key(&key) { pending.insert(key, event); }
+                                        else { pending.clear(); pending.insert(("reconcile", None), reconciliation_event(&engine.id)); }
+                                        flush_at.get_or_insert_with(|| tokio::time::Instant::now() + std::time::Duration::from_millis(200));
+                                    }
+                                },
+                                Some(Err(error)) => {
+                                    if stream_established { reconciliation_pending = true; }
+                                    log::warn!("Docker events unavailable for Engine {}: {error}", engine.id);
+                                    break;
+                                },
+                                None => {
+                                    if stream_established { reconciliation_pending = true; }
+                                    break;
+                                },
+                            }
+                        }
+                    }
+                    if connected.elapsed() >= std::time::Duration::from_secs(10) {
+                        backoff = std::time::Duration::from_secs(1);
+                    }
+                    if wait_or_stop(&mut stop, backoff).await {
+                        break;
+                    }
+                    backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+                }
+            });
+        }
     }
 
     fn connect_endpoint(
@@ -316,6 +537,73 @@ impl DockerClient {
         }
     }
 
+    /// List named volumes on every configured engine without affecting its
+    /// container and network availability status.
+    pub async fn list_volumes(&self) -> (Vec<VolumeInfo>, bool) {
+        let scope_ids = self.engines.len() > 1;
+        let results = join_all(self.engines.iter().map(|engine| async move {
+            let result = match engine.client().await {
+                Ok(client) => Self::data_read(
+                    engine,
+                    &client,
+                    client.list_volumes(None::<ListVolumesOptions>),
+                )
+                .await
+                .map(|response| {
+                    let degraded = response.volumes.is_none()
+                        || response
+                            .warnings
+                            .as_ref()
+                            .is_some_and(|warnings| !warnings.is_empty());
+                    let mut seen = HashSet::new();
+                    let volumes = response
+                        .volumes
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|volume| !volume.labels.contains_key("com.docker.volume.anonymous"))
+                        .filter(|volume| {
+                            !volume.name.trim().is_empty() && seen.insert(volume.name.clone())
+                        })
+                        .map(|volume| VolumeInfo {
+                            host_id: Some(engine.id.clone()),
+                            id: if scope_ids {
+                                format!("{}:{}", engine.id, volume.name)
+                            } else {
+                                volume.name.clone()
+                            },
+                            name: volume.name,
+                            driver: volume.driver,
+                            scope: volume.scope.map(|scope| scope.to_string()),
+                        })
+                        .collect::<Vec<_>>();
+                    (volumes, degraded)
+                }),
+                Err(error) => Err(error.into()),
+            };
+            (engine, result)
+        }))
+        .await;
+
+        let mut volumes = Vec::new();
+        let mut degraded = false;
+        for (engine, result) in results {
+            match result {
+                Ok((engine_volumes, warned)) => {
+                    degraded |= warned;
+                    volumes.extend(engine_volumes);
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Named volume inventory unavailable for Docker Engine {}: {error}",
+                        engine.id
+                    );
+                    degraded = true;
+                }
+            }
+        }
+        (volumes, degraded)
+    }
+
     async fn fetch_containers_with_client(
         engine: &EngineClient,
         client: &Docker,
@@ -473,6 +761,21 @@ impl DockerClient {
                     })
                     .collect()
             },
+            mounts: c
+                .mounts
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|mount| {
+                    let kind = mount.typ.map(|kind| kind.to_string())?;
+                    let destination = normalize_optional_string(mount.destination)?;
+                    Some(MountInfo {
+                        kind,
+                        name: normalize_optional_string(mount.name),
+                        destination,
+                        read_only: mount.rw.map(|rw| !rw),
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -634,6 +937,27 @@ pub struct ContainerInfo {
     pub ports: Vec<PortInfo>,
     /// Map of network name to attachment details.
     pub networks: HashMap<String, ContainerNetworkInfo>,
+    /// Mount metadata with private host source paths omitted.
+    pub mounts: Vec<MountInfo>,
+}
+
+/// Safe mount metadata returned by Docker's container list endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MountInfo {
+    pub kind: String,
+    pub name: Option<String>,
+    pub destination: String,
+    pub read_only: Option<bool>,
+}
+
+/// Named volume metadata from Docker's volume list endpoint.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct VolumeInfo {
+    pub host_id: Option<String>,
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    pub scope: Option<String>,
 }
 
 impl ContainerInfo {

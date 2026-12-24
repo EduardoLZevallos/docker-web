@@ -23,6 +23,62 @@ export async function signOut(): Promise<void> {
   if (!response.ok) throw new ApiError(`Sign out failed with HTTP ${response.status}.`, response.status);
 }
 
+/** Own the single topology invalidation stream and recover terminal EventSource failures. */
+export function openTopologyEventStream(onInvalidate: () => void): () => void {
+  let source: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let invalidationTimer: number | null = null;
+  let attempts = 0;
+  let closed = false;
+  const connect = () => {
+    if (closed) return;
+    source = new EventSource('/api/topology/events', { withCredentials: true });
+    source.onopen = () => { attempts = 0; };
+    source.addEventListener('invalidate', () => {
+      if (closed || invalidationTimer !== null) return;
+      invalidationTimer = window.setTimeout(() => {
+        invalidationTimer = null;
+        if (!closed) onInvalidate();
+      }, 75);
+    });
+    source.onerror = () => {
+      if (closed || source?.readyState !== EventSource.CLOSED || retryTimer !== null) return;
+      source.close();
+      source = null;
+      const delay = Math.min(1000 * 2 ** attempts, 15_000);
+      const scheduleReconnect = () => {
+        if (closed || retryTimer !== null) return;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          attempts = Math.min(attempts + 1, 4);
+          connect();
+        }, delay);
+      };
+      void fetchAuthStatus().then((status) => {
+        if (closed) return;
+        if (status.enabled && !status.authenticated) {
+          window.dispatchEvent(new Event('docker-web-auth-required'));
+          return;
+        }
+        scheduleReconnect();
+      }).catch(() => {
+        attempts = Math.min(attempts + 1, 4);
+        scheduleReconnect();
+      });
+    };
+  };
+  connect();
+  return () => {
+    closed = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    if (invalidationTimer !== null) window.clearTimeout(invalidationTimer);
+    retryTimer = null;
+    invalidationTimer = null;
+    source?.close();
+    source = null;
+  };
+}
+
 export class ApiError extends Error {
   readonly status?: number;
 

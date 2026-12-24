@@ -219,7 +219,7 @@ export async function clickGraphBackground(page: Page): Promise<void> {
 
 export function listButton(
   page: Page,
-  kind: 'container' | 'network',
+  kind: 'container' | 'network' | 'volume',
   rawId: string,
 ): Locator {
   return page.locator(`[data-testid="node-select-${kind}-${rawId}"]`);

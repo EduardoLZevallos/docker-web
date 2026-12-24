@@ -11,6 +11,7 @@ The application exposes these read-only endpoints.
 - `GET /api/containers`
 - `GET /api/networks`
 - `GET /api/topology`
+- `GET /api/topology/events` (authenticated when password protection is enabled)
 - `GET /api/config`
 - `GET /api/health`
 
@@ -20,16 +21,18 @@ and `/api/topology.networks`.
 
 ## Docker data source and packaging boundary
 
-Discovery is list-only. No container or network inspect requests are needed for
+Discovery is list-only. No container, network, or volume inspect requests are needed for
 the topology payload.
 
 | Backend method | Docker API path | Used for |
 | --- | --- | --- |
 | `DockerClient::list_containers()` | `GET /containers/json?all=true&size=false` | all containers, including inactive ones |
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
+| `DockerClient::list_volumes()` | `GET /volumes` | named volume metadata only |
+| Docker event watcher | `GET /events?filters=...` | bounded invalidation hints only |
 
-The production topology path calls the all-state container list and the network
-list concurrently. It does not call `/containers/{id}/json`,
+The production topology path calls the all-state container, network, and volume
+list endpoints concurrently. It does not call `/containers/{id}/json`,
 `/networks/{id}`, stats, logs, or events. Packaging therefore only needs
 read-only access to the Docker socket/API and the application HTTP port.
 
@@ -52,10 +55,40 @@ Network data comes from the network list response:
 not populate network-side membership. Topology edges are derived from the
 container-side attachments instead.
 
+Events never supply inventory data; each event causes the UI to request an
+authoritative snapshot.
+
+## Event invalidation and refresh timing
+
+The watcher accepts only container, network, and volume events. It forwards lifecycle
+and attachment changes, container renames, network and volume removal, and
+`health_status` changes. Health invalidations include only a bounded Docker
+resource ID; actor attributes and other raw event payload are discarded. Events
+use the configured engine ID, and resource IDs are host-scoped when multiple
+engines are configured. A fixed 200 ms debounce window batches up to 32 distinct
+invalidations, then requests a topology snapshot. Overflow emits an engine-wide
+reconciliation invalidation. Each browser stream gets an immediate
+reconciliation event and reconciles again after every stream reconnect. Docker
+event streams use the configured Bollard connection and retry after stream
+failures with exponential backoff capped at 30 seconds. Since Bollard exposes the
+event body but not response headers, the client timeout bounds response-header
+connection attempts; a quiet stream triggers reconciliation after a six-second
+grace, and a failed established stream reconciles after reconnect. Browser EventSource uses native network retry and bounded retries for
+terminal HTTP failures. The one-second authenticated heartbeat closes revoked or
+expired sessions.
+
+Periodic polling remains enabled using `discovery_interval` from `/api/config`
+(default 30 seconds, configured in `config/config.yaml`) and manual refresh is
+available. The 200 ms debounce, one-second auth check, and five-second
+handshake deadline are nominal local bounds. Snapshot completion also depends
+on Docker availability and the runtime-config/topology HTTP request deadlines;
+the polling cadence is not a hard end-to-end freshness guarantee during an
+outage.
+
 ## Docker socket proxy
 
 The deployment proxy permits only `GET` requests to the versioned and
-unversioned ping, container-list, and network-list paths. Ping and network-list
+unversioned ping, container-list, network-list, and exact filtered event paths. Ping and network-list
 requests accept no query parameters. Container-list requests accept no query or
 exactly `all=true&size=false` or `all=false&size=false`. Unknown paths return
 403, other methods return 405, and invalid query parameters return 400. A shared
@@ -346,3 +379,12 @@ New fields are additive: `container.state`, optional `container.network_mode`, `
 attachment `network_id`, `ipv4_address`, `ipv6_address`, and
 `network.ipam_configs`, and edge `kind`. Consumers that ignore unknown fields
 continue to work.
+
+
+## Named volumes and mounts
+
+`GET /api/topology` also returns `volumes`, `volume_inventory_degraded`, and typed `mount` edges. The backend uses only `GET /containers/json?all=true&size=false` and `GET /volumes`; it does not inspect containers or volumes. A volume node is emitted only when the volume list confirms its ID. Docker positively marked anonymous volumes are omitted from the named-volume collection. Mount edges connect a container ID to a volume ID and include `destination` and nullable `read_only`; multiple mount destinations produce separate edges. Bind, tmpfs, and other mounts remain in `container.mounts` for details and never become volume nodes. Host source paths, volume mountpoints, labels, and driver options are omitted.
+
+Container-list mount data is retained for stopped containers as saved configuration. The UI calls a mount current only when the Docker state is running or paused; restarting and other states are presented as configured because list-only data does not prove activity. Docker list responses may not include legacy tmpfs configuration on all Engine versions. Missing or warning-bearing volume inventory sets `volume_inventory_degraded`; the network and container inventory remains available and incomplete mount edges are omitted.
+
+When filters are clear, unmounted named volumes remain visible. With filters active, attached volumes follow the visibility of their containers; unmounted volumes appear only for a text search matching the volume name, and are excluded by network, project, published-port, and profile filters. Mount edges are retained only when both typed endpoints are visible. They are independent of network membership edges. The inventory table remains scoped to containers and networks.
