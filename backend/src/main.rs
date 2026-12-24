@@ -69,7 +69,7 @@ async fn main() -> std::io::Result<()> {
     info!("Docker client initialized successfully");
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     docker_client.start_event_watcher_with_shutdown(shutdown_rx.clone());
-    let alert_store = AlertStore::default();
+    let alert_store = AlertStore::for_engine(docker_client.default_engine_id().to_owned());
     alerts::start_reconciler(
         docker_client.clone(),
         alert_store.clone(),
@@ -107,7 +107,10 @@ async fn main() -> std::io::Result<()> {
                     .route("/auth/status", web::get().to(auth::status))
                     .service(
                         web::resource("/auth/login")
-                            .app_data(web::JsonConfig::default().limit(1024))
+                            .app_data(
+                                web::JsonConfig::default()
+                                    .limit(docker_web::config::LOGIN_REQUEST_MAX_BYTES),
+                            )
                             .route(web::post().to(auth::login)),
                     )
                     .route("/auth/logout", web::post().to(auth::logout))

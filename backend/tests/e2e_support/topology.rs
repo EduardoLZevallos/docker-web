@@ -800,7 +800,7 @@ async fn given_port_variants_when_containers_read_then_metadata_matches_docker()
             );
             let deadline = Instant::now() + Duration::from_secs(20);
             let body = loop {
-                let (status, body) = h.get("/api/containers").await;
+                let (status, body) = fixtures::get_primary(h, "/api/containers").await;
                 assert_eq!(status, reqwest::StatusCode::OK);
                 let got: BTreeSet<_> = body
                     .as_array()

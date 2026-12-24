@@ -56,6 +56,7 @@ struct State {
     engine_known: bool,
     inventory_known: bool,
     baseline_health_pending: HashSet<String>,
+    engine_id: String,
 }
 
 /// Shared state owned by the one background reconciler and read by API handlers.
@@ -63,9 +64,23 @@ struct State {
 pub struct AlertStore(Arc<Mutex<State>>);
 
 impl AlertStore {
+    /// Create an alert store scoped to the configured default Engine.
+    pub fn for_engine(engine_id: String) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            engine_id,
+            ..State::default()
+        })))
+    }
+
     /// Apply one serialized observation. Missing inventory preserves active state as stale.
-    pub async fn reconcile(&self, ping_ok: bool, containers: Option<&[ContainerInfo]>) {
+    pub async fn reconcile(
+        &self,
+        engine_id: &str,
+        ping_ok: bool,
+        containers: Option<&[ContainerInfo]>,
+    ) {
         let mut state = self.0.lock().await;
+        state.engine_id = engine_id.to_owned();
         let timestamp = now();
         if !ping_ok || containers.is_none() {
             state.stale = true;
@@ -77,15 +92,16 @@ impl AlertStore {
                 state.engine_known = true;
                 activate(
                     &mut state,
-                    "default:engine:offline".into(),
+                    format!("{engine_id}:engine:offline"),
+                    engine_id,
                     "engine_unavailable",
                     "engine",
-                    "default",
+                    engine_id,
                     "Docker Engine",
                     &timestamp,
                     baseline,
                 );
-                if let Some(alert) = state.active.get_mut("default:engine:offline") {
+                if let Some(alert) = state.active.get_mut(&format!("{engine_id}:engine:offline")) {
                     // A failed ping is current evidence for the engine alert even while
                     // container-level inventory remains stale.
                     alert.stale = false;
@@ -101,7 +117,7 @@ impl AlertStore {
         state.observed_at = Some(timestamp.clone());
         resolve(
             &mut state,
-            "default:engine:offline",
+            &format!("{engine_id}:engine:offline"),
             &timestamp,
             "recovered",
         );
@@ -114,13 +130,14 @@ impl AlertStore {
             match container.health {
                 Some(ContainerHealth::Unhealthy) => {
                     let was_in_baseline = state.baseline_health_pending.remove(&container.id);
-                    let key = format!("default:{}:unhealthy", container.id);
+                    let key = format!("{engine_id}:{}:unhealthy", container.id);
                     if let Some(alert) = state.active.get_mut(&key) {
                         alert.stale = false;
                     }
                     activate(
                         &mut state,
                         key,
+                        engine_id,
                         "container_unhealthy",
                         "container",
                         &container.id,
@@ -133,13 +150,13 @@ impl AlertStore {
                     state.baseline_health_pending.remove(&container.id);
                     if let Some(alert) = state
                         .active
-                        .get_mut(&format!("default:{}:unhealthy", container.id))
+                        .get_mut(&format!("{engine_id}:{}:unhealthy", container.id))
                     {
                         alert.stale = false;
                     }
                     resolve(
                         &mut state,
-                        &format!("default:{}:unhealthy", container.id),
+                        &format!("{engine_id}:{}:unhealthy", container.id),
                         &timestamp,
                         "recovered",
                     );
@@ -152,10 +169,10 @@ impl AlertStore {
                     | ContainerHealth::Stopped,
                 ) => {
                     state.baseline_health_pending.remove(&container.id);
-                    mark_stale(&mut state, &container.id);
+                    mark_stale(&mut state, engine_id, &container.id);
                 }
                 Some(ContainerHealth::Unknown) | None => {
-                    mark_stale(&mut state, &container.id);
+                    mark_stale(&mut state, engine_id, &container.id);
                 }
             }
         }
@@ -174,7 +191,7 @@ impl AlertStore {
             state.baseline_health_pending.remove(&id);
             resolve(
                 &mut state,
-                &format!("default:{id}:unhealthy"),
+                &format!("{engine_id}:{id}:unhealthy"),
                 &timestamp,
                 "resource_removed",
             );
@@ -197,7 +214,7 @@ impl AlertStore {
         alerts.sort_by(|left, right| right.sequence.cmp(&left.sequence));
         AlertsResponse {
             alerts,
-            engine_id: "default".into(),
+            engine_id: state.engine_id.clone(),
             stale: state.stale || state.observed_at.is_none(),
             observed_at: state.observed_at.clone(),
         }
@@ -213,6 +230,7 @@ pub fn start_reconciler(
     tokio::spawn(async move {
         let mut shutdown = shutdown;
         let mut events = client.subscribe_events();
+        let engine_id = client.default_engine_id().to_owned();
         let mut events_open = true;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -222,7 +240,7 @@ pub fn start_reconciler(
                 _ = interval.tick() => {},
                 event = events.recv(), if events_open => {
                     match event {
-                        Ok(event) if event.reconcile || event.kind == "health_status" || event.kind == "container" => {
+                        Ok(event) if event.engine_id == engine_id && (event.reconcile || event.kind == "health_status" || event.kind == "container") => {
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             for _ in 0..32 {
                                 if events.try_recv().is_err() { break; }
@@ -238,16 +256,16 @@ pub fn start_reconciler(
                     }
                 }
             }
-            let ping_ok = client.ping().await.is_ok();
-            if !ping_ok {
-                client.clear_health_cache().await;
-            }
+            let engine_id = client.default_engine_id().to_owned();
+            let ping_ok = client.default_engine_ping().await.is_ok();
             let observation = if ping_ok {
-                client.list_containers().await.ok()
+                client.default_engine_containers().await.ok()
             } else {
                 None
             };
-            store.reconcile(ping_ok, observation.as_deref()).await;
+            store
+                .reconcile(&engine_id, ping_ok, observation.as_deref())
+                .await;
         }
     });
 }
@@ -256,6 +274,7 @@ pub fn start_reconciler(
 fn activate(
     state: &mut State,
     key: String,
+    engine_id: &str,
     condition: &str,
     kind: &str,
     resource_id: &str,
@@ -279,7 +298,7 @@ fn activate(
     let alert = Alert {
         id: format!("alert-{sequence}"),
         sequence,
-        engine_id: "default".into(),
+        engine_id: engine_id.to_owned(),
         condition: condition.to_owned(),
         resource_kind: kind.to_owned(),
         resource_id: resource_id.to_owned(),
@@ -306,10 +325,10 @@ fn resolve(state: &mut State, key: &str, timestamp: &str, reason: &str) {
     }
 }
 
-fn mark_stale(state: &mut State, container_id: &str) {
+fn mark_stale(state: &mut State, engine_id: &str, container_id: &str) {
     if let Some(alert) = state
         .active
-        .get_mut(&format!("default:{container_id}:unhealthy"))
+        .get_mut(&format!("{engine_id}:{container_id}:unhealthy"))
     {
         alert.stale = true;
     }
