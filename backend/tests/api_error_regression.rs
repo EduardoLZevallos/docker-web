@@ -167,8 +167,8 @@ async fn topology_inspect_failures_preserve_inventory_and_respect_first_collecti
 }
 
 #[actix_web::test]
-async fn container_metrics_exact_request_times_out_without_stalling_topology() {
-    // GIVEN a Unix fixture that serves inventory and one sample, then holds the next stats response
+async fn container_metrics_ahead_engine_clock_preserves_cached_sample_on_timeout() {
+    // GIVEN a Unix fixture whose clock is ahead and which holds its next stats response
     let socket_dir = tempfile::tempdir().expect("create temporary socket directory");
     let socket_path = socket_dir.path().join("docker.sock");
     let listener = UnixListener::bind(&socket_path).expect("bind temporary socket");
@@ -207,8 +207,8 @@ async fn container_metrics_exact_request_times_out_without_stalling_topology() {
                             let format = time::format_description::well_known::Rfc3339;
                             let sample = serde_json::json!({
                                 "id": fixture_ids[0],
-                                "read": now.format(&format).expect("format sample time"),
-                                "preread": (now - time::Duration::seconds(1)).format(&format).expect("format previous sample time"),
+                                "read": (now + time::Duration::seconds(30)).format(&format).expect("format sample time"),
+                                "preread": now.format(&format).expect("format previous sample time"),
                                 "cpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 1000, "online_cpus": 2},
                                 "precpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 900},
                                 "memory_stats": {"usage": 400, "limit": 1000, "stats": {"inactive_file": 100}},
@@ -247,6 +247,10 @@ async fn container_metrics_exact_request_times_out_without_stalling_topology() {
     let request = || test::TestRequest::get().uri(&sample_path).to_request();
     let initial: serde_json::Value = test::call_and_read_body_json(&app, request()).await;
     assert_eq!(initial["status"], "available");
+    assert_eq!(
+        initial["age_ms"], 0,
+        "future daemon timestamps do not reject a fresh sample"
+    );
     assert_eq!(initial["cpu_percent"].as_f64(), Some(0.0));
     assert_eq!(initial["memory_used_bytes"], 300);
 
