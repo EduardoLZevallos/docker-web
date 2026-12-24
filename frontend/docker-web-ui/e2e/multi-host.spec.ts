@@ -74,8 +74,8 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
     .locator('xpath=ancestor::tr');
   await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
   await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
-  await expect(alphaContainerRow.getByRole('cell').nth(2)).toHaveText('same-project · Alpha');
-  await expect(betaContainerRow.getByRole('cell').nth(2)).toHaveText('same-project · Beta');
+  await expect(alphaContainerRow.getByRole('cell', { name: 'same-project · Alpha', exact: true })).toBeVisible();
+  await expect(betaContainerRow.getByRole('cell', { name: 'same-project · Beta', exact: true })).toBeVisible();
   await expect(alphaNetworkRow.getByRole('cell').first()).toHaveText('Alpha');
   await expect(betaNetworkRow.getByRole('cell').first()).toHaveText('Beta');
   await containerTable.getByRole('button', { name: 'Select container same-name on Alpha' }).click();
