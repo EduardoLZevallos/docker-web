@@ -529,6 +529,111 @@ async fn alerts_private_engine_outage_is_resolved_after_ping_recovers() {
 }
 
 #[tokio::test]
+async fn alerts_default_engine_offline_keeps_its_container_alert_stale_when_another_engine_is_reachable()
+ {
+    // GIVEN an unhealthy container alert on default engine alpha and a reachable beta engine
+    E2eHarness::run_with_overrides(HarnessOverrides::new().with_engine_count(2), |h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let healthcheck = bollard::models::HealthConfig {
+                test: Some(vec!["CMD-SHELL".into(), "exit 1".into()]),
+                interval: Some(1_000_000_000),
+                timeout: Some(1_000_000_000),
+                retries: Some(2),
+                ..Default::default()
+            };
+            let container = fixtures::create_container(
+                h,
+                &h.unique_name("alerts-alpha-unhealthy"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                Some(healthcheck),
+                "alerts",
+            )
+            .await;
+            fixtures::start_container(h, &container.id).await;
+            wait_container_health(h, &container.id, "unhealthy", Duration::from_secs(20)).await;
+
+            let read_alerts = || async {
+                let response = h
+                    .http
+                    .get(format!("{}/api/alerts", h.base_url))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                response.json::<Value>().await.unwrap()
+            };
+            let scoped_id = format!("alpha:{}", container.id);
+            let alert_id = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    if let Some(alert) = snapshot["alerts"].as_array().and_then(|alerts| {
+                        alerts.iter().find(|alert| {
+                            alert["resource_id"] == scoped_id && alert["status"] == "active"
+                        })
+                    }) {
+                        break alert["id"].clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("default-engine reconciler should observe unhealthy container");
+
+            // WHEN alpha goes offline while beta remains reachable
+            h.stop_dind().await;
+            assert!(h.second_docker.as_ref().unwrap().ping().await.is_ok());
+            let outage = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    let alerts = snapshot["alerts"].as_array().unwrap();
+                    if alerts.iter().any(|alert| {
+                        alert["id"] == alert_id
+                            && alert["status"] == "active"
+                            && alert["stale"] == true
+                    }) && alerts.iter().any(|alert| {
+                        alert["engine_id"] == "alpha"
+                            && alert["condition"] == "engine_unavailable"
+                            && alert["status"] == "active"
+                    }) {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("alpha outage should preserve its alert as stale and report alpha unavailable");
+
+            // THEN the alert is not resolved from beta's unrelated inventory
+            assert_eq!(outage["engine_id"], "alpha");
+            assert!(outage["alerts"].as_array().unwrap().iter().any(|alert| {
+                alert["id"] == alert_id
+                    && alert["status"] == "active"
+                    && alert["resolution"].is_null()
+                    && alert["stale"] == true
+            }));
+            let sequence: Vec<u64> = outage["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|alert| {
+                    alert["id"]
+                        .as_str()
+                        .and_then(|id| id.strip_prefix("alert-"))
+                        .and_then(|id| id.parse().ok())
+                        .unwrap()
+                })
+                .collect();
+            assert!(sequence.windows(2).all(|pair| pair[0] > pair[1]));
+            h.start_dind().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn alerts_unhealthy_container_is_resolved_when_authoritative_inventory_omits_it() {
     // GIVEN an isolated engine reporting one unhealthy container
     E2eHarness::run(|h| {
