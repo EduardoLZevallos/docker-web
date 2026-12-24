@@ -44,7 +44,6 @@ const METRICS_BODY_LIMIT: usize = 1024 * 1024;
 #[derive(Default)]
 struct MetricsCache {
     entries: HashMap<String, (ContainerMetrics, Instant)>,
-    last_samples: HashMap<String, (String, Instant)>,
     revisions: HashMap<String, u64>,
     epoch: u64,
 }
@@ -515,7 +514,6 @@ impl DockerClient {
                 cache.revisions.clear();
                 cache.epoch = cache.epoch.wrapping_add(1);
                 cache.entries.clear();
-                cache.last_samples.clear();
             }
             let revision = *cache.revisions.entry(id.to_string()).or_default();
             (revision, cache.epoch)
@@ -574,7 +572,13 @@ impl DockerClient {
                 stats
             };
             let metrics = metrics_from_stats(id, stats);
-            if metrics.sampled_at.is_none() {
+            if metrics.sampled_at.is_none()
+                || (metrics.cpu_percent.is_none()
+                    && metrics.memory_used_bytes.is_none()
+                    && metrics.memory_limit_bytes.is_none()
+                    && metrics.network_rx_bytes.is_none()
+                    && metrics.network_tx_bytes.is_none())
+            {
                 return Some(Err("unavailable".to_string()));
             }
             Some(Ok(metrics))
@@ -589,14 +593,13 @@ impl DockerClient {
                     return unavailable_metrics(id, "unavailable");
                 }
                 if let Some((sampled_at, received)) = cache
-                    .last_samples
+                    .entries
                     .get(id)
-                    .map(|(sampled_at, received)| (sampled_at.clone(), *received))
-                    && sampled_at == metrics.sampled_at.as_deref().unwrap_or_default()
+                    .map(|(previous, received)| (previous.sampled_at.clone(), *received))
+                    && sampled_at == metrics.sampled_at
                 {
                     let age_ms = received.elapsed().as_millis();
                     if age_ms > METRICS_STALE_TTL.as_millis() {
-                        cache.entries.remove(id);
                         return unavailable_metrics(id, "unavailable");
                     }
                     let mut stale = metrics;
@@ -607,9 +610,6 @@ impl DockerClient {
                         .insert(id.to_string(), (stale.clone(), received));
                     return stale;
                 }
-                cache
-                    .entries
-                    .retain(|_, (_, received)| received.elapsed() <= METRICS_STALE_TTL);
                 if cache.entries.len() >= 128
                     && !cache.entries.contains_key(id)
                     && let Some(oldest) = cache
@@ -621,19 +621,6 @@ impl DockerClient {
                     cache.entries.remove(&oldest);
                 }
                 let received = Instant::now();
-                cache.last_samples.insert(
-                    id.to_string(),
-                    (metrics.sampled_at.clone().unwrap_or_default(), received),
-                );
-                if cache.last_samples.len() > 128
-                    && let Some(oldest) = cache
-                        .last_samples
-                        .iter()
-                        .min_by_key(|(_, (_, received))| *received)
-                        .map(|(key, _)| key.clone())
-                {
-                    cache.last_samples.remove(&oldest);
-                }
                 cache
                     .entries
                     .insert(id.to_string(), (metrics.clone(), received));
@@ -642,7 +629,6 @@ impl DockerClient {
             Ok(Some(Err(state))) => {
                 let mut cache = self.metrics_cache.lock().await;
                 cache.entries.remove(id);
-                cache.last_samples.remove(id);
                 unavailable_metrics(
                     id,
                     if state == "stopped" {
@@ -657,7 +643,7 @@ impl DockerClient {
     }
 
     async fn stale_or_unavailable(&self, id: &str) -> ContainerMetrics {
-        let mut cache = self.metrics_cache.lock().await;
+        let cache = self.metrics_cache.lock().await;
         match cache.entries.get(id) {
             Some((sample, received))
                 if sample
@@ -673,10 +659,7 @@ impl DockerClient {
                     .map(|age| age.saturating_add(received.elapsed().as_millis()));
                 stale
             }
-            _ => {
-                cache.entries.remove(id);
-                unavailable_metrics(id, "unavailable")
-            }
+            _ => unavailable_metrics(id, "unavailable"),
         }
     }
 
@@ -726,7 +709,6 @@ impl DockerClient {
                     cache.epoch = cache.epoch.wrapping_add(1);
                     cache.revisions.clear();
                     cache.entries.clear();
-                    cache.last_samples.clear();
                 }
                 {
                     let mut cache = health_cache.lock().await;
@@ -776,11 +758,9 @@ impl DockerClient {
                                                         cache.revisions.clear();
                                                         cache.epoch = cache.epoch.wrapping_add(1);
                                                         cache.entries.clear();
-                                                        cache.last_samples.clear();
                                                     }
                                                     *cache.revisions.entry(id.to_string()).or_default() += 1;
                                                     cache.entries.remove(id);
-                                                    cache.last_samples.remove(id);
                                                 }
                                             }
                                             if pending.len() < 32 || pending.contains_key(&(event.kind, event.resource_id.clone())) {
