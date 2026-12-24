@@ -263,6 +263,34 @@ async fn topology_inspect_failures_preserve_inventory_and_respect_collection_bud
         assert!(!body.to_string().contains("private-inspect-secret"));
     }
     assert_eq!(inspect_requests.load(Ordering::Relaxed), 2);
+
+    // WHEN the next collection interval begins
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let response = test::call_service(
+        &app,
+        test::TestRequest::get().uri("/api/topology").to_request(),
+    )
+    .await;
+
+    // THEN the third container is inspected without exceeding the per-interval budget
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(body["containers"].as_array().map(Vec::len), Some(3));
+    assert_eq!(body["health_inventory_degraded"], true);
+    for id in &ids[..2] {
+        let row = body["containers"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["id"] == id.as_str()))
+            .expect("container remains in topology");
+        assert_eq!(row["health"], "unknown");
+    }
+    let third = body["containers"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["id"] == ids[2].as_str()))
+        .expect("third container remains in topology");
+    assert_eq!(third["health"], "healthy");
+    assert!(!body.to_string().contains("private-inspect-secret"));
+    assert_eq!(inspect_requests.load(Ordering::Relaxed), 3);
     drop(server);
 }
 
@@ -298,10 +326,17 @@ fn serve_health_fixture(stream: &mut UnixStream, ids: &[String], inspect_request
         .any(|id| path.contains(&format!("/containers/{id}/json")))
     {
         inspect_requests.fetch_add(1, Ordering::Relaxed);
-        (
-            "500 Internal Server Error",
-            r#"{"message":"private-inspect-secret"}"#.into(),
-        )
+        if path.contains(&format!("/containers/{}/json", ids[2])) {
+            (
+                "200 OK",
+                r#"{"Config":{"Healthcheck":{"Test":["CMD-SHELL","true"]}},"State":{"Status":"running","Health":{"Status":"healthy"}}}"#.into(),
+            )
+        } else {
+            (
+                "500 Internal Server Error",
+                r#"{"message":"private-inspect-secret"}"#.into(),
+            )
+        }
     } else {
         ("404 Not Found", "{}".into())
     };
