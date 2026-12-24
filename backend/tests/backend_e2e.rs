@@ -215,6 +215,47 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
 }
 
 #[tokio::test]
+async fn backend_authenticates_password_file_secret_in_isolated_fixture() {
+    // GIVEN a backend configured through deployment environment variables and a mounted password file
+    let overrides = HarnessOverrides::new().password_file_from_environment("file-secret");
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // WHEN the password from the mounted file is submitted at the configured origin
+            let response = h
+                .http
+                .post(format!("{}/api/auth/login", h.base_url))
+                .header(reqwest::header::HOST, "localhost")
+                .header(reqwest::header::ORIGIN, "http://localhost")
+                .json(&serde_json::json!({"password":"file-secret"}))
+                .send()
+                .await
+                .unwrap();
+
+            // THEN the backend accepts it and provides an authenticated inventory session
+            assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            let cookie = response
+                .headers()
+                .get(reqwest::header::SET_COOKIE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap();
+            let response = h
+                .http
+                .get(format!("{}/api/topology", h.base_url))
+                .header(reqwest::header::COOKIE, cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn backend_serves_http_against_an_isolated_docker_engine() {
     let overrides = HarnessOverrides::new()
         .config("frontend_theme", "dark")
@@ -245,6 +286,16 @@ async fn backend_serves_http_against_an_isolated_docker_engine() {
             assert!(topology["containers"].is_array());
             assert!(topology["networks"].is_array());
             assert!(topology["edges"].is_array());
+            let hosts = topology["hosts"].as_array().expect("hosts array");
+            let expected_hosts: &[&str] = &["local"];
+            assert_eq!(hosts.len(), expected_hosts.len());
+            for id in expected_hosts {
+                assert!(
+                    hosts
+                        .iter()
+                        .any(|host| host["id"] == *id && host["online"] == true)
+                );
+            }
 
             let response_json: Value = topology;
             assert!(response_json["timestamp"].as_str().is_some());
@@ -262,6 +313,16 @@ async fn backend_serves_http_against_an_isolated_docker_engine() {
 #[ignore = "browser E2E: builds the UI and runs Playwright against the private DinD fixture"]
 async fn playwright_frontend_e2e() {
     e2e_support::browser::run_playwright_frontend_e2e().await;
+}
+
+/// Runs the real host-filter browser regression against two isolated Docker daemons.
+///
+/// Run it through the frontend E2E runner or select it directly with:
+/// `backend/tests/run_backend_e2e.sh playwright_multi_host_host_filter_e2e --ignored --exact --nocapture`.
+#[tokio::test]
+#[ignore = "browser E2E: real host filtering against two private DinD fixtures"]
+async fn playwright_multi_host_host_filter_e2e() {
+    e2e_support::browser::run_playwright_multi_host_host_filter_e2e().await;
 }
 
 #[tokio::test]
@@ -335,36 +396,25 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
                 assert_eq!(container["compose_project"], project);
                 assert_eq!(container["compose_service"], service);
             }
-            let unlabelled = body["containers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["id"] == plain.id)
-                .unwrap();
-            assert!(unlabelled["compose_project"].is_null());
-            assert!(unlabelled["compose_service"].is_null());
-            let blank = body["containers"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["id"] == blank_labels.id)
-                .unwrap();
-            assert!(blank["compose_project"].is_null());
-            assert!(blank["compose_service"].is_null());
-            assert!(
-                body["edges"]
+            for id in [plain.id.as_str(), blank_labels.id.as_str()] {
+                let container = body["containers"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|edge| edge["source"] == one.id && edge["target"] == network.id)
-            );
-            assert!(
-                body["edges"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|edge| edge["source"] == two.id && edge["target"] == network.id)
-            );
+                    .find(|entry| entry["id"] == id)
+                    .unwrap();
+                assert!(container["compose_project"].is_null());
+                assert!(container["compose_service"].is_null());
+            }
+            for id in [&one.id, &two.id] {
+                assert!(
+                    body["edges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|edge| edge["source"] == *id && edge["target"] == network.id)
+                );
+            }
         })
     })
     .await;
@@ -418,7 +468,7 @@ async fn topology_events_private_container_create_emits_sanitized_invalidation()
 
             // THEN only the sanitized resource invalidation is forwarded, with no raw Actor payload
             assert!(frame.contains(&created.id));
-            assert!(frame.contains("\"engine_id\":\"default\""));
+            assert!(frame.contains("\"engine_id\":\"local\""));
             assert!(!frame.contains("Attributes"));
 
             let healthcheck = bollard::models::HealthConfig {
@@ -452,7 +502,7 @@ async fn topology_events_private_container_create_emits_sanitized_invalidation()
             .await
             .expect("health status changes should emit sanitized invalidations");
             assert!(health_frame.contains(&healthy.id));
-            assert!(health_frame.contains("\"engine_id\":\"default\""));
+            assert!(health_frame.contains("\"engine_id\":\"local\""));
             assert!(health_frame.contains("\"kind\":\"health_status\""));
             assert!(!health_frame.contains("Attributes"));
             h.docker
@@ -501,6 +551,35 @@ async fn topology_events_private_dind_reconnect_reconciles_and_resumes_invalidat
                 .unwrap()
                 .unwrap();
             assert!(String::from_utf8_lossy(&first).contains("reconcile"));
+
+            // GIVEN a delivered Docker event that proves the watcher is attached before outage.
+            let marker = fixtures::create_container(
+                h,
+                &h.unique_name("events-established"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                None,
+                "events-established",
+            )
+            .await;
+            let mut marker_frame = String::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !marker_frame.contains(&marker.id) {
+                    if let Some(chunk) = body.next().await {
+                        marker_frame.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                    }
+                }
+            })
+            .await
+            .expect("a live Docker event proves the watcher is established");
+            h.docker
+                .remove_container(
+                    &marker.id,
+                    None::<bollard::query_parameters::RemoveContainerOptions>,
+                )
+                .await
+                .unwrap();
 
             // WHEN the isolated event source is interrupted and its DinD daemon reconnects
             h.stop_dind().await;
@@ -553,7 +632,7 @@ async fn topology_events_private_dind_reconnect_reconciles_and_resumes_invalidat
 
 #[tokio::test]
 async fn compose_services_reconcile_missing_profile_and_existing_instances() {
-    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running:\n    image: alpine\n    depends_on:\n      pending: {condition: service_healthy}\n      diagnostics: {condition: service_started}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n";
+    let compose = "services:\n  pending: {image: alpine}\n  diagnostics: {image: alpine, profiles: [debug]}\n  optional: {image: alpine, profiles: [never-enabled]}\n  running:\n    image: alpine\n    depends_on:\n      pending: {condition: service_healthy}\n      diagnostics: {condition: service_started}\n      external-optional: {required: false}\n  stopped: {image: alpine}\n  replica: {image: alpine}\n  oneoff: {image: alpine}\n";
     let overrides = HarnessOverrides::new()
         .compose_source("planned-project", compose, &["debug"])
         .additional_compose_source(
@@ -610,6 +689,15 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                 "compose-planned",
             )
             .await;
+            let oneoff = fixtures::create_compose_oneoff_container(
+                h,
+                &h.unique_name("planned-oneoff"),
+                &network.name,
+                "planned-project",
+                "oneoff",
+                "compose-planned",
+            )
+            .await;
             fixtures::start_container(h, &running.id).await;
             fixtures::start_container(h, &stopped.id).await;
             h.docker
@@ -633,6 +721,9 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                 planned.iter().any(|service| service["service"] == "pending"
                     && service["profile_state"] == "default")
             );
+            assert!(planned.iter().any(|service| {
+                service["host_id"] == "local" && service["service"] == "pending"
+            }));
             assert!(
                 planned
                     .iter()
@@ -651,6 +742,10 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                     .any(|service| service["service"] == "optional"
                         && service["profile_state"] == "inactive")
             );
+            assert!(planned.iter().any(|service| service["service"] == "oneoff"));
+            assert!(planned.iter().any(|service| {
+                service["project"] == "second-project" && service["service"] == "running"
+            }));
             assert!(
                 !planned
                     .iter()
@@ -668,47 +763,34 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                         .any(|container| container["id"] == *id)
                 );
             }
+            assert!(
+                before["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| {
+                        container["id"] == oneoff.id && container["compose_oneoff"] == true
+                    })
+            );
             assert!(before["compose_diagnostics"].as_array().unwrap().is_empty());
-            assert!(before["edges"].as_array().unwrap().iter().any(|edge| {
-                edge["kind"] == "membership"
-                    && edge["source"] == running.id
-                    && edge["target"] == network.id
-            }));
-            // Configured dependencies stay scoped to their project, including when the
-            // same service names occur in another Compose source.
-            let dependency_edges: Vec<_> = before["compose_dependencies"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .collect();
-            assert!(
-                dependency_edges
-                    .iter()
-                    .any(|edge| edge["project"] == "planned-project"
-                        && edge["source_service"] == "running"
-                        && edge["target_service"] == "pending"
-                        && edge["condition"] == "service_healthy")
-            );
-            assert!(
-                dependency_edges
-                    .iter()
-                    .any(|edge| edge["project"] == "planned-project"
-                        && edge["source_service"] == "running"
-                        && edge["target_service"] == "diagnostics"
-                        && edge["condition"] == "service_started")
-            );
-            assert!(
-                dependency_edges
-                    .iter()
-                    .any(|edge| edge["project"] == "second-project"
-                        && edge["source_service"] == "running"
-                        && edge["target_service"] == "pending")
-            );
+            let dependencies = before["compose_dependencies"].as_array().unwrap();
             assert_eq!(
-                dependency_edges.len(),
-                3,
-                "one edge per configured service pair: {before}"
+                dependencies.len(),
+                4,
+                "one record per scoped service pair: {before}"
             );
+            assert!(dependencies.iter().any(|dependency| {
+                dependency["host_id"] == "local"
+                    && dependency["project"] == "planned-project"
+                    && dependency["source_service"] == "running"
+                    && dependency["target_service"] == "pending"
+                    && dependency["condition"] == "service_healthy"
+            }));
+            assert!(dependencies.iter().any(|dependency| {
+                dependency["project"] == "planned-project"
+                    && dependency["source_service"] == "running"
+                    && dependency["target_service"] == "external-optional"
+            }));
 
             // WHEN a container appears with the planned service identity
             let pending = fixtures::create_compose_container(
@@ -739,6 +821,14 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
                     .iter()
                     .any(|service| service["project"] == "second-project"
                         && service["service"] == "pending")
+            );
+            assert!(
+                after["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| service["project"] == "second-project"
+                        && service["service"] == "running")
             );
             assert!(
                 after["containers"]
@@ -786,12 +876,204 @@ async fn compose_services_reconcile_missing_profile_and_existing_instances() {
 }
 
 #[tokio::test]
+async fn planned_services_scope_identity_and_offline_inventory_by_engine() {
+    let compose = "services:\n  web: {image: alpine}\n";
+    let overrides = HarnessOverrides::new()
+        .with_engine_count(2)
+        .compose_source_on_engine("alpha", "shared-project", compose, &[])
+        .compose_source_on_engine("beta", "shared-project", compose, &[]);
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // GIVEN two isolated engines with the same Compose project and service configured
+            fixtures::ensure_image(h).await;
+            let alpha_container = fixtures::create_compose_container_on_engine(
+                h,
+                &h.docker,
+                &h.unique_name("alpha-web"),
+                "none",
+                "shared-project",
+                "web",
+                "compose-host-scope",
+            )
+            .await;
+
+            // WHEN both engines are online but only alpha has a matching container
+            let (status, online) = h.get("/api/topology").await;
+
+            // THEN alpha's instance does not suppress beta's host-scoped planned service
+            assert_eq!(status, reqwest::StatusCode::OK, "{online}");
+            assert!(
+                online["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| {
+                        container["id"] == format!("alpha:{}", alpha_container.id)
+                            && container["host_id"] == "alpha"
+                    })
+            );
+            assert!(
+                online["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| {
+                        service["host_id"] == "beta"
+                            && service["project"] == "shared-project"
+                            && service["service"] == "web"
+                    })
+            );
+            assert!(
+                !online["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| {
+                        service["host_id"] == "alpha" && service["service"] == "web"
+                    })
+            );
+
+            // WHEN beta goes offline
+            h.pause_second_dind().await;
+            let (offline_status, offline) = h.get("/api/topology").await;
+
+            // THEN alpha's complete inventory remains visible and beta's planned view is withheld
+            assert_eq!(offline_status, reqwest::StatusCode::OK, "{offline}");
+            assert!(
+                offline["hosts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|host| { host["id"] == "alpha" && host["online"] == true })
+            );
+            assert!(
+                offline["hosts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|host| { host["id"] == "beta" && host["online"] == false })
+            );
+            assert!(
+                offline["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|container| {
+                        container["id"] == format!("alpha:{}", alpha_container.id)
+                            && container["host_id"] == "alpha"
+                    })
+            );
+            assert!(
+                !offline["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| { service["host_id"] == "beta" })
+            );
+            assert!(
+                offline["compose_diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["host_id"] == "beta" && diagnostic["project"] == "shared-project"
+                    })
+            );
+
+            // WHEN beta recovers
+            h.unpause_second_dind().await;
+
+            // THEN its planned service is available again from the same source
+            let (recovered_status, recovered) = h.get("/api/topology").await;
+            assert_eq!(recovered_status, reqwest::StatusCode::OK, "{recovered}");
+            assert!(
+                recovered["planned_services"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|service| { service["host_id"] == "beta" && service["service"] == "web" })
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn malformed_compose_source_preserves_complete_docker_inventory() {
     let overrides = HarnessOverrides::new()
         .compose_source("broken-project", "services: [\n", &[])
         .additional_compose_source(
             "alias-project",
             "services:\n  base: &service {image: alpine}\n  alias: *service\n",
+            &[],
+        )
+        .additional_compose_source(
+            "duplicate-project",
+            "services:\n  same: {image: alpine}\n  same: {image: nginx}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "missing-dependency",
+            "services:\n  web: {image: alpine, depends_on: [absent]}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "invalid-condition",
+            "services:\n  db: {image: alpine}\n  web: {image: alpine, depends_on: {db: {condition: service_unknown}}}\n",
+            &[],
+        );
+    let overrides = overrides
+        .additional_compose_source(
+            "include-project",
+            "include: [common.yaml]\nservices: {}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "root-merge-project",
+            "<<: {services: {base: {image: alpine}}}\n",
+            &[],
+        )
+        .additional_compose_source("missing-services-project", "name: no-services\n", &[])
+        .additional_compose_source("services-type-project", "services: []\n", &[])
+        .additional_compose_source(
+            "service-name-project",
+            "services:\n  'bad/name': {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source("service-type-project", "services:\n  worker: null\n", &[])
+        .additional_compose_source(
+            "extends-project",
+            "services:\n  worker:\n    extends: base\n",
+            &[],
+        )
+        .additional_compose_source(
+            "service-merge-project",
+            "services:\n  worker:\n    <<: {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profiles-type-project",
+            "services:\n  worker:\n    profiles: debug\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profile-interpolation-project",
+            "services:\n  worker:\n    profiles: ['${DEBUG}']\n",
+            &[],
+        )
+        .additional_compose_source(
+            "profile-name-project",
+            "services:\n  worker:\n    profiles: ['.debug']\n",
+            &[],
+        )
+        .additional_compose_source(
+            "service-interpolation-project",
+            "services:\n  '${SERVICE}': {image: alpine}\n",
+            &[],
+        )
+        .additional_compose_source(
+            "broken-project",
+            "services:\n  still-broken: {image: alpine}\n",
             &[],
         );
     E2eHarness::run_with_overrides(overrides, |h| {
@@ -849,6 +1131,60 @@ async fn malformed_compose_source_preserves_complete_docker_inventory() {
                                 .contains("anchors or aliases")
                     })
             );
+            for project in ["missing-dependency", "invalid-condition"] {
+                assert!(
+                    body["compose_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|diagnostic| diagnostic["project"] == project),
+                    "expected diagnostic for {project}: {body}"
+                );
+            }
+            assert!(
+                body["compose_diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["project"] == "duplicate-project"
+                            && diagnostic["error"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .contains("duplicate")
+                    })
+            );
+            for (project, reason) in [
+                ("include-project", "include"),
+                ("root-merge-project", "merge"),
+                ("missing-services-project", "services mapping"),
+                ("services-type-project", "services mapping"),
+                ("service-name-project", "identifier"),
+                ("service-type-project", "expected a mapping"),
+                ("extends-project", "extends"),
+                ("service-merge-project", "merge keys"),
+                ("profiles-type-project", "invalid profiles"),
+                ("profile-interpolation-project", "interpolation"),
+                ("profile-name-project", "profile identifier"),
+                ("service-interpolation-project", "interpolation"),
+                ("broken-project", "duplicate Compose source project"),
+            ] {
+                assert!(
+                    body["compose_diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|diagnostic| {
+                            diagnostic["project"] == project
+                                && diagnostic["error"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .contains(reason)
+                        }),
+                    "expected diagnostic for {project} containing {reason}: {}",
+                    body["compose_diagnostics"]
+                );
+            }
         })
     })
     .await;

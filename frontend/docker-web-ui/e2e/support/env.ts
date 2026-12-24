@@ -1,6 +1,7 @@
 export interface E2EEnvironment {
   backendUrl: string;
   innerDockerHost: string;
+  secondDockerHost: string | null;
   outerDockerHost: string | null;
   runId: string;
   runLabel: string;
@@ -71,6 +72,9 @@ export function e2eEnvironment(): E2EEnvironment {
   return {
     backendUrl: backendOrigin(),
     innerDockerHost: dockerHost(socket),
+    secondDockerHost: process.env.E2E_SECOND_DOCKER_SOCKET?.trim()
+      ? dockerHost(process.env.E2E_SECOND_DOCKER_SOCKET)
+      : null,
     outerDockerHost: outer || null,
     runId: required('E2E_RUN_ID'),
     runLabel: required('E2E_RUN_LABEL'),
