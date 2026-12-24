@@ -56,6 +56,14 @@ async fn invalidate_health_cache(cache: &Mutex<HealthCache>) {
     cache.last_collection = None;
 }
 
+fn invalidate_tracked_health_entry(cache: &mut HealthCache, id: &str) {
+    if let Some(revision) = cache.revisions.get_mut(id) {
+        *revision = revision.wrapping_add(1);
+        cache.entries.remove(id);
+        cache.invalidated.insert(id.to_owned());
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct SafeHealthInspect {
     #[serde(rename = "Config")]
@@ -449,6 +457,7 @@ impl DockerClient {
                             _ = &mut quiet_reconciliation, if !stream_established => {
                                 stream_established = true;
                                 if reconciliation_pending {
+                                    invalidate_health_cache(&health_cache).await;
                                     let _ = events.send(reconciliation_event(&engine.id));
                                     reconciliation_pending = false;
                                 }
@@ -462,6 +471,7 @@ impl DockerClient {
                                     if !stream_established {
                                         stream_established = true;
                                         if reconciliation_pending {
+                                            invalidate_health_cache(&health_cache).await;
                                             let _ = events.send(reconciliation_event(&engine.id));
                                             reconciliation_pending = false;
                                         }
@@ -473,9 +483,7 @@ impl DockerClient {
                                             && let Some(id) = event.resource_id.as_deref() {
                                             let raw_id = id.strip_prefix(&format!("{}:", engine.id)).unwrap_or(id);
                                             let mut cache = health_cache.lock().await;
-                                            cache.entries.remove(raw_id);
-                                            *cache.revisions.entry(raw_id.to_owned()).or_default() += 1;
-                                            cache.invalidated.insert(raw_id.to_owned());
+                                            invalidate_tracked_health_entry(&mut cache, raw_id);
                                         }
                                         let key = (event.kind, event.resource_id.clone());
                                         if pending.len() < 32 || pending.contains_key(&key) { pending.insert(key, event); }
@@ -707,14 +715,14 @@ impl DockerClient {
                 for index in selected {
                     let id = containers[index].id.clone();
                     let (epoch, revision) = {
-                        let cache = engine.health_cache.lock().await;
-                        (cache.epoch, cache.revisions.get(&id).copied().unwrap_or(0))
+                        let mut cache = engine.health_cache.lock().await;
+                        let epoch = cache.epoch;
+                        let revision = *cache.revisions.entry(id.clone()).or_default();
+                        (epoch, revision)
                     };
                     let health = Self::inspect_health(engine, &id).await;
                     let mut cache = engine.health_cache.lock().await;
-                    if cache.epoch == epoch
-                        && cache.revisions.get(&id).copied().unwrap_or(0) == revision
-                    {
+                    if cache.epoch == epoch && cache.revisions.get(&id) == Some(&revision) {
                         cache.entries.insert(id.clone(), (health, Instant::now()));
                         cache.invalidated.remove(&id);
                     }
@@ -1594,6 +1602,27 @@ mod tests {
         let json = serde_json::to_value(&info).expect("network info serializes");
         assert!(json["ipam_configs"][0]["subnet"].is_null());
         assert!(json["ipam_configs"][0]["gateway"].is_null());
+    }
+
+    #[test]
+    fn health_events_ignore_untracked_container_ids() {
+        // GIVEN a health cache with no active inspection and one tracked inspection
+        let mut cache = HealthCache::default();
+        cache.revisions.insert("tracked".into(), 4);
+        cache
+            .entries
+            .insert("tracked".into(), (ContainerHealth::Healthy, Instant::now()));
+
+        // WHEN an event arrives for an untracked ID and then the tracked ID
+        invalidate_tracked_health_entry(&mut cache, "untracked");
+        assert_eq!(cache.revisions.len(), 1);
+        assert!(!cache.invalidated.contains("untracked"));
+        invalidate_tracked_health_entry(&mut cache, "tracked");
+
+        // THEN only the active inspection is invalidated and its revision advances
+        assert_eq!(cache.revisions.get("tracked"), Some(&5));
+        assert!(cache.entries.is_empty());
+        assert!(cache.invalidated.contains("tracked"));
     }
 }
 
