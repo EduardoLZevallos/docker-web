@@ -55,10 +55,15 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
         .unwrap();
     let sources = json!([
         {"provider":"traefik","proxy_id":"fixture-traefik"},
-        {"provider":"nginx_proxy_manager","proxy_id":"fixture-npm","path":PROXY_ROUTE_EXPORT_PATH,"network":"bridge"}
+        {"provider":"nginx_proxy_manager","proxy_id":"fixture-npm","path":PROXY_ROUTE_EXPORT_PATH,"network":"bridge"},
+        {"provider":"nginx_proxy_manager","proxy_id":"missing-npm","path":"/app/missing-proxy-export.json","network":"bridge"}
     ]);
     let overrides = HarnessOverrides::new()
         .config("proxy_route_sources", sources.to_string())
+        .config(
+            "proxy_route_visibility",
+            json!([{"engine_id":"default","provider":"nginx_proxy_manager","proxy_id":"fixture-npm","route_id":"43","visibility":"lan_only"}]).to_string(),
+        )
         .proxy_route_export(export(&generated_at, Vec::new()));
 
     E2eHarness::run_with_overrides(overrides, |h| {
@@ -88,6 +93,8 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
                 json!({"id":44,"enabled":false,"domain_names":["disabled-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080}),
                 json!({"id":45,"enabled":true,"domain_names":["external-e2e.test"],"forward_scheme":"http","forward_host":"203.0.113.10","forward_port":8080}),
                 json!({"id":46,"enabled":true,"domain_names":["malformed-e2e.test"],"forward_scheme":"ftp","forward_host":address,"forward_port":8080}),
+                json!({"id":48,"enabled":true,"domain_names":["duplicate-one-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080}),
+                json!({"id":48,"enabled":true,"domain_names":["duplicate-two-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080}),
             ];
             std::fs::write(&export_path, export(&generated_at, rows)).unwrap();
 
@@ -113,10 +120,18 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
             let npm = routes.iter().find(|route| route["id"] == "43").unwrap();
             assert_eq!(npm["resolution"], "resolved");
             assert_eq!(npm["hostnames"].as_array().unwrap().len(), 1);
-            assert!(!routes.iter().any(|route| route["id"] == "44"));
+            assert_eq!(npm["visibility"], "lan_only");
+            let disabled = routes.iter().find(|route| route["id"] == "44").unwrap();
+            assert_eq!(disabled["enabled"], false);
+            assert_eq!(disabled["resolution"], "unresolved");
+            assert!(disabled["container_id"].is_null());
             assert!(!routes.iter().any(|route| route["id"] == "46"));
             let external = routes.iter().find(|route| route["id"] == "45").unwrap();
             assert_eq!(external["resolution"], "external");
+            let duplicate_routes = routes.iter().filter(|route| route["id"] == "48").collect::<Vec<_>>();
+            assert_eq!(duplicate_routes.len(), 2);
+            assert!(duplicate_routes.iter().all(|route| route["resolution"] == "ambiguous" && route["container_id"].is_null()));
+            assert!(topology["proxy_route_sources"].as_array().unwrap().iter().any(|source| source["source"] == "Nginx Proxy Manager export (missing-npm)" && source["state"] == "unavailable"));
             let response = serde_json::to_string(&topology).unwrap();
             assert!(!response.contains("traefik.http.services.web"));
             assert!(!response.contains("E2E_PROXY_ROUTE_EXPORT_FILE"));
@@ -152,8 +167,8 @@ async fn given_target_only_on_secondary_engine_when_default_routes_are_collected
 
     E2eHarness::run_with_overrides(overrides, |h| {
         Box::pin(async move {
-            fixtures::ensure_image(h).await;
             let beta = h.second_docker.as_ref().expect("second engine configured");
+            fixtures::ensure_image_on_engine(beta).await;
             let mut labels = h.labels();
             labels.insert("com.docker-web.e2e.fixture".into(), "proxy-scope".into());
             let target_id = beta
