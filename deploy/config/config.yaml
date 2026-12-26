@@ -1,5 +1,7 @@
 discovery_interval: 30
 docker_socket_path: "/run/docker-api/docker.sock"
+# Add named local or mutually authenticated TLS Engines here for a multi-host view.
+docker_hosts: []
 docker_timeout_seconds: 30
 bind_address: "0.0.0.0:3000"
 frontend_theme: "light"

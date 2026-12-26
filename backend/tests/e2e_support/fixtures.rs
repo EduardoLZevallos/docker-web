@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use bollard::Docker;
 use bollard::{
     container::{Config as ContainerConfig, CreateContainerOptions},
     models::{ContainerInspectResponse, HealthConfig, HostConfig},
@@ -111,9 +112,50 @@ pub async fn create_compose_container(
     service: &str,
     category: &str,
 ) -> FixtureContainer {
+    create_compose_container_on_engine(h, &h.docker, name, network, project, service, category)
+        .await
+}
+
+pub async fn create_compose_container_on_engine(
+    h: &E2eHarness,
+    docker: &Docker,
+    name: &str,
+    network: &str,
+    project: &str,
+    service: &str,
+    category: &str,
+) -> FixtureContainer {
     let mut labels = fixture_labels(h, category);
     labels.insert("com.docker.compose.project".into(), project.into());
     labels.insert("com.docker.compose.service".into(), service.into());
+    create_container_with_labels_on_engine(
+        docker,
+        name,
+        &["sh", "-c", "sleep 3600"],
+        HostConfig {
+            network_mode: Some(network.into()),
+            ..Default::default()
+        },
+        None,
+        None,
+        labels,
+    )
+    .await
+}
+
+/// Create a Compose `run`-style one-off container for service reconciliation tests.
+pub async fn create_compose_oneoff_container(
+    h: &E2eHarness,
+    name: &str,
+    network: &str,
+    project: &str,
+    service: &str,
+    category: &str,
+) -> FixtureContainer {
+    let mut labels = fixture_labels(h, category);
+    labels.insert("com.docker.compose.project".into(), project.into());
+    labels.insert("com.docker.compose.service".into(), service.into());
+    labels.insert("com.docker.compose.oneoff".into(), "True".into());
     create_container_with_labels(
         h,
         name,
@@ -138,14 +180,34 @@ async fn create_container_with_labels(
     healthcheck: Option<HealthConfig>,
     labels: HashMap<String, String>,
 ) -> FixtureContainer {
+    create_container_with_labels_on_engine(
+        &h.docker,
+        name,
+        command,
+        host_config,
+        exposed_ports,
+        healthcheck,
+        labels,
+    )
+    .await
+}
+
+async fn create_container_with_labels_on_engine(
+    docker: &Docker,
+    name: &str,
+    command: &[&str],
+    host_config: HostConfig,
+    exposed_ports: Option<Vec<&str>>,
+    healthcheck: Option<HealthConfig>,
+    labels: HashMap<String, String>,
+) -> FixtureContainer {
     let exposed_ports = exposed_ports.map(|ports| {
         ports
             .into_iter()
             .map(|port| (port.to_owned(), HashMap::new()))
             .collect()
     });
-    let id = h
-        .docker
+    let id = docker
         .create_container(
             Some(CreateContainerOptions {
                 name: name.to_owned(),
@@ -257,14 +319,19 @@ pub async fn wait_state(h: &E2eHarness, id: &str, wanted: &str, timeout: Duratio
     }
 }
 
+/// Reads a fixture API endpoint.
+pub async fn get_primary(h: &E2eHarness, path: &str) -> (reqwest::StatusCode, Value) {
+    h.get(path).await
+}
+
 pub async fn topology(h: &E2eHarness) -> Value {
-    let (status, body) = h.get("/api/topology").await;
+    let (status, body) = get_primary(h, "/api/topology").await;
     assert_eq!(status, reqwest::StatusCode::OK, "topology response: {body}");
     body
 }
 
 pub async fn containers(h: &E2eHarness) -> Value {
-    let (status, body) = h.get("/api/containers").await;
+    let (status, body) = get_primary(h, "/api/containers").await;
     assert_eq!(
         status,
         reqwest::StatusCode::OK,
@@ -274,7 +341,7 @@ pub async fn containers(h: &E2eHarness) -> Value {
 }
 
 pub async fn networks(h: &E2eHarness) -> Value {
-    let (status, body) = h.get("/api/networks").await;
+    let (status, body) = get_primary(h, "/api/networks").await;
     assert_eq!(status, reqwest::StatusCode::OK, "networks response: {body}");
     body
 }

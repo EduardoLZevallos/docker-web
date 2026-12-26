@@ -5,6 +5,9 @@ discovery_interval: 30
 
 # Docker connection settings
 docker_socket_path: "/var/run/docker.sock"
+# Optional named Engines. Each remote Engine should use mutually authenticated
+# TLS; mount the CA/client cert/key into the backend container read-only.
+docker_hosts: []
 docker_timeout_seconds: 120
 
 # Server settings

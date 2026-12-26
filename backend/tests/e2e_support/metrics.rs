@@ -34,7 +34,7 @@ async fn selected_running_container_returns_real_metrics_without_blocking_topolo
                 .unwrap_or_else(|error| panic!("start metrics fixture: {error}"));
 
             // WHEN a selected-container sample and an independent topology request run together
-            let path = format!("/api/engines/default/containers/{}/metrics", running.id);
+            let path = format!("/api/engines/local/containers/{}/metrics", running.id);
             let (topology_response, metrics_response) = tokio::join!(
                 h.http.get(format!("{}/api/topology", h.base_url)).send(),
                 h.http.get(format!("{}{}", h.base_url, path)).send()
@@ -65,7 +65,7 @@ async fn selected_running_container_returns_real_metrics_without_blocking_topolo
                 reqwest::StatusCode::OK,
                 "topology response: {topology}"
             );
-            assert_eq!(metrics["engine_id"], "default");
+            assert_eq!(metrics["engine_id"], "local");
             assert_eq!(metrics["container_id"], running.id);
             assert_eq!(metrics["status"], "available");
             assert!(

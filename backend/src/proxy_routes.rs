@@ -19,6 +19,8 @@ const MAX_ROUTES: usize = 2_000;
 #[derive(Debug, Clone, Serialize)]
 /// A sanitized reverse-proxy route and its conservative Docker resolution.
 pub struct ProxyRoute {
+    /// Stable Docker Engine whose authoritative inventory resolved this route.
+    pub engine_id: String,
     /// Provider route identifier, scoped by provider and proxy identity.
     pub id: String,
     /// Supported provider key.
@@ -64,6 +66,8 @@ pub struct ProxyUpstream {
 #[derive(Debug, Clone, Serialize)]
 /// Health and freshness status for one configured proxy source.
 pub struct ProxyRouteSourceStatus {
+    /// Stable Docker Engine from which the source was interpreted.
+    pub engine_id: String,
     /// Supported provider key.
     pub provider: String,
     /// Sanitized source description.
@@ -103,6 +107,8 @@ pub fn collect(
     containers: &[ContainerInfo],
     networks: &[NetworkInfo],
     visibility: &[ProxyRouteVisibility],
+    engine_id: &str,
+    inventory_available: bool,
 ) -> (Vec<ProxyRoute>, Vec<ProxyRouteSourceStatus>) {
     let mut routes = Vec::new();
     let mut statuses = Vec::new();
@@ -110,8 +116,23 @@ pub fn collect(
     for source in sources {
         match source.provider.as_str() {
             "traefik" => {
+                if !inventory_available {
+                    statuses.push(ProxyRouteSourceStatus {
+                        engine_id: engine_id.into(),
+                        provider: source.provider.clone(),
+                        source: format!(
+                            "Docker labels ({})",
+                            source.proxy_id.as_deref().unwrap_or("traefik")
+                        ),
+                        state: "unavailable".into(),
+                        observed_at: None,
+                        diagnostic: Some("Default Docker engine inventory is unavailable.".into()),
+                    });
+                    continue;
+                }
                 let proxy_id = source.proxy_id.as_deref().unwrap_or("traefik");
                 let found = collect_traefik(
+                    engine_id,
                     proxy_id,
                     source.exposed_by_default,
                     containers,
@@ -122,6 +143,7 @@ pub fn collect(
                 );
                 statuses.push(ProxyRouteSourceStatus {
                     provider: source.provider.clone(),
+                    engine_id: engine_id.into(),
                     source: format!("Docker labels ({proxy_id})"),
                     state: if found { "fresh" } else { "empty" }.into(),
                     observed_at: None,
@@ -137,8 +159,10 @@ pub fn collect(
                     source.proxy_id.as_deref().unwrap_or("nginx-proxy-manager"),
                     source.network.as_deref(),
                     visibility,
+                    engine_id,
                 );
                 routes.extend(found_routes);
+                let status = status;
                 statuses.push(status);
             }
             _ => {}
@@ -153,6 +177,7 @@ pub fn collect(
     if overflowed {
         routes.clear();
         for status in &mut statuses {
+            status.engine_id = engine_id.into();
             status.state = "invalid".into();
             status.diagnostic = Some("Configured route count exceeds the processing limit.".into());
         }
@@ -203,9 +228,11 @@ fn collect_npm(
     proxy_id: &str,
     network: Option<&str>,
     visibility: &[ProxyRouteVisibility],
+    engine_id: &str,
 ) -> (Vec<ProxyRoute>, ProxyRouteSourceStatus) {
     let source_label = format!("Nginx Proxy Manager export ({proxy_id})");
     let invalid = |state: &str, diagnostic: &str| ProxyRouteSourceStatus {
+        engine_id: engine_id.into(),
         provider: "nginx_proxy_manager".into(),
         source: source_label.clone(),
         state: state.into(),
@@ -334,6 +361,7 @@ fn collect_npm(
             container_name = None;
         }
         routes.push(ProxyRoute {
+            engine_id: engine_id.into(),
             id: id.clone(),
             provider: "nginx_proxy_manager".into(),
             proxy_id: proxy_id.into(),
@@ -363,11 +391,14 @@ fn collect_npm(
                         })
                 }),
             visibility: (!duplicate_id)
-                .then(|| visibility_value(visibility, "nginx_proxy_manager", proxy_id, &id))
+                .then(|| {
+                    visibility_value(visibility, engine_id, "nginx_proxy_manager", proxy_id, &id)
+                })
                 .flatten(),
         });
     }
     let status = ProxyRouteSourceStatus {
+        engine_id: engine_id.into(),
         provider: "nginx_proxy_manager".into(),
         source: source_label,
         state: if valid_rows == 0 && source_has_rows {
@@ -388,6 +419,7 @@ fn collect_npm(
 }
 
 fn collect_traefik(
+    engine_id: &str,
     proxy_id: &str,
     exposed_by_default: bool,
     containers: &[ContainerInfo],
@@ -577,6 +609,7 @@ fn collect_traefik(
             let (container_id, container_name) =
                 matched.map_or((None, None), |(id, name)| (Some(id), Some(name)));
             routes.push(ProxyRoute {
+                engine_id: engine_id.into(),
                 id: id.clone(),
                 provider: "traefik".into(),
                 proxy_id: proxy_id.into(),
@@ -609,7 +642,7 @@ fn collect_traefik(
                 } else {
                     None
                 },
-                visibility: visibility_value(visibility, "traefik", proxy_id, &id),
+                visibility: visibility_value(visibility, engine_id, "traefik", proxy_id, &id),
             });
         }
     }
@@ -816,6 +849,7 @@ fn usable_cidr(cidr: &str, target: IpAddr) -> bool {
 
 fn visibility_value(
     config: &[ProxyRouteVisibility],
+    engine_id: &str,
     provider: &str,
     proxy_id: &str,
     route_id: &str,
@@ -823,7 +857,7 @@ fn visibility_value(
     config
         .iter()
         .find(|entry| {
-            entry.engine_id == "default"
+            (entry.engine_id == "default" || entry.engine_id == engine_id)
                 && entry.provider == provider
                 && entry.proxy_id == proxy_id
                 && entry.route_id == route_id
@@ -1031,6 +1065,7 @@ mod tests {
             "npm",
             Some("proxy"),
             &[],
+            "local",
         );
 
         // THEN the invalid source is not confused with a valid empty configuration.
@@ -1066,6 +1101,7 @@ mod tests {
             "npm",
             Some("proxy"),
             &[],
+            "local",
         );
 
         // THEN valid emptiness is distinguished from source failure.

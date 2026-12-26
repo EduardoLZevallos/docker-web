@@ -1,6 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-const PORT = 5173;
+const PORT = Number(process.env.PLAYWRIGHT_MOCK_PORT ?? 5173);
 const FRONTEND_URL = `http://localhost:${PORT}`;
 
 const inheritedEnv = Object.fromEntries(
@@ -38,7 +38,7 @@ export default defineConfig({
     },
   ],
   webServer: {
-    command: 'npm run build:e2e && npm run preview',
+    command: `npm run build:e2e && npm run preview -- --host 127.0.0.1 --port ${PORT}`,
     url: FRONTEND_URL,
     reuseExistingServer: false,
     timeout: 180_000,

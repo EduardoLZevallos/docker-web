@@ -17,7 +17,9 @@ from urllib.request import ProxyHandler, build_opener
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BACKEND = ROOT / "backend"
+# Mutation testing runs this script from the original checkout but points it at
+# the copied backend tree that cargo-mutants is currently mutating.
+BACKEND = Path(os.environ.get("DOCKER_WEB_BACKEND") or ROOT / "backend").resolve()
 FRONTEND = ROOT / "frontend" / "docker-web-ui"
 BACKEND_RUNNER = BACKEND / "tests" / "run_backend_e2e.sh"
 SUITE_LABEL = "com.docker-web.e2e.suite"
@@ -295,6 +297,13 @@ def run_frontend(args):
         env, deadline, shutdown_timeout, mode="leader",
     ):
         raise ValueError("frontend browser E2E failed")
+    if not args and not os.environ.get("PLAYWRIGHT_ARGS"):
+        if run_step(
+            "Playwright host filter against two isolated Docker Engines",
+            [BACKEND_RUNNER, "playwright_multi_host_host_filter_e2e", "--ignored", "--exact", "--nocapture"],
+            env, deadline, shutdown_timeout, mode="leader",
+        ):
+            raise ValueError("multi-host browser regression failed")
     if coverage and subprocess.run([*npm, "report:e2e-coverage"], env=env).returncode:
         raise ValueError("frontend E2E coverage report failed")
     return 0
