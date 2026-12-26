@@ -1,11 +1,14 @@
 # Alert behavior
 
 The backend runs one ordered reconciler every three seconds, whether or not a
-browser is connected. Sanitized container and health events also trigger a
-coalesced inventory check. It observes the configured default Docker Engine
-and its container inventory. Browser requests only read the resulting alert
-snapshot. Before the first successful inventory, the snapshot is marked stale
-and contains no inferred incidents.
+browser is connected. Sanitized container and health events from the default
+Engine also trigger a coalesced inventory check; events from other Engines do
+not affect its alert state. The first configured Engine is the default, and an
+implicit local Engine uses the ID `local`. Each check pings and reads only that
+Engine, so another reachable Engine cannot make an offline default Engine look
+healthy or resolve its container alerts. Browser requests only read the
+resulting alert snapshot. Before the first successful inventory, the snapshot
+is marked stale and contains no inferred incidents.
 
 The first successful container inventory is a baseline. A container already
 unhealthy in that inventory is represented as an active alert with `baseline`

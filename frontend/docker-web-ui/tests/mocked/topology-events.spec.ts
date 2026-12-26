@@ -64,8 +64,17 @@ test('topology_event_terminal_stream_error_recovers_and_refreshes_snapshot', asy
 });
 
 test('topology_event_burst_during_snapshot_coalesces_to_one_trailing_refresh', async ({ page }) => {
-  // GIVEN a deliberately slow initial snapshot and one SSE debounce batch with several invalidations
+  // GIVEN an old snapshot request deliberately held in flight while an event invalidation arrives
   let topologyRequests = 0;
+  let currentTopology: { containers: object[]; networks: object[]; edges: object[]; timestamp: string } = {
+    containers: [], networks: [], edges: [], timestamp: new Date().toISOString(),
+  };
+  let releaseInitialSnapshot: (() => void) | null = null;
+  let signalInitialSnapshot: (() => void) | null = null;
+  const initialSnapshotGate = new Promise<void>((resolve) => { releaseInitialSnapshot = resolve; });
+  const initialSnapshotStarted = new Promise<void>((resolve) => { signalInitialSnapshot = resolve; });
+  let signalInvalidation: (() => void) | null = null;
+  const invalidationDelivered = new Promise<void>((resolve) => { signalInvalidation = resolve; });
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/status') {
@@ -74,19 +83,36 @@ test('topology_event_burst_during_snapshot_coalesces_to_one_trailing_refresh', a
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ theme: 'light', demo_mode: false, discovery_interval: 30 }) });
     } else if (path === '/api/topology') {
       topologyRequests += 1;
-      if (topologyRequests === 1) await new Promise((resolve) => setTimeout(resolve, 400));
-      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ containers: [], networks: [], edges: [], timestamp: new Date().toISOString() }) });
+      const responseTopology = topologyRequests === 1 ? currentTopology : null;
+      if (topologyRequests === 1) {
+        signalInitialSnapshot?.();
+        await initialSnapshotGate;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(responseTopology ?? currentTopology) });
     } else if (path === '/api/topology/events') {
-      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: [1, 2, 3, 4].map((n) => `event: invalidate\ndata: {"kind":"container","engine_id":"test","resource_id":"${n}","reconcile":false}\n\n`).join('') });
+      await initialSnapshotStarted;
+      await route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'event: invalidate\ndata: {"kind":"reconcile","engine_id":"test","resource_id":null,"reconcile":true}\n\n' });
+      signalInvalidation?.();
     } else await route.abort();
   });
 
-  // WHEN a burst arrives while the initial refresh cycle is active
+  // WHEN the event arrives during the old request, then topology changes before that response is released
   await page.goto('/');
-  await expect.poll(() => topologyRequests, { timeout: 5_000 }).toBe(2);
-  await page.waitForTimeout(500);
+  await initialSnapshotStarted;
+  await invalidationDelivered;
+  const containerId = 'trailing-refresh-container';
+  currentTopology = {
+    containers: [{ id: containerId, name: 'new-after-event', image: 'alpine', compose_project: null, compose_service: null, status: 'Up', state: 'running', network_mode: null, created: 1, ports: [], networks: {} }],
+    networks: [], edges: [], timestamp: new Date().toISOString(),
+  };
+  await page.waitForTimeout(150);
+  expect(topologyRequests).toBe(1);
+  releaseInitialSnapshot?.();
 
-  // THEN the in-flight latch guarantees exactly one trailing authoritative snapshot
+  // THEN a trailing authoritative snapshot renders the changed topology well before the 30-second poll
+  await expect.poll(() => topologyRequests, { timeout: 5_000 }).toBe(2);
+  await expect(page.getByTestId(`node-select-container-${containerId}`)).toBeVisible();
+  await page.waitForTimeout(500);
   expect(topologyRequests).toBe(2);
 });
 

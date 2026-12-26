@@ -54,6 +54,9 @@ application under test uses a private Docker daemon.
 See the [backend runner guide](backend/tests/e2e_assets/README.md) and
 [Playwright setup](frontend/docker-web-ui/README.md#browser-e2e) for prerequisites.
 
+Backend [mutation testing](docs/mutation-testing.md) is available as a manual
+diagnostic. It is not part of CI.
+
 ## Open a pull request
 
 Target `main`. Use conventional commit prefixes such as `fix:` or `docs:`.

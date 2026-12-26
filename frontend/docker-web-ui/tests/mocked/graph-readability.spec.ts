@@ -136,12 +136,12 @@ test('graph_groups_unconnected_containers_and_focuses_selected_edges', async ({ 
   // THEN all labels expose their full names in the detail panel and only incident edges receive focus.
   await expect.poll(async () => (await readGraphSnapshot(page))?.focusedEdgeInternalIds)
     .toEqual([
-      `edge:membership:container:${ids.alpha}->network:${ids.networkA}`,
+      `edge:container:${ids.alpha}->network:${ids.networkA}`,
       `edge:namespace_share:container:${ids.edgeNamespace}->container:${ids.alpha}`,
     ].sort());
   const after = await readGraphSnapshot(page);
   if (!after) throw new Error('graph bridge is unavailable after selection');
-  expect(after.highlightedEdgeInternalIds).toContain(`edge:membership:container:${ids.alpha}->network:${ids.networkA}`);
+  expect(after.highlightedEdgeInternalIds).toContain(`edge:container:${ids.alpha}->network:${ids.networkA}`);
 
   await page.getByTestId(`node-select-container-${ids.bravo}`).click();
   await expect(page.getByRole('heading', { name: 'frontapp--abcdefghijkBzzzzzzzz' })).toBeVisible();

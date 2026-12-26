@@ -1,7 +1,7 @@
 import { expect, test } from './support/test';
 import { openAppShell } from './support/ui';
 
-const metricsPath = (id: string) => `/api/engines/default/containers/${id}/metrics`;
+const metricsPath = (id: string) => `/api/engines/local/containers/${id}/metrics`;
 
 test('metrics_selection_switch_cancels_previous_request_and_displays_running_sample', async ({
   page, docker,
@@ -57,7 +57,7 @@ test('metrics_selection_switch_cancels_previous_request_and_displays_running_sam
   );
   await selectRunning.click();
   const sample = await (await response).json();
-  expect(sample).toMatchObject({ engine_id: 'default', container_id: running.id, status: 'available' });
+  expect(sample).toMatchObject({ engine_id: 'local', container_id: running.id, status: 'available' });
   for (const value of [sample.cpu_percent, sample.memory_used_bytes, sample.network_rx_bytes, sample.network_tx_bytes]) {
     expect(typeof value).toBe('number');
     expect(value).toBeGreaterThanOrEqual(0);
