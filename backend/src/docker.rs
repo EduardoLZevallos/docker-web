@@ -1094,7 +1094,7 @@ impl DockerClient {
                 });
                 let exposed = started
                     .as_ref()
-                    .and_then(|_| inspect.config.as_ref())
+                    .and(inspect.config.as_ref())
                     .and_then(|config| config.exposed_ports.as_ref())
                     .map(|ports| {
                         ports
