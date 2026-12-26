@@ -540,7 +540,9 @@ ambiguous, so visibility intent cannot accidentally attach to either one.
 
 `proxy_route_visibility` is an explicit handoff for exposure reporting. Entries
 are keyed by `engine_id`, `provider`, `proxy_id`, and `route_id`, with
-`visibility` set to `lan_only` or `public`. Hostnames never imply visibility.
+`visibility` set to `lan_only` or `public`. Use the configured Engine ID;
+`default` remains an alias for the first configured Engine. Hostnames never
+imply visibility.
 The same values may be supplied as a JSON array in
 `DOCKER_WEB_PROXY_ROUTE_VISIBILITY`. Route/source payloads contain no provider
 credentials, and existing API authentication protects these fields.
@@ -567,14 +569,15 @@ visible as unattached evidence under the Unknown filter; they are not assigned
 to a guessed container.
 
 A current loopback bind is classified `loopback`. A current specific host address
-is `lan` only when it matches an explicitly configured LAN CIDR for the same
-engine. Unspecified IPv4/IPv6 addresses (including IPv4-mapped IPv6 forms) are
-always `unknown`, even when a configured CIDR is broad; a CIDR must use the same
-address family as the specific binding. Other addresses and missing address
-information are `unknown`. Configure LAN networks with
-`DOCKER_WEB_EXPOSURE_LAN_NETWORKS` as a JSON array, for example
-`[{"engine_id":"default","cidr":"192.168.1.0/24"}]`. The current deployment
-has one default Docker engine.
+is `lan` only when it matches a LAN subnet configured for that same Engine.
+Subnets from the Engine's LAN configuration are used directly; the optional
+`DOCKER_WEB_EXPOSURE_LAN_NETWORKS` JSON array remains available for additional
+per-engine CIDRs, for example
+`[{"engine_id":"alpha","cidr":"192.168.1.0/24"}]`. `default` remains an
+alias for the first configured Engine. Unspecified IPv4/IPv6 addresses
+(including IPv4-mapped IPv6 forms) are always `unknown`, even when a configured
+CIDR is broad; a CIDR must use the same address family as the specific binding.
+Other addresses and missing address information are `unknown`.
 
 Ingress is classified `lan` or `public` only when the matching route has explicit
 visibility intent in `proxy_route_visibility`, is enabled, fresh, uniquely

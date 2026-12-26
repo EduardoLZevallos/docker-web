@@ -177,17 +177,7 @@ fn validate_socket_path(path: &str) -> Result<(), ValidationError> {
 }
 
 fn valid_cidr(value: &str) -> bool {
-    let Some((address, prefix)) = value.split_once('/') else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-    match address.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(_)) => prefix <= 32,
-        Ok(std::net::IpAddr::V6(_)) => prefix <= 128,
-        Err(_) => false,
-    }
+    crate::ip_network::parse_cidr(value).is_some()
 }
 
 fn validate_bind_address(address: &str) -> Result<(), ValidationError> {
@@ -277,11 +267,10 @@ impl Config {
         if config
             .exposure_lan_networks
             .iter()
-            .any(|network| network.engine_id != "default" || !valid_cidr(&network.cidr))
+            .any(|network| !valid_engine_key(&network.engine_id) || !valid_cidr(&network.cidr))
         {
             return Err(ConfigError::ValidationError(
-                "Exposure LAN networks require a valid CIDR and the configured default engine"
-                    .into(),
+                "Exposure LAN networks require a valid engine ID and CIDR".into(),
             ));
         }
         if config.proxy_route_sources.iter().any(|source| {
@@ -320,12 +309,12 @@ impl Config {
         if config.proxy_route_visibility.iter().any(|item| {
             !matches!(item.provider.as_str(), "traefik" | "nginx_proxy_manager")
                 || !matches!(item.visibility.as_str(), "lan_only" | "public")
-                || item.engine_id != "default"
+                || !valid_engine_key(&item.engine_id)
                 || !valid_compose_identifier(&item.proxy_id)
                 || !valid_compose_identifier(&item.route_id)
         }) {
             return Err(ConfigError::ValidationError(
-                "Proxy route visibility requires default-engine keys and lan_only/public intent"
+                "Proxy route visibility requires valid engine keys and lan_only/public intent"
                     .into(),
             ));
         }
@@ -477,6 +466,10 @@ fn valid_compose_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn valid_engine_key(value: &str) -> bool {
+    value == "default" || valid_compose_identifier(value)
 }
 
 fn valid_compose_profile(value: &str) -> bool {

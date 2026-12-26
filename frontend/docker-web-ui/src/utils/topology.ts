@@ -227,6 +227,13 @@ export function filterTopology(
     (row.container_id !== null || (!projectName && !publishedOnly &&
       (!normalizedSearch(query) || `${row.evidence} ${row.source}`.toLowerCase().includes(normalizedSearch(query))))),
   );
+  const exposuresByContainer = new Map<string, typeof scopedExposures>();
+  for (const exposure of scopedExposures) {
+    if (exposure.container_id === null) continue;
+    const rows = exposuresByContainer.get(exposure.container_id) ?? [];
+    rows.push(exposure);
+    exposuresByContainer.set(exposure.container_id, rows);
+  }
   const plannedServices = topology.planned_services.filter((service) =>
     (!projectName || service.project === projectName) && !networkId && !publishedOnly && exposureFilter === 'all' &&
     (profileStateFilter === 'all' || service.profile_state === profileStateFilter) &&
@@ -255,7 +262,7 @@ export function filterTopology(
     (!projectName || container.compose_project === projectName) &&
     (!networkId || containerIsMemberOfNetwork(topology, container.id, networkId)) &&
     (!publishedOnly || hasCurrentPublishedBinding(container)) &&
-    (exposureFilter === 'all' || scopedExposures.some((row) => row.container_id === container.id && row.classification === exposureFilter)),
+    (exposureFilter === 'all' || exposuresByContainer.get(container.id)?.some((row) => row.classification === exposureFilter) === true),
   );
   const normalizedQuery = query.toLowerCase();
   const directNetworkIds = new Set<string>();

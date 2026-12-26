@@ -120,36 +120,7 @@ fn timestamp_now() -> String {
 }
 
 fn ip_in_cidr(address: IpAddr, cidr: &str) -> bool {
-    let Some((network, prefix)) = cidr.split_once('/') else {
-        return false;
-    };
-    let Ok(network) = network.parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-    match (address, network) {
-        (IpAddr::V4(address), IpAddr::V4(network)) if prefix <= 32 => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix)
-            };
-            u32::from(address) & mask == u32::from(network) & mask
-        }
-        (IpAddr::V6(address), IpAddr::V6(network)) if prefix <= 128 => {
-            let a = u128::from(address);
-            let n = u128::from(network);
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u128::MAX << (128 - prefix)
-            };
-            a & mask == n & mask
-        }
-        _ => false,
-    }
+    crate::ip_network::contains(cidr, address)
 }
 
 fn normalize_mapped_ip(address: IpAddr) -> IpAddr {

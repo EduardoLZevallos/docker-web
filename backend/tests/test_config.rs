@@ -259,9 +259,9 @@ fn load_with_traefik_source_defaults_exposed_by_default_to_true() {
 
 #[test_log::test]
 fn load_with_invalid_exposure_lan_scope_returns_validation_error() {
-    // GIVEN an exposure CIDR with an unconfigured engine or invalid address family prefix
+    // GIVEN an exposure CIDR with an invalid engine key or address family prefix
     for (engine, cidr) in [
-        ("another-engine", "198.18.48.0/24"),
+        ("invalid engine", "198.18.48.0/24"),
         ("default", "198.18.48.0/33"),
         ("default", "fd00::/129"),
     ] {
@@ -285,4 +285,33 @@ fn load_with_invalid_exposure_lan_scope_returns_validation_error() {
         // THEN the entry cannot classify a binding on this engine
         assert!(matches!(result, Err(ConfigError::ValidationError(_))));
     }
+}
+
+#[test_log::test]
+fn load_with_actual_engine_exposure_keys_returns_config() {
+    // GIVEN exposure settings keyed to an explicit configured Engine ID
+    let content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        exposure_lan_networks:
+          - engine_id: alpha
+            cidr: "192.168.1.0/24"
+        proxy_route_visibility:
+          - engine_id: alpha
+            provider: traefik
+            proxy_id: edge
+            route_id: app
+            visibility: public
+    "#;
+    let (_dir, config_path) = create_test_config(content);
+
+    // WHEN the config loader validates the host-scoped settings
+    let config = Config::load(config_path).expect("actual Engine IDs should be accepted");
+
+    // THEN both exposure settings retain their explicit Engine key
+    assert_eq!(config.exposure_lan_networks[0].engine_id, "alpha");
+    assert_eq!(config.proxy_route_visibility[0].engine_id, "alpha");
 }

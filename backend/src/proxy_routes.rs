@@ -824,48 +824,11 @@ fn resolve(
 }
 
 fn cidr_contains(cidr: &str, target: IpAddr) -> bool {
-    let Some((network, prefix)) = cidr.split_once('/') else {
-        return false;
-    };
-    let Ok(network) = network.parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-    match (network, target) {
-        (IpAddr::V4(network), IpAddr::V4(target)) if prefix <= 32 => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix)
-            };
-            u32::from(network) & mask == u32::from(target) & mask
-        }
-        (IpAddr::V6(network), IpAddr::V6(target)) if prefix <= 128 => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u128::MAX << (128 - prefix)
-            };
-            u128::from(network) & mask == u128::from(target) & mask
-        }
-        _ => false,
-    }
+    crate::ip_network::contains(cidr, target)
 }
 
 fn usable_cidr(cidr: &str, target: IpAddr) -> bool {
-    let Some((network, prefix)) = cidr.split_once('/') else {
-        return false;
-    };
-    let (Ok(network), Ok(prefix)) = (network.parse::<IpAddr>(), prefix.parse::<u8>()) else {
-        return false;
-    };
-    match (network, target) {
-        (IpAddr::V4(_), IpAddr::V4(_)) => prefix <= 32,
-        (IpAddr::V6(_), IpAddr::V6(_)) => prefix <= 128,
-        _ => false,
-    }
+    crate::ip_network::same_family(cidr, target)
 }
 
 fn visibility_value(
