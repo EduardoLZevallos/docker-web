@@ -32,6 +32,7 @@ use tokio::{process::Command as TokioCommand, time::Instant};
 pub mod browser;
 pub mod fixtures;
 pub mod lifecycle;
+pub mod listeners;
 pub mod metrics;
 pub mod resilience;
 pub mod shutdown;
@@ -651,7 +652,7 @@ impl E2eHarness {
         format!("e2e-{}-{stem}", self.run_id)
     }
 
-    fn host_listener_snapshot_path(&self) -> Option<PathBuf> {
+    pub(super) fn host_listener_snapshot_path(&self) -> Option<PathBuf> {
         self.host_listener_snapshot_dir
             .as_ref()
             .map(|dir| dir.path().join(HOST_LISTENER_SNAPSHOT_FILE))

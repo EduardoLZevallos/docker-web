@@ -231,14 +231,23 @@ pub fn collect(path: &Path, engine_id: &str) -> (ListenerSourceStatus, Vec<HostL
         });
     }
     let mut duplicate_tuple_owners = HashSet::new();
+    let mut duplicate_records = HashSet::new();
     let mut tuples = HashMap::new();
     let mut process_owners = HashMap::new();
     let mut conflicting_processes = HashSet::new();
     for (index, record) in records.iter().enumerate() {
         let key = (record.protocol.clone(), record.address.clone(), record.port);
         if let Some(previous) = tuples.insert(key, index) {
-            duplicate_tuple_owners.insert(previous);
-            duplicate_tuple_owners.insert(index);
+            let previous_identity = records[previous].observer_process_identity.as_ref();
+            let current_identity = record.observer_process_identity.as_ref();
+            if previous_identity == current_identity
+                && current_identity.is_some_and(|(_, _, _, owner)| owner.is_some())
+            {
+                duplicate_records.insert(index);
+            } else {
+                duplicate_tuple_owners.insert(previous);
+                duplicate_tuple_owners.insert(index);
+            }
         }
         if let Some((pid, namespace, started, owner)) = &record.observer_process_identity {
             let key = (*pid, namespace.clone());
@@ -267,6 +276,11 @@ pub fn collect(path: &Path, engine_id: &str) -> (ListenerSourceStatus, Vec<HostL
         records[index].container_id = None;
         records[index].attribution = "unknown";
     }
+    records = records
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, record)| (!duplicate_records.contains(&index)).then_some(record))
+        .collect();
     let state = if records.iter().any(|record| record.container_id.is_none()) {
         "unknown"
     } else {

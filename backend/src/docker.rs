@@ -239,13 +239,18 @@ const HEALTH_INSPECT_TIMEOUT: Duration = Duration::from_millis(600);
 
 #[derive(Default)]
 struct HealthCache {
-    entries: HashMap<String, (ContainerHealth, Instant)>,
-    lifecycle_started_at: HashMap<String, String>,
-    host_exposed_ports: HashMap<String, Vec<(u16, String)>>,
+    entries: HashMap<String, (InspectedContainer, Instant)>,
     revisions: HashMap<String, u64>,
     last_collection: Option<Instant>,
     invalidated: HashSet<String>,
     epoch: u64,
+}
+
+#[derive(Clone)]
+struct InspectedContainer {
+    health: ContainerHealth,
+    started_at: Option<String>,
+    host_exposed_ports: Vec<(u16, String)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -699,8 +704,7 @@ impl DockerClient {
                 let Some(response) = response else {
                     {
                         let mut cache = health_cache.lock().await;
-                        cache.lifecycle_started_at.clear();
-                        cache.host_exposed_ports.clear();
+                        cache.entries.clear();
                         cache.epoch = cache.epoch.wrapping_add(1);
                     }
                     tokio::select! { _ = shutdown.changed() => { if *shutdown.borrow() { return; } }, _ = tokio::time::sleep(backoff) => {} }
@@ -717,8 +721,6 @@ impl DockerClient {
                     let mut cache = health_cache.lock().await;
                     cache.epoch = cache.epoch.wrapping_add(1);
                     cache.entries.clear();
-                    cache.lifecycle_started_at.clear();
-                    cache.host_exposed_ports.clear();
                     cache.invalidated.clear();
                 }
                 let _ = events.send(TopologyEvent {
@@ -754,8 +756,6 @@ impl DockerClient {
                                                 {
                                                     let mut cache = health_cache.lock().await;
                                                     cache.entries.remove(id);
-                                                    cache.lifecycle_started_at.remove(id);
-                                                    cache.host_exposed_ports.remove(id);
                                                     *cache.revisions.entry(id.to_string()).or_default() += 1;
                                                     cache.invalidated.insert(id.to_string());
                                                 }
@@ -790,8 +790,7 @@ impl DockerClient {
                 if disconnected {
                     {
                         let mut cache = health_cache.lock().await;
-                        cache.lifecycle_started_at.clear();
-                        cache.host_exposed_ports.clear();
+                        cache.entries.clear();
                         cache.epoch = cache.epoch.wrapping_add(1);
                     }
                     if connected_at.elapsed() >= std::time::Duration::from_secs(10) {
@@ -814,8 +813,6 @@ impl DockerClient {
     pub async fn clear_health_cache(&self) {
         let mut cache = self.health_cache.lock().await;
         cache.entries.clear();
-        cache.lifecycle_started_at.clear();
-        cache.host_exposed_ports.clear();
         cache.invalidated.clear();
         cache.epoch = cache.epoch.wrapping_add(1);
     }
@@ -829,8 +826,6 @@ impl DockerClient {
             Err(error) => {
                 let mut cache = self.health_cache.lock().await;
                 cache.entries.clear();
-                cache.lifecycle_started_at.clear();
-                cache.host_exposed_ports.clear();
                 cache.invalidated.clear();
                 cache.epoch = cache.epoch.wrapping_add(1);
                 return Err(error.into());
@@ -863,29 +858,25 @@ impl DockerClient {
                         })
                 {
                     cache
-                        .host_exposed_ports
+                        .entries
                         .get(&container.id)
-                        .cloned()
+                        .map(|(inspection, _)| inspection.host_exposed_ports.clone())
                         .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
             if container.state.is_none() {
                 container.health = Some(ContainerHealth::Unknown);
-                cache.lifecycle_started_at.remove(&container.id);
-                cache.host_exposed_ports.remove(&container.id);
             } else if !matches!(
                 container.state.as_deref(),
                 Some("running" | "paused" | "restarting")
             ) {
                 container.health = Some(ContainerHealth::Stopped);
                 cache.entries.remove(&container.id);
-                cache.lifecycle_started_at.remove(&container.id);
-                cache.host_exposed_ports.remove(&container.id);
-            } else if let Some((health, cached_at)) = cache.entries.get(&container.id)
+            } else if let Some((inspection, cached_at)) = cache.entries.get(&container.id)
                 && now.duration_since(*cached_at) < HEALTH_CACHE_TTL
             {
-                container.health = Some(*health);
+                container.health = Some(inspection.health);
             } else {
                 container.health = Some(ContainerHealth::Unknown);
             }
@@ -985,13 +976,17 @@ impl DockerClient {
             let (health, started_at, exposed_ports) = self.inspect_health(&id).await;
             let mut cache = self.health_cache.lock().await;
             if cache.epoch == epoch && cache.revisions.get(&id).copied().unwrap_or(0) == revision {
-                cache.entries.insert(id.clone(), (health, Instant::now()));
-                if let Some(started_at) = started_at {
-                    cache.lifecycle_started_at.insert(id.clone(), started_at);
-                } else {
-                    cache.lifecycle_started_at.remove(&id);
-                }
-                cache.host_exposed_ports.insert(id.clone(), exposed_ports);
+                cache.entries.insert(
+                    id.clone(),
+                    (
+                        InspectedContainer {
+                            health,
+                            started_at,
+                            host_exposed_ports: exposed_ports,
+                        },
+                        Instant::now(),
+                    ),
+                );
                 cache.invalidated.remove(&id);
                 containers[index].health = Some(health);
             }
@@ -1003,12 +998,6 @@ impl DockerClient {
             .retain(|id, _| inventory_ids.contains(id.as_str()));
         cache
             .revisions
-            .retain(|id, _| inventory_ids.contains(id.as_str()));
-        cache
-            .lifecycle_started_at
-            .retain(|id, _| inventory_ids.contains(id.as_str()));
-        cache
-            .host_exposed_ports
             .retain(|id, _| inventory_ids.contains(id.as_str()));
         cache
             .invalidated
@@ -1025,9 +1014,9 @@ impl DockerClient {
                         })
                 {
                     cache
-                        .host_exposed_ports
+                        .entries
                         .get(&container.id)
-                        .cloned()
+                        .map(|(inspection, _)| inspection.host_exposed_ports.clone())
                         .unwrap_or_default()
                 } else {
                     Vec::new()
@@ -1036,8 +1025,6 @@ impl DockerClient {
                 container.state.as_deref(),
                 Some("running" | "paused" | "restarting")
             ) {
-                cache.lifecycle_started_at.remove(&container.id);
-                cache.host_exposed_ports.remove(&container.id);
                 continue;
             }
             container.health = Some(if cache.invalidated.contains(&container.id) {
@@ -1049,7 +1036,9 @@ impl DockerClient {
                     .filter(|(_, cached_at)| {
                         Instant::now().duration_since(*cached_at) < HEALTH_CACHE_TTL
                     })
-                    .map_or(ContainerHealth::Unknown, |(health, _)| *health)
+                    .map_or(ContainerHealth::Unknown, |(inspection, _)| {
+                        inspection.health
+                    })
             });
         }
     }
@@ -1103,9 +1092,9 @@ impl DockerClient {
                         .then(|| normalize_optional_string(state.started_at.clone()))
                         .flatten()
                 });
-                let exposed = inspect
-                    .config
+                let exposed = started
                     .as_ref()
+                    .and_then(|_| inspect.config.as_ref())
                     .and_then(|config| config.exposed_ports.as_ref())
                     .map(|ports| {
                         ports
@@ -1133,7 +1122,10 @@ impl DockerClient {
         {
             return None;
         }
-        cache.lifecycle_started_at.get(id).cloned()
+        cache
+            .entries
+            .get(id)
+            .and_then(|(inspection, _)| inspection.started_at.clone())
     }
 
     fn container_info_from_summary(c: ContainerSummary) -> ContainerInfo {
