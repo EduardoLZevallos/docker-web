@@ -154,6 +154,7 @@ function App() {
     setConfig(null);
     setTopology(null);
     setSelection(null);
+    setSelectionNotice('');
     setLastSuccess(null);
     setAlertsSnapshot(null);
     setAlertsError(null);
@@ -514,6 +515,7 @@ function App() {
   const handleSelect = useCallback(
     (nextSelection: NodeSelection | null) => {
       setSelection(nextSelection);
+      if (nextSelection === null) setSelectionNotice('');
     },
     [],
   );

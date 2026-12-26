@@ -1,6 +1,6 @@
 //! Read-only, opt-in reverse proxy route projection.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     fs,
     io::Read,
     net::IpAddr,
@@ -341,7 +341,13 @@ fn collect_npm(
             continue;
         }
         valid_rows += 1;
-        let mut hostnames = host.domain_names;
+        let mut seen_hostnames = HashSet::new();
+        let mut hostnames = host
+            .domain_names
+            .into_iter()
+            .map(|hostname| hostname.to_ascii_lowercase())
+            .filter(|hostname| seen_hostnames.insert(hostname.clone()))
+            .collect::<Vec<_>>();
         hostnames.sort_unstable();
         let (mut resolution, mut container_id, mut container_name, network_name) = if host.enabled {
             resolve(
@@ -429,12 +435,30 @@ fn collect_traefik(
     overflowed: &mut bool,
 ) -> bool {
     let mut any = false;
+    let mut service_owner_counts = HashMap::<String, usize>::new();
     for container in containers {
-        let labels: BTreeMap<String, String> = container
-            .proxy_labels
-            .iter()
-            .map(|(key, value)| (key.to_ascii_lowercase(), value.trim().to_owned()))
-            .collect();
+        let labels = &container.proxy_labels;
+        if !traefik_container_enabled(labels, exposed_by_default) {
+            continue;
+        }
+        let mut declared_services = HashSet::new();
+        for key in labels.keys() {
+            for protocol in ["http", "tcp"] {
+                if let Some(service) = key
+                    .strip_prefix(&format!("traefik.{protocol}.services."))
+                    .and_then(|tail| tail.split_once(".loadbalancer.server."))
+                    .map(|(service, _)| format!("{protocol}.{service}"))
+                {
+                    declared_services.insert(service);
+                }
+            }
+        }
+        for service in declared_services {
+            *service_owner_counts.entry(service).or_default() += 1;
+        }
+    }
+    for container in containers {
+        let labels = &container.proxy_labels;
         let routers: HashSet<(String, String)> = ["http", "tcp"]
             .into_iter()
             .flat_map(|protocol| {
@@ -482,20 +506,10 @@ fn collect_traefik(
             let service_name = service.unwrap_or_default().to_ascii_lowercase();
             let service_prefix =
                 format!("traefik.{protocol}.services.{service_name}.loadbalancer.server.");
-            let service_owner_count = containers
-                .iter()
-                .filter(|candidate| {
-                    let candidate_labels: BTreeMap<_, _> = candidate
-                        .proxy_labels
-                        .iter()
-                        .map(|(key, value)| (key.to_ascii_lowercase(), value.trim().to_owned()))
-                        .collect();
-                    traefik_container_enabled(&candidate_labels, exposed_by_default)
-                        && candidate_labels
-                            .keys()
-                            .any(|key| key.starts_with(&service_prefix))
-                })
-                .count();
+            let service_owner_count = service_owner_counts
+                .get(&format!("{protocol}.{service_name}"))
+                .copied()
+                .unwrap_or_default();
             let raw_url = labels.get(&(service_prefix.clone() + "url"));
             let raw_port = labels.get(&(service_prefix.clone() + "port"));
             let raw_scheme = labels.get(&(service_prefix.clone() + "scheme"));
@@ -649,7 +663,7 @@ fn collect_traefik(
     any
 }
 
-fn traefik_container_enabled(labels: &BTreeMap<String, String>, exposed_by_default: bool) -> bool {
+fn traefik_container_enabled(labels: &HashMap<String, String>, exposed_by_default: bool) -> bool {
     let eligible = match labels.get("traefik.enable").map(String::as_str) {
         None => exposed_by_default,
         Some(value) if value.eq_ignore_ascii_case("true") => true,
@@ -767,7 +781,7 @@ fn resolve(
             .iter()
             .any(|cidr| cidr_contains(cidr, target_ip));
         return (
-            if known_local || configured_subnets.is_empty() {
+            if known_local {
                 "unresolved"
             } else {
                 "external"
@@ -929,34 +943,22 @@ fn parse_host_rule(rule: &str, expected_matcher: &str) -> Vec<String> {
     if matcher != expected_matcher {
         return Vec::new();
     }
-    let args = &rule[open + 1..close];
-    if args.contains(',') {
+    let value = rule[open + 1..close].trim();
+    if value.contains(',') || value.len() < 3 || !value.starts_with('`') || !value.ends_with('`') {
         return Vec::new();
     }
-    let mut values = Vec::new();
-    for part in args.split(',') {
-        let value = part.trim();
-        if value.len() < 3 || !value.starts_with('`') || !value.ends_with('`') {
-            return Vec::new();
-        }
-        let domain = &value[1..value.len() - 1];
-        if domain.is_empty()
-            || domain.len() > 253
-            || !domain
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-_*".contains(&b))
-        {
-            return Vec::new();
-        }
-        values.push(domain.to_ascii_lowercase());
+    let domain = &value[1..value.len() - 1];
+    if domain.is_empty()
+        || domain.len() > 253
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_*".contains(&b))
+        || domain.contains('*') && !domain.starts_with("*.")
+        || !(valid_dns_or_ip(domain) || domain.starts_with("*.") && valid_dns_or_ip(&domain[2..]))
+    {
+        return Vec::new();
     }
-    if values.is_empty() {
-        Vec::new()
-    } else {
-        values.sort();
-        values.dedup();
-        values
-    }
+    vec![domain.to_ascii_lowercase()]
 }
 
 fn parse_safe_target(url: &str) -> Option<(String, String, Option<u16>)> {
