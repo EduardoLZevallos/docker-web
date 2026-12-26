@@ -157,6 +157,7 @@ function App() {
     setConfig(null);
     setTopology(null);
     setSelection(null);
+    setSelectionNotice('');
     setLastSuccess(null);
     setAlertsSnapshot(null);
     setAlertsError(null);
@@ -521,6 +522,7 @@ function App() {
   const handleSelect = useCallback(
     (nextSelection: NodeSelection | null) => {
       setSelection(nextSelection);
+      if (nextSelection === null) setSelectionNotice('');
     },
     [],
   );
@@ -700,6 +702,7 @@ function App() {
               hostId={hostId}
               projectKey={projectKey}
               networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
+              networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
               inventoryAvailable={routeInventoryAvailable}
               onSelect={showRouteBackend}
             />

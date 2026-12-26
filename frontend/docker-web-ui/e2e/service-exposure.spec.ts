@@ -81,7 +81,7 @@ test('service_exposure_private_bindings_and_ingress_keep_evidence_separate_acros
     await replaceExport(JSON.stringify(npmExport));
     const topology = await loadTopology();
     const binding = (classification: string, address: string) => expect.objectContaining({
-      engine_id: 'default',
+      engine_id: 'local',
       container_id: bindings.id,
       kind: 'binding',
       classification,
@@ -96,7 +96,7 @@ test('service_exposure_private_bindings_and_ingress_keep_evidence_separate_acros
     });
     const ingress = (classification: string, container_id: string | null, domain: string) =>
       expect.objectContaining({
-        engine_id: 'default',
+        engine_id: 'local',
         container_id,
         kind: 'ingress',
         classification,
@@ -154,7 +154,7 @@ test('service_exposure_private_bindings_and_ingress_keep_evidence_separate_acros
     await exposureFilter.selectOption('unknown');
     await expect(unattached).toContainText(/unknown/i);
     await exposureFilter.selectOption('public');
-    await page.getByTestId('project-filter').selectOption(project);
+    await page.getByTestId('project-filter').selectOption({ label: project });
     const networkFilter = page.getByTestId('network-filter');
     await networkFilter.selectOption({ label: lan.name });
     await expect(page.getByTestId(`node-select-container-${publicBackend.id}`)).toHaveCount(0);

@@ -282,8 +282,10 @@ export function filterTopology(
     if (projectKey && (!rowContainer || composeProjectKey(rowContainer.host_id, rowContainer.compose_project ?? '') !== projectKey)) return false;
     if (publishedOnly && (!rowContainer || !hasCurrentPublishedBinding(rowContainer))) return false;
     if (selectedNetwork) {
+      if (row.engine_id !== (selectedNetwork.host_id ?? 'local')) return false;
       if (rowContainer) {
         if (!containerIsMemberOfNetwork(scopedTopology, rowContainer.id, selectedNetwork.id)) return false;
+        if (row.kind === 'ingress' && row.network_name !== selectedNetwork.name) return false;
       } else {
         const sameEngineNetworks = scopedTopology.networks.filter((network) =>
           (network.host_id ?? 'local') === (selectedNetwork.host_id ?? 'local') && network.name === row.network_name,
@@ -303,7 +305,7 @@ export function filterTopology(
   }
   const plannedServices = scopedTopology.planned_services.filter((service) =>
     (!projectKey || composeProjectKey(service.host_id, service.project) === projectKey) &&
-    !networkId && !publishedOnly &&
+    !networkId && !publishedOnly && exposureFilter === 'all' &&
     (profileStateFilter === 'all' || service.profile_state === profileStateFilter) &&
     (!normalizedQuery || `${service.project} ${service.service} ${service.profiles.join(' ')}`.toLowerCase().includes(normalizedQuery)),
   );
@@ -345,6 +347,9 @@ export function filterTopology(
     (!networkId || containerIsMemberOfNetwork(scopedTopology, container.id, networkId)) &&
     (!publishedOnly || hasCurrentPublishedBinding(container)) &&
     (exposureFilter === 'all' || exposuresByContainer.get(container.id)?.has(exposureFilter)),
+  );
+  const visibleDetachedExposures = scopedExposures.filter((row) =>
+    row.container_id === null && (exposureFilter === 'all' || row.classification === exposureFilter),
   );
   const mountedContainersByVolume = new Map<string, Set<string>>();
   const mountedVolumesByContainer = new Map<string, Set<string>>();
@@ -459,7 +464,10 @@ export function filterTopology(
       volumes,
       edges,
       planned_services: plannedServices,
-      exposures: scopedExposures.filter((row) => !row.container_id || matchedContainerIds.has(row.container_id)),
+      exposures: [
+        ...scopedExposures.filter((row) => row.container_id !== null && matchedContainerIds.has(row.container_id)),
+        ...visibleDetachedExposures,
+      ],
       proxy_routes: scopedTopology.proxy_routes.filter((route) => scopedExposures.some((row) =>
         row.kind === 'ingress' && row.engine_id === route.engine_id && row.ingress?.provider === route.provider &&
         row.ingress.proxy_id === route.proxy_id && row.ingress.route_id === route.id &&
@@ -472,7 +480,7 @@ export function filterTopology(
     networkId,
     publishedOnly,
     exposureFilter,
-    hasMatches: matchedContainers.length > 0 || volumes.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
+    hasMatches: matchedContainers.length > 0 || visibleDetachedExposures.length > 0 || volumes.length > 0 || plannedServices.length > 0 || directNetworkIds.size > 0 || Boolean(networkId && allNetworkIds.has(networkId)) || Boolean(pinnedNetworkId && allNetworkIds.has(pinnedNetworkId)),
     totalContainers,
     totalNetworks,
     visibleContainers: matchedContainers.length,
