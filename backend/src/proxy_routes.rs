@@ -116,6 +116,7 @@ pub fn collect(
     for source in sources {
         match source.provider.as_str() {
             "traefik" => {
+                let proxy_id = source.proxy_id.as_deref().unwrap_or("traefik");
                 if !inventory_available {
                     statuses.push(ProxyRouteSourceStatus {
                         engine_id: engine_id.into(),
@@ -130,11 +131,9 @@ pub fn collect(
                     });
                     continue;
                 }
-                let proxy_id = source.proxy_id.as_deref().unwrap_or("traefik");
                 let found = collect_traefik(
                     engine_id,
-                    proxy_id,
-                    source.exposed_by_default,
+                    source,
                     containers,
                     networks,
                     visibility,
@@ -162,7 +161,6 @@ pub fn collect(
                     engine_id,
                 );
                 routes.extend(found_routes);
-                let status = status;
                 statuses.push(status);
             }
             _ => {}
@@ -426,14 +424,15 @@ fn collect_npm(
 
 fn collect_traefik(
     engine_id: &str,
-    proxy_id: &str,
-    exposed_by_default: bool,
+    source: &ProxyRouteSource,
     containers: &[ContainerInfo],
     networks: &[NetworkInfo],
     visibility: &[ProxyRouteVisibility],
     routes: &mut Vec<ProxyRoute>,
     overflowed: &mut bool,
 ) -> bool {
+    let proxy_id = source.proxy_id.as_deref().unwrap_or("traefik");
+    let exposed_by_default = source.exposed_by_default;
     let mut any = false;
     let mut service_owner_counts = HashMap::<String, usize>::new();
     for container in containers {
@@ -601,7 +600,7 @@ fn collect_traefik(
                 };
             any = true;
             let id = router.clone();
-            let enabled = traefik_container_enabled(&labels, exposed_by_default)
+            let enabled = traefik_container_enabled(labels, exposed_by_default)
                 && (protocol != "tcp"
                     || labels
                         .get(&format!("traefik.tcp.routers.{router}.tls"))

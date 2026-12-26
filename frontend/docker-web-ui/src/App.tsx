@@ -694,6 +694,7 @@ function App() {
               hostId={hostId}
               projectKey={projectKey}
               networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
+              networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
               inventoryAvailable={routeInventoryAvailable}
               onSelect={showRouteBackend}
             />

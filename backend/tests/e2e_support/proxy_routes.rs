@@ -1,0 +1,192 @@
+use std::{collections::HashMap, time::Duration};
+
+use bollard::{
+    container::{Config as ContainerConfig, CreateContainerOptions},
+    models::HostConfig,
+    query_parameters::{InspectContainerOptions, StartContainerOptions},
+};
+use serde_json::{Value, json};
+
+use super::{E2eHarness, HarnessOverrides, PROXY_ROUTE_EXPORT_PATH, fixtures};
+
+async fn create_proxy_target(
+    h: &E2eHarness,
+    name: &str,
+    labels: HashMap<String, String>,
+) -> String {
+    let id = h
+        .docker
+        .create_container(
+            Some(CreateContainerOptions {
+                name: h.unique_name(name),
+                platform: None,
+            }),
+            ContainerConfig {
+                image: Some(fixtures::IMAGE.to_owned()),
+                cmd: Some(vec!["sh".into(), "-c".into(), "sleep 3600".into()]),
+                exposed_ports: Some(HashMap::from([("8080/tcp".into(), HashMap::new())])),
+                labels: Some(labels),
+                host_config: Some(HostConfig {
+                    network_mode: Some("bridge".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .id;
+    h.docker
+        .start_container(&id, None::<StartContainerOptions>)
+        .await
+        .unwrap_or_else(|error| panic!("start proxy target fixture: {error}"));
+    id
+}
+
+fn export(generated_at: &str, hosts: Vec<Value>) -> String {
+    json!({"schema_version":1,"generated_at":generated_at,"proxy_hosts":hosts}).to_string()
+}
+
+#[tokio::test]
+async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitized_and_resolved() {
+    // GIVEN a real isolated Docker Engine, one Traefik-labelled target, and an NPM export fixture
+    let generated_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let sources = json!([
+        {"provider":"traefik","proxy_id":"fixture-traefik"},
+        {"provider":"nginx_proxy_manager","proxy_id":"fixture-npm","path":PROXY_ROUTE_EXPORT_PATH,"network":"bridge"}
+    ]);
+    let overrides = HarnessOverrides::new()
+        .config("proxy_route_sources", sources.to_string())
+        .proxy_route_export(export(&generated_at, Vec::new()));
+
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let mut labels = h.labels();
+            labels.extend([
+                ("traefik.enable".into(), "true".into()),
+                ("traefik.http.routers.web.rule".into(), "Host(`proxy-e2e.test`)".into()),
+                ("traefik.http.routers.web.service".into(), "web".into()),
+                ("traefik.http.services.web.loadbalancer.server.port".into(), "8080".into()),
+                ("traefik.http.services.web.loadbalancer.server.scheme".into(), "http".into()),
+            ]);
+            let target_id = create_proxy_target(h, "proxy-target", labels).await;
+            let inspect = fixtures::inspect(h, &target_id).await;
+            let address = inspect
+                .network_settings
+                .as_ref()
+                .and_then(|settings| settings.networks.as_ref())
+                .and_then(|networks| networks.get("bridge"))
+                .and_then(|network| network.ip_address.as_deref())
+                .expect("running fixture has a bridge address")
+                .to_owned();
+            let export_path = h.proxy_export_path().expect("NPM export is mounted");
+            let rows = vec![
+                json!({"id":43,"enabled":true,"domain_names":["npm-e2e.test","NPM-E2E.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080}),
+                json!({"id":44,"enabled":false,"domain_names":["disabled-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080}),
+                json!({"id":45,"enabled":true,"domain_names":["external-e2e.test"],"forward_scheme":"http","forward_host":"203.0.113.10","forward_port":8080}),
+                json!({"id":46,"enabled":true,"domain_names":["malformed-e2e.test"],"forward_scheme":"ftp","forward_host":address,"forward_port":8080}),
+            ];
+            std::fs::write(&export_path, export(&generated_at, rows)).unwrap();
+
+            // WHEN the API projects the live inventory and configured provider export
+            let end = tokio::time::Instant::now() + Duration::from_secs(20);
+            let topology = loop {
+                let body = fixtures::topology(h).await;
+                let routes = body["proxy_routes"].as_array().unwrap();
+                if routes.iter().any(|route| route["id"] == "web") {
+                    break body;
+                }
+                assert!(tokio::time::Instant::now() < end, "routes did not converge: {body}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+
+            // THEN unique matches resolve, disabled and invalid rows stay hidden or unresolved,
+            // external provenance remains visible, and private labels never reach the response
+            let routes = topology["proxy_routes"].as_array().unwrap();
+            let traefik = routes.iter().find(|route| route["provider"] == "traefik").unwrap();
+            assert_eq!(traefik["engine_id"], "local");
+            assert_eq!(traefik["resolution"], "resolved");
+            assert_eq!(traefik["container_id"], target_id);
+            let npm = routes.iter().find(|route| route["id"] == "43").unwrap();
+            assert_eq!(npm["resolution"], "resolved");
+            assert_eq!(npm["hostnames"].as_array().unwrap().len(), 1);
+            assert!(!routes.iter().any(|route| route["id"] == "44"));
+            assert!(!routes.iter().any(|route| route["id"] == "46"));
+            let external = routes.iter().find(|route| route["id"] == "45").unwrap();
+            assert_eq!(external["resolution"], "external");
+            let response = serde_json::to_string(&topology).unwrap();
+            assert!(!response.contains("traefik.http.services.web"));
+            assert!(!response.contains("E2E_PROXY_ROUTE_EXPORT_FILE"));
+
+            // WHEN the mounted NPM export becomes stale and then malformed
+            let stale = time::OffsetDateTime::now_utc() - time::Duration::minutes(20);
+            let stale = stale
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+            std::fs::write(&export_path, export(&stale, vec![json!({"id":47,"enabled":true,"domain_names":["stale-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080})])).unwrap();
+            let stale_topology = fixtures::topology(h).await;
+            assert!(stale_topology["proxy_routes"].as_array().unwrap().iter().any(|route| route["id"] == "47" && route["freshness"] == "stale"));
+            std::fs::write(&export_path, "{not-json").unwrap();
+            let invalid_topology = fixtures::topology(h).await;
+            assert!(invalid_topology["proxy_route_sources"].as_array().unwrap().iter().any(|source| source["provider"] == "nginx_proxy_manager" && source["state"] == "invalid"));
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn given_target_only_on_secondary_engine_when_default_routes_are_collected_then_no_cross_engine_match_occurs()
+ {
+    // GIVEN two isolated engines and an NPM export whose target exists only on the secondary engine
+    let generated_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let sources = json!([{"provider":"nginx_proxy_manager","proxy_id":"fixture-npm","path":PROXY_ROUTE_EXPORT_PATH,"network":"bridge"}]);
+    let overrides = HarnessOverrides::new()
+        .with_engine_count(2)
+        .config("proxy_route_sources", sources.to_string())
+        .proxy_route_export(export(&generated_at, Vec::new()));
+
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let beta = h.second_docker.as_ref().expect("second engine configured");
+            let mut labels = h.labels();
+            labels.insert("com.docker-web.e2e.fixture".into(), "proxy-scope".into());
+            let target_id = beta
+                .create_container(
+                    Some(CreateContainerOptions { name: h.unique_name("beta-only-proxy-target"), platform: None }),
+                    ContainerConfig {
+                        image: Some(fixtures::IMAGE.to_owned()),
+                        cmd: Some(vec!["sh".into(), "-c".into(), "sleep 3600".into()]),
+                        exposed_ports: Some(HashMap::from([("8080/tcp".into(), HashMap::new())])),
+                        labels: Some(labels),
+                        host_config: Some(HostConfig { network_mode: Some("bridge".into()), ..Default::default() }),
+                        ..Default::default()
+                    },
+                ).await.unwrap().id;
+            beta.start_container(&target_id, None::<StartContainerOptions>)
+                .await
+                .unwrap();
+            let inspect = beta
+                .inspect_container(&target_id, None::<InspectContainerOptions>)
+                .await
+                .unwrap();
+            let address = inspect.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()).and_then(|networks| networks.get("bridge")).and_then(|network| network.ip_address.as_deref()).unwrap().to_owned();
+            let export_path = h.proxy_export_path().expect("NPM export is mounted");
+            std::fs::write(&export_path, export(&generated_at, vec![json!({"id":88,"enabled":true,"domain_names":["beta-only-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080})])).unwrap();
+
+            // WHEN the API projects routes using the authoritative default-engine snapshot
+            let topology = fixtures::topology(h).await;
+            let route = topology["proxy_routes"].as_array().unwrap().iter().find(|route| route["id"] == "88").unwrap();
+
+            // THEN Beta's container is not used to resolve a route owned by the default engine
+            assert_eq!(route["engine_id"], "alpha");
+            assert_eq!(route["resolution"], "unresolved");
+            assert!(route["container_id"].is_null());
+        })
+    }).await;
+}

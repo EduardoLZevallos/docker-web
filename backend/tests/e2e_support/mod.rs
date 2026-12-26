@@ -34,6 +34,7 @@ pub mod fixtures;
 pub mod lifecycle;
 pub mod metrics;
 pub mod multi_host;
+pub mod proxy_routes;
 pub mod resilience;
 pub mod shutdown;
 pub mod tls;

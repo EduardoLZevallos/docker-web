@@ -10,6 +10,7 @@ interface Props {
   hostId: string;
   projectKey: string;
   networkName: string;
+  networkHostId: string | null;
   inventoryAvailable: boolean;
   onSelect: (route: ProxyRoute) => void;
 }
@@ -40,14 +41,16 @@ function formatUpstream({ scheme, host, port }: ProxyRoute['upstream']): string 
   return `${scheme}://${address}${port ? `:${port}` : ''}`;
 }
 
-export default function ProxyRoutesPanel({ routes, sources, containers, hostId, projectKey, networkName, inventoryAvailable, onSelect }: Props) {
+export default function ProxyRoutesPanel({ routes, sources, containers, hostId, projectKey, networkName, networkHostId, inventoryAvailable, onSelect }: Props) {
   const inventory = useMemo(() => new Map(containers.map((container) => [container.id, container])), [containers]);
   const filtered = Boolean(hostId || projectKey || networkName);
   const visibleRoutes = filtered ? routes.filter((route) => {
     const container = route.container_id ? inventory.get(route.container_id) : undefined;
     return (!hostId || route.engine_id === hostId) &&
       (!projectKey || (container?.compose_project && composeProjectKey(container.host_id ?? null, container.compose_project) === projectKey)) &&
-      (!networkName || route.network_name === networkName);
+      (!networkName || (!networkHostId || route.engine_id === networkHostId) && Boolean(
+        container && route.network_name === networkName && container.networks[networkName],
+      ));
   }) : routes;
 
   return (
