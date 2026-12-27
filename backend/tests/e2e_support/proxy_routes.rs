@@ -24,7 +24,10 @@ async fn create_proxy_target(
             ContainerConfig {
                 image: Some(fixtures::IMAGE.to_owned()),
                 cmd: Some(vec!["sh".into(), "-c".into(), "sleep 3600".into()]),
-                exposed_ports: Some(HashMap::from([("8080/tcp".into(), HashMap::new())])),
+                exposed_ports: Some(HashMap::from([
+                    ("8080/tcp".into(), HashMap::new()),
+                    ("8443/tcp".into(), HashMap::new()),
+                ])),
                 labels: Some(labels),
                 host_config: Some(HostConfig {
                     network_mode: Some("bridge".into()),
@@ -76,6 +79,10 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
                 ("traefik.http.routers.web.service".into(), "web".into()),
                 ("traefik.http.services.web.loadbalancer.server.port".into(), "8080".into()),
                 ("traefik.http.services.web.loadbalancer.server.scheme".into(), "http".into()),
+                ("traefik.tcp.routers.secure.rule".into(), "HostSNI(`secure-proxy-e2e.test`)".into()),
+                ("traefik.tcp.routers.secure.service".into(), "secure".into()),
+                ("traefik.tcp.routers.secure.tls".into(), "true".into()),
+                ("traefik.tcp.services.secure.loadbalancer.server.port".into(), "8443".into()),
             ]);
             let target_id = create_proxy_target(h, "proxy-target", labels).await;
             let inspect = fixtures::inspect(h, &target_id).await;
@@ -95,6 +102,7 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
                 json!({"id":46,"enabled":true,"domain_names":["malformed-e2e.test"],"forward_scheme":"ftp","forward_host":address,"forward_port":8080}),
                 json!({"id":48,"enabled":true,"domain_names":["duplicate-one-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080}),
                 json!({"id":48,"enabled":true,"domain_names":["duplicate-two-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":8080}),
+                json!({"id":49,"enabled":true,"domain_names":["unknown-port-e2e.test"],"forward_scheme":"http","forward_host":address,"forward_port":9999}),
             ];
             std::fs::write(&export_path, export(&generated_at, rows)).unwrap();
 
@@ -117,6 +125,10 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
             assert_eq!(traefik["engine_id"], "local");
             assert_eq!(traefik["resolution"], "resolved");
             assert_eq!(traefik["container_id"], target_id);
+            let tcp = routes.iter().find(|route| route["id"] == "secure").unwrap();
+            assert_eq!(tcp["resolution"], "resolved");
+            assert_eq!(tcp["upstream"]["scheme"], "tcp");
+            assert_eq!(tcp["hostnames"], json!(["secure-proxy-e2e.test"]));
             let npm = routes.iter().find(|route| route["id"] == "43").unwrap();
             assert_eq!(npm["resolution"], "resolved");
             assert_eq!(npm["hostnames"].as_array().unwrap().len(), 1);
@@ -128,6 +140,9 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
             assert!(!routes.iter().any(|route| route["id"] == "46"));
             let external = routes.iter().find(|route| route["id"] == "45").unwrap();
             assert_eq!(external["resolution"], "external");
+            let unknown_port = routes.iter().find(|route| route["id"] == "49").unwrap();
+            assert_eq!(unknown_port["resolution"], "unresolved");
+            assert!(unknown_port["container_id"].is_null());
             let duplicate_routes = routes.iter().filter(|route| route["id"] == "48").collect::<Vec<_>>();
             assert_eq!(duplicate_routes.len(), 2);
             assert!(duplicate_routes.iter().all(|route| route["resolution"] == "ambiguous" && route["container_id"].is_null()));
@@ -147,6 +162,13 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
             std::fs::write(&export_path, "{not-json").unwrap();
             let invalid_topology = fixtures::topology(h).await;
             assert!(invalid_topology["proxy_route_sources"].as_array().unwrap().iter().any(|source| source["provider"] == "nginx_proxy_manager" && source["state"] == "invalid"));
+            let future = time::OffsetDateTime::now_utc() + time::Duration::minutes(10);
+            let future = future
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap();
+            std::fs::write(&export_path, export(&future, Vec::new())).unwrap();
+            let future_topology = fixtures::topology(h).await;
+            assert!(future_topology["proxy_route_sources"].as_array().unwrap().iter().any(|source| source["provider"] == "nginx_proxy_manager" && source["state"] == "invalid" && source["diagnostic"] == "Export timestamp is in the future."));
         })
     })
     .await;
