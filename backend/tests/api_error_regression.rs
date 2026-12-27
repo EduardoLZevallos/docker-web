@@ -165,6 +165,8 @@ fn multi_engine_config(socket_dir: &std::path::Path) -> Config {
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     }
 }
@@ -182,6 +184,8 @@ fn broken_socket_client() -> (tempfile::TempDir, DockerClient) {
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -275,6 +279,8 @@ async fn topology_inspect_failures_preserve_inventory_and_respect_collection_bud
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -404,6 +410,8 @@ async fn configure_routes_registers_runtime_config_endpoint() {
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     };
     let app = test::init_service(

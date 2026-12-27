@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import AlertsPanel from './components/AlertsPanel';
 import DetailsPanel from './components/DetailsPanel';
+import ProxyRoutesPanel from './components/ProxyRoutesPanel';
 import GraphVisualization from './components/GraphVisualization';
 import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
@@ -14,6 +15,7 @@ import type {
   AuthStatus,
   LastSuccess,
   NodeSelection,
+  ProxyRoute,
   RuntimeConfig,
   ThemeName,
   Topology,
@@ -78,6 +80,7 @@ function App() {
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
+  const [selectionNotice, setSelectionNotice] = useState('');
   const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
@@ -121,6 +124,21 @@ function App() {
     setSelection({ kind: 'container', id: alert.resource_id, hostId: alert.engine_id });
   }, []);
 
+  const showRouteBackend = useCallback((route: ProxyRoute) => {
+    if (!route.container_id) return;
+    const container = topology?.containers.find((item) => item.id === route.container_id);
+    setQuery('');
+    setHostId(route.engine_id);
+    setNetworkId('');
+    setProjectKey(container?.compose_project
+      ? composeProjectKey(container.host_id ?? null, container.compose_project)
+      : '');
+    setPublishedOnly(false);
+    setProfileStateFilter('all');
+    setSelection({ kind: 'container', id: route.container_id, hostId: route.engine_id });
+    setSelectionNotice(`Showing ${container?.name ?? route.container_name ?? 'container'} from the reverse proxy route.`);
+  }, [topology]);
+
   const invalidateSession = useCallback(() => {
     authStatusRequestRef.current += 1;
     authenticatedRef.current = false;
@@ -136,6 +154,7 @@ function App() {
     setConfig(null);
     setTopology(null);
     setSelection(null);
+    setSelectionNotice('');
     setLastSuccess(null);
     setAlertsSnapshot(null);
     setAlertsError(null);
@@ -496,6 +515,7 @@ function App() {
   const handleSelect = useCallback(
     (nextSelection: NodeSelection | null) => {
       setSelection(nextSelection);
+      if (nextSelection === null) setSelectionNotice('');
     },
     [],
   );
@@ -632,6 +652,10 @@ function App() {
   const topologySummary = filtersActive
     ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${volumeTotal}${plannedSummary}`
     : `${containerTotal} · ${networkTotal}${volumeTotal}${plannedSummary}`;
+  const routeEngineId = topology?.proxy_route_sources[0]?.engine_id;
+  const routeInventoryAvailable = Boolean(
+    !topologyError && routeEngineId && topology?.hosts.some((host) => host.id === routeEngineId && host.online),
+  );
 
   return (
     <div
@@ -662,6 +686,20 @@ function App() {
             currentContainerIds={currentContainerIds}
             onSelect={showAlertResource}
           />
+          {topology && (topology.proxy_routes.length > 0 || topology.proxy_route_sources.length > 0) && (
+            <ProxyRoutesPanel
+              routes={topology.proxy_routes}
+              sources={topology.proxy_route_sources}
+              containers={topology.containers}
+              hostId={hostId}
+              projectKey={projectKey}
+              networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
+              networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
+              inventoryAvailable={routeInventoryAvailable}
+              onSelect={showRouteBackend}
+            />
+          )}
+          {selectionNotice && <div className="notice notice-info" role="status" data-testid="selection-reconciled-notice">{selectionNotice}</div>}
           {authError && <div className="notice notice-error" role="alert">{authError}</div>}
           {isInitialLoad && (
             <div

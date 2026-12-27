@@ -43,6 +43,8 @@ fn tls_config(endpoint: String, cert_dir: &Path, missing_client_credentials: boo
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
         auth: None,
     }
 }

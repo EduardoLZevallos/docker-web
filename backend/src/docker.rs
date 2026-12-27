@@ -1410,6 +1410,19 @@ impl DockerClient {
         let shares_namespace = network_mode
             .as_deref()
             .is_some_and(|mode| mode.starts_with("container:"));
+        let labels = c.labels.unwrap_or_default();
+        let compose_project = labels
+            .get("com.docker.compose.project")
+            .cloned()
+            .and_then(|value| normalize_optional_string(Some(value)));
+        let compose_service = labels
+            .get("com.docker.compose.service")
+            .cloned()
+            .and_then(|value| normalize_optional_string(Some(value)));
+        let compose_oneoff = labels
+            .get("com.docker.compose.oneoff")
+            .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let proxy_labels = allowlisted_traefik_labels(labels);
         ContainerInfo {
             host_id: None,
             id: c.id.unwrap_or_default(),
@@ -1422,21 +1435,10 @@ impl DockerClient {
                 .trim_start_matches('/')
                 .to_string(),
             image: c.image.unwrap_or_default(),
-            compose_project: c
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("com.docker.compose.project").cloned())
-                .and_then(|value| normalize_optional_string(Some(value))),
-            compose_service: c
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("com.docker.compose.service").cloned())
-                .and_then(|value| normalize_optional_string(Some(value))),
-            compose_oneoff: c
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get("com.docker.compose.oneoff"))
-                .is_some_and(|value| value.eq_ignore_ascii_case("true")),
+            compose_project,
+            compose_service,
+            proxy_labels,
+            compose_oneoff,
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
             health: None,
@@ -1580,6 +1582,41 @@ impl DockerClient {
     }
 }
 
+fn allowlisted_traefik_labels(labels: HashMap<String, String>) -> HashMap<String, String> {
+    let mut projected = HashMap::new();
+    for (key, value) in labels {
+        let normalized = key.to_ascii_lowercase();
+        let allowed = normalized == "traefik.enable"
+            || normalized == "traefik.docker.network"
+            || ["traefik.http.routers.", "traefik.tcp.routers."]
+                .iter()
+                .any(|prefix| {
+                    normalized.strip_prefix(prefix).is_some_and(|tail| {
+                        tail.split_once('.').is_some_and(|(name, field)| {
+                            !name.is_empty() && matches!(field, "rule" | "service" | "tls")
+                        })
+                    })
+                })
+            || ["traefik.http.services.", "traefik.tcp.services."]
+                .iter()
+                .any(|prefix| {
+                    normalized.strip_prefix(prefix).is_some_and(|tail| {
+                        tail.split_once(".loadbalancer.server.")
+                            .is_some_and(|(name, field)| {
+                                !name.is_empty() && matches!(field, "port" | "scheme" | "url")
+                            })
+                    })
+                });
+        if !allowed {
+            continue;
+        }
+        if projected.insert(normalized.clone(), value).is_some() {
+            projected.insert(normalized, "__ambiguous_case_alias__".into());
+        }
+    }
+    projected
+}
+
 /// A port mapping exposed by a container.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct PortInfo {
@@ -1641,6 +1678,9 @@ pub struct ContainerInfo {
     pub compose_project: Option<String>,
     /// Docker Compose service label, when the container belongs to a Compose service.
     pub compose_service: Option<String>,
+    /// Allowlisted Traefik Docker-provider labels, never serialized to clients.
+    #[serde(skip)]
+    pub(crate) proxy_labels: HashMap<String, String>,
     /// Whether Compose marked this container as a one-off `compose run` container.
     pub compose_oneoff: bool,
     /// Human-readable Docker status string.

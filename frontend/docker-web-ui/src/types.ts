@@ -10,6 +10,8 @@ export type {
   IpamConfig,
   Network,
   PlannedService,
+  ProxyRoute,
+  ProxyRouteSource,
   ComposeDiagnostic,
   RuntimeConfig,
   ThemeName,

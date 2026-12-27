@@ -127,6 +127,41 @@ export type AlertItem = v.InferOutput<typeof alertSchema>;
 export type AlertsSnapshot = v.InferOutput<typeof alertsSchema>;
 export type ContainerMetrics = v.InferOutput<typeof containerMetricsSchema>;
 
+const proxyProviderSchema = v.picklist(['traefik', 'nginx_proxy_manager']);
+const proxyVisibilitySchema = v.picklist(['lan_only', 'public']);
+const proxyRouteSchema = v.object({
+  engine_id: v.string(),
+  id: v.string(),
+  provider: proxyProviderSchema,
+  proxy_id: v.string(),
+  hostnames: v.array(v.string()),
+  upstream: v.object({ scheme: v.string(), host: v.string(), port: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(65_535)) }),
+  source: v.string(),
+  freshness: v.picklist(['fresh', 'stale']),
+  enabled: v.boolean(),
+  resolution: v.picklist(['resolved', 'external', 'unresolved', 'ambiguous']),
+  container_id: nullableString,
+  container_name: nullableString,
+  network_name: nullableString,
+  diagnostic: optionalNullableString,
+  visibility: v.optional(v.nullable(proxyVisibilitySchema), null),
+});
+const proxyRouteSourceSchema = v.object({
+  engine_id: v.string(),
+  provider: v.union([proxyProviderSchema, v.literal('configured')]),
+  source: v.string(),
+  state: v.picklist(['disabled', 'empty', 'fresh', 'stale', 'unavailable', 'invalid']),
+  observed_at: nullableString,
+  diagnostic: optionalNullableString,
+});
+const proxyRouteVisibilitySchema = v.object({
+  engine_id: v.string(), provider: proxyProviderSchema, proxy_id: v.string(),
+  route_id: v.string(), visibility: proxyVisibilitySchema,
+});
+
+export type ProxyRoute = v.InferOutput<typeof proxyRouteSchema>;
+export type ProxyRouteSource = v.InferOutput<typeof proxyRouteSourceSchema>;
+
 const topologyEdgeSchema = v.object({
   source: v.string(),
   target: v.string(),
@@ -160,6 +195,9 @@ export const topologySchema = v.object({
   volumes: v.optional(v.array(volumeSchema), []),
   volume_inventory_degraded: v.optional(v.boolean(), false),
   health_inventory_degraded: v.optional(v.boolean(), false),
+  proxy_routes: v.optional(v.array(proxyRouteSchema), []),
+  proxy_route_sources: v.optional(v.array(proxyRouteSourceSchema), []),
+  proxy_route_visibility: v.optional(v.array(proxyRouteVisibilitySchema), []),
   edges: v.array(topologyEdgeSchema),
   hosts: v.optional(v.array(engineSchema), []),
   timestamp: v.string(),
