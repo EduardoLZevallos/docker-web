@@ -427,7 +427,7 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
             {container.network_mode === 'host' && <div className="details-grid-wide">
               <dt>Host network listeners</dt>
               <dd data-testid="details-host-listeners">
-                {hostListenerSources.map((source) => <span className="listener-source-state" key={source.engine_id} data-testid={`host-listener-source-${source.engine_id}`}>{source.engine_id}: {source.state}{source.sampled_at ? ` · sampled ${source.sampled_at}` : ''}</span>)}
+                {hostListenerSources.filter((source) => source.engine_id === container.host_id).map((source) => <span className="listener-source-state" key={source.engine_id} data-testid={`host-listener-source-${source.engine_id}`}>{source.engine_id}: {source.state}{source.sampled_at ? ` · sampled ${source.sampled_at}` : ''}</span>)}
                 {hostListeners.length === 0 ? <p>No host listener records for this container.</p> : <ul className="compact-list">{hostListeners.map((listener, index) => <li key={`${listener.engine_id}:${listener.port}:${listener.protocol}:${index}`} data-testid={`details-host-listener-${listener.provenance}-${index}`}><strong>{listener.provenance}</strong> · {listener.address ?? 'bind address unknown'}:{listener.port}/{listener.protocol}{listener.socket_state ? ` · ${listener.socket_state === 'tcp_listen' ? 'TCP LISTEN' : 'UDP bound'}` : ''} · attribution {listener.attribution}{listener.description ? ` · ${listener.description}` : ''}</li>)}</ul>}
                 <p className="details-note">Host listeners are separate from Docker published port mappings. A bind address does not prove public reachability.</p>
               </dd>

@@ -166,7 +166,7 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
 
     // THEN the route follows project filters and an invalid export does not erase Docker or Traefik data
     const projectFilter = page.getByTestId('project-filter');
-    await projectFilter.selectOption('marketing-fixture');
+    await projectFilter.selectOption({ label: 'marketing-fixture' });
     await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toHaveCount(0);
     await projectFilter.selectOption('');
     await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toBeVisible();

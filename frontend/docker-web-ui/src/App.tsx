@@ -160,6 +160,7 @@ function App() {
     setConfig(null);
     setTopology(null);
     setSelection(null);
+    setSelectionNotice('');
     setLastSuccess(null);
     setAlertsSnapshot(null);
     setAlertsError(null);
@@ -485,14 +486,20 @@ function App() {
     () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
     [display],
   );
+  const visibleHostListenerSources = display?.topology.host_listener_sources.filter((source) =>
+    !hostId || source.engine_id === hostId,
+  ) ?? [];
   const visibleHostListeners = useMemo(() => {
     if (!display) return [];
-    const restricted = Boolean(hostId || networkId || projectKey || query.trim() || publishedOnly);
+    const restricted = Boolean(
+      networkId || projectKey || query.trim() || publishedOnly
+      || exposureFilter !== 'all' || profileStateFilter !== 'all',
+    );
     return display.topology.host_listeners.filter((listener) =>
       (listener.container_id !== null && visibleContainerIds.has(listener.container_id))
-      || (!restricted && listener.container_id === null),
+      || (!restricted && listener.container_id === null && (!hostId || listener.engine_id === hostId)),
     );
-  }, [display, hostId, networkId, projectKey, query, publishedOnly, visibleContainerIds]);
+  }, [display, hostId, networkId, projectKey, query, publishedOnly, exposureFilter, profileStateFilter, visibleContainerIds]);
   const exposureCount = display?.topology.exposures.length ?? 0;
   const visibleNetworkMemberCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -582,6 +589,7 @@ function App() {
   const handleSelect = useCallback(
     (nextSelection: NodeSelection | null) => {
       setSelection(nextSelection);
+      if (nextSelection === null) setSelectionNotice('');
     },
     [],
   );
@@ -761,6 +769,7 @@ function App() {
               hostId={hostId}
               projectKey={projectKey}
               networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
+              networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
               inventoryAvailable={routeInventoryAvailable}
               onSelect={showRouteBackend}
             />
@@ -901,7 +910,7 @@ function App() {
               containers={display?.topology.containers ?? []}
               exposures={display?.topology.exposures ?? []}
               hostListeners={visibleHostListeners}
-              hostListenerSources={display?.topology.host_listener_sources ?? []}
+              hostListenerSources={visibleHostListenerSources}
               networks={display?.topology.networks ?? []}
               hosts={topology?.hosts ?? []}
               selection={selection}
@@ -917,7 +926,7 @@ function App() {
               containers={display?.topology.containers ?? []}
               exposures={display?.topology.exposures ?? []}
               hostListeners={visibleHostListeners}
-              hostListenerSources={display?.topology.host_listener_sources ?? []}
+              hostListenerSources={visibleHostListenerSources}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
               volumes={display?.topology.volumes ?? []}
@@ -936,7 +945,7 @@ function App() {
                 topology={freshListenerTopology}
                 exposureRows={display?.topology.exposures ?? []}
                 hostListeners={visibleHostListeners.filter((listener) => listener.container_id === selection.id)}
-                hostListenerSources={display?.topology.host_listener_sources ?? []}
+                hostListenerSources={visibleHostListenerSources}
                 visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectKey={projectKey || null}

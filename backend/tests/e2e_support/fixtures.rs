@@ -44,7 +44,11 @@ pub fn fixture_labels(h: &E2eHarness, category: &str) -> HashMap<String, String>
 }
 
 pub async fn ensure_image(h: &E2eHarness) {
-    let mut stream = h.docker.create_image(
+    ensure_image_on_engine(&h.docker).await;
+}
+
+pub async fn ensure_image_on_engine(docker: &Docker) {
+    let mut stream = docker.create_image(
         Some(bollard::image::CreateImageOptions {
             from_image: IMAGE,
             ..Default::default()

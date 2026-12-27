@@ -699,22 +699,16 @@ impl Config {
                 "At most one Traefik Docker-label source may be configured per engine".into(),
             ));
         }
-        let mut visibility_keys = std::collections::HashSet::new();
         if config.proxy_route_visibility.iter().any(|item| {
             !matches!(item.provider.as_str(), "traefik" | "nginx_proxy_manager")
                 || !matches!(item.visibility.as_str(), "lan_only" | "public")
                 || (item.engine_id != "default" && !engine_ids.contains(&item.engine_id.as_str()))
                 || !valid_compose_identifier(&item.proxy_id)
                 || !valid_compose_identifier(&item.route_id)
-                || !visibility_keys.insert((
-                    item.engine_id.clone(),
-                    item.provider.clone(),
-                    item.proxy_id.clone(),
-                    item.route_id.clone(),
-                ))
         }) {
             return Err(ConfigError::ValidationError(
-                "Proxy route visibility requires unique default-engine keys and lan_only/public intent".into(),
+                "Proxy route visibility requires a configured Engine ID and lan_only/public intent"
+                    .into(),
             ));
         }
 

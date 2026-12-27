@@ -474,6 +474,11 @@ fn load_with_actual_engine_exposure_keys_returns_config() {
             proxy_id: edge
             route_id: app
             visibility: public
+          - engine_id: alpha
+            provider: traefik
+            proxy_id: edge
+            route_id: app
+            visibility: lan_only
     "#;
     let (_dir, config_path) = create_test_config(content);
 
@@ -483,4 +488,5 @@ fn load_with_actual_engine_exposure_keys_returns_config() {
     // THEN both exposure settings retain their explicit Engine key
     assert_eq!(config.exposure_lan_networks[0].engine_id, "alpha");
     assert_eq!(config.proxy_route_visibility[0].engine_id, "alpha");
+    assert_eq!(config.proxy_route_visibility.len(), 2);
 }

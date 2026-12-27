@@ -164,11 +164,20 @@ async fn host_listener_projection(
         };
         let path = source.path.clone();
         let sample_engine_id = engine_id.to_owned();
+        let accepts_default_alias = source.engine_id == "default";
         let collected = tokio::time::timeout(
             Duration::from_millis(500),
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                crate::host_listeners::collect(std::path::Path::new(&path), &sample_engine_id)
+                if accepts_default_alias {
+                    crate::host_listeners::collect_for_engines(
+                        std::path::Path::new(&path),
+                        &sample_engine_id,
+                        &["default", &sample_engine_id],
+                    )
+                } else {
+                    crate::host_listeners::collect(std::path::Path::new(&path), &sample_engine_id)
+                }
             }),
         )
         .await;
@@ -180,14 +189,18 @@ async fn host_listener_projection(
                     let Some(raw_id) = listener.container_id.as_deref() else {
                         continue;
                     };
+                    let scoped_id = format!("{engine_id}:{raw_id}");
                     let container = containers.iter().find(|container| {
                         container.host_id.as_deref() == Some(engine_id)
-                            && (container.id == raw_id
-                                || container.id == format!("{engine_id}:{raw_id}"))
+                            && (container.id == raw_id || container.id == scoped_id)
                             && container.network_mode.as_deref() == Some("host")
                             && matches!(container.state.as_deref(), Some("running" | "paused"))
                     });
-                    let inspected = docker_client.inspected_started_at(engine_id, raw_id).await;
+                    let inspected = if container.is_some() {
+                        docker_client.inspected_started_at(engine_id, raw_id).await
+                    } else {
+                        None
+                    };
                     let correlated = container.is_some_and(|_| {
                         let Some(sampled_started) =
                             listener.observed_container_started_at.as_deref()
@@ -910,24 +923,6 @@ pub async fn get_network_topology(
             let default_inventory_available = hosts
                 .iter()
                 .any(|host| host.id == default_engine_id && host.online);
-            let route_containers: Vec<_> = if default_inventory_available {
-                inventory
-                    .iter()
-                    .filter(|container| container.host_id.as_deref() == Some(&default_engine_id))
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let route_networks: Vec<_> = if default_inventory_available {
-                networks
-                    .iter()
-                    .filter(|network| network.host_id.as_deref() == Some(&default_engine_id))
-                    .cloned()
-                    .collect()
-            } else {
-                Vec::new()
-            };
             let proxy_routes_loaded = if config.proxy_route_sources.is_empty() {
                 Ok((Vec::new(), Vec::new()))
             } else {
@@ -940,8 +935,32 @@ pub async fn get_network_topology(
                         let sources = config.proxy_route_sources.clone();
                         let visibility = config.proxy_route_visibility.clone();
                         let engine_id = default_engine_id.clone();
+                        let inventory = Arc::clone(&inventory);
+                        let networks = networks.clone();
                         let task = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
+                            let route_containers: Vec<_> = if default_inventory_available {
+                                inventory
+                                    .iter()
+                                    .filter(|container| {
+                                        container.host_id.as_deref() == Some(&engine_id)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let route_networks: Vec<_> = if default_inventory_available {
+                                networks
+                                    .iter()
+                                    .filter(|network| {
+                                        network.host_id.as_deref() == Some(&engine_id)
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             crate::proxy_routes::collect(
                                 &sources,
                                 &route_containers,

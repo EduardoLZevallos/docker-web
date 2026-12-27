@@ -302,6 +302,13 @@ test('host_listeners_snapshot_failures_preserve_inventory_and_report_empty_or_un
     expect(unknown.host_listeners).toContainEqual(expect.objectContaining({
       container_id: null, provenance: 'observed', protocol: 'udp', port: 46101,
     }));
+    await openApp(page);
+    const listenerView = page.getByTestId('host-listener-exposure-view');
+    await expect(listenerView.getByText(/46101/)).toBeVisible();
+    await page.getByTestId('host-filter').selectOption(
+      process.env.E2E_HOST_LISTENER_ENGINE_ID ?? 'local',
+    );
+    await expect(listenerView.getByText(/46101/)).toBeVisible();
 
     // Conflicting claims using current Docker lifecycle stamps never inherit either owner
     const firstState = inspectedState(docker, container);

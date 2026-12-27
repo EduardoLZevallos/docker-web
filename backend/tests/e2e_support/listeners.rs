@@ -32,9 +32,18 @@ async fn ensure_python_image(h: &E2eHarness) {
 }
 
 fn snapshot(generated_at: &str, listeners: Value, status: &str) -> String {
+    snapshot_for_engine(generated_at, listeners, status, "local")
+}
+
+fn snapshot_for_engine(
+    generated_at: &str,
+    listeners: Value,
+    status: &str,
+    engine_id: &str,
+) -> String {
     json!({
         "schema_version": 1,
-        "engine_id": "local",
+        "engine_id": engine_id,
         "generated_at": generated_at,
         "status": status,
         "listeners": listeners,
@@ -150,7 +159,10 @@ async fn topology_host_listener_snapshot_lifecycle_and_provenance_are_scoped() {
             let path = h
                 .host_listener_snapshot_path()
                 .expect("listener snapshot fixture path exists");
-            std::fs::write(&path, snapshot(&generated_at, sample, "available"))
+            std::fs::write(
+                &path,
+                snapshot_for_engine(&generated_at, sample, "available", "default"),
+            )
                 .expect("write fresh listener snapshot");
 
             // WHEN the topology endpoint reads a fresh sample with one exact duplicate and one conflict

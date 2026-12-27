@@ -83,6 +83,15 @@ fn unavailable(engine_id: &str) -> (ListenerSourceStatus, Vec<HostListener>) {
 
 /// Read and validate one atomic snapshot. Oversized, stale, malformed, or mismatched files are unavailable.
 pub fn collect(path: &Path, engine_id: &str) -> (ListenerSourceStatus, Vec<HostListener>) {
+    collect_for_engines(path, engine_id, &[engine_id])
+}
+
+/// Read a snapshot whose source may use a compatibility alias for the actual Engine ID.
+pub fn collect_for_engines(
+    path: &Path,
+    engine_id: &str,
+    accepted_engine_ids: &[&str],
+) -> (ListenerSourceStatus, Vec<HostListener>) {
     let Ok(path_metadata) = std::fs::symlink_metadata(path) else {
         return unavailable(engine_id);
     };
@@ -121,7 +130,7 @@ pub fn collect(path: &Path, engine_id: &str) -> (ListenerSourceStatus, Vec<HostL
         return unavailable(engine_id);
     };
     if snapshot.schema_version != 1
-        || snapshot.engine_id != engine_id
+        || !accepted_engine_ids.contains(&snapshot.engine_id.as_str())
         || snapshot.listeners.len() > 1024
     {
         return unavailable(engine_id);
