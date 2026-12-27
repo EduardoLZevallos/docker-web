@@ -14,6 +14,7 @@
   --warning-border: #fdba74;
   --error-bg: #fef2f2;
   --error-border: #fca5a5;
+  --health-unhealthy: #b42318;
   --info-bg: #f4f3ee;
   --info-border: #c5c1b5;
   --shadow: 0 4px 16px rgba(38, 34, 25, 0.06);
@@ -48,6 +49,7 @@
   --warning-border: #b45309;
   --error-bg: #2a1015;
   --error-border: #991b1b;
+  --health-unhealthy: #fca5a5;
   --info-bg: #302e29;
   --info-border: #676252;
   --shadow: 0 4px 16px rgba(0, 0, 0, 0.2);

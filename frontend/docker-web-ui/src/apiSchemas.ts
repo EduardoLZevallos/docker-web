@@ -61,6 +61,7 @@ const containerSchema = v.object({
   compose_oneoff: v.optional(v.boolean(), false),
   status: v.string(),
   state: optionalNullableString,
+  health: v.optional(v.picklist(['starting', 'healthy', 'unhealthy', 'no_check', 'none', 'configured_missing', 'unknown', 'stopped']), 'unknown'),
   network_mode: v.optional(nullableString),
   created: v.pipe(v.number(), v.finite()),
   ports: v.array(containerPortSchema),
@@ -119,6 +120,7 @@ export const topologySchema = v.object({
   networks: v.array(networkSchema),
   volumes: v.optional(v.array(volumeSchema), []),
   volume_inventory_degraded: v.optional(v.boolean(), false),
+  health_inventory_degraded: v.optional(v.boolean(), false),
   edges: v.array(topologyEdgeSchema),
   hosts: v.optional(v.array(engineSchema), []),
   timestamp: v.string(),
@@ -151,6 +153,7 @@ export type AuthStatus = v.InferOutput<typeof authStatusSchema>;
 export type ContainerNetworkEndpoint = v.InferOutput<typeof containerNetworkEndpointSchema>;
 export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;
+export type ContainerHealth = Container['health'];
 export type IpamConfig = v.InferOutput<typeof ipamConfigSchema>;
 export type Network = v.InferOutput<typeof networkSchema>;
 export type Volume = v.InferOutput<typeof volumeSchema>;

@@ -346,7 +346,7 @@ function buildGraphElements(
         id: internalId,
         rawId: container.id,
         kind: 'container',
-        label: labels.get(`container:${container.id}`) ?? (container.name || container.id),
+        label: `${labels.get(`container:${container.id}`) ?? (container.name || container.id)}${container.health === 'unhealthy' ? ' · UNHEALTHY' : ''}`,
         group: groups.get(container.id) ?? 'unreported',
         systemNetwork: false,
         project: container.compose_project,

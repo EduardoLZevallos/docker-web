@@ -5,6 +5,7 @@ import {
   formatPort,
   getNetworkIpamConfigs,
   isCurrentBindingState,
+  containerHealthLabel,
   textOrDash,
 } from "../utils/topology";
 import { parseIpAddress } from "../utils/ipAddress";
@@ -370,6 +371,7 @@ function TopologyTable({
               {header("name", "Name", "container")}
               {header("host", "Host", "container")}
               {header("state", "State", "container")}
+              <th scope="col">Health</th>
               {header("project", "Project", "container")}
               {header("addresses", "IP addresses", "container")}
               {header("ports", "Published bindings", "container")}
@@ -408,6 +410,7 @@ function TopologyTable({
                 </th>
                 <td>{hostLabel(container.host_id)}</td>
                 <td>{textOrDash(container.state || container.status)}</td>
+                <td data-testid={`container-health-${container.id}`} className={container.health === 'unhealthy' ? 'health-unhealthy' : undefined}>{containerHealthLabel(container.health)}</td>
                 <td>
                   {container.compose_project
                     ? (projectHosts.get(container.compose_project)?.size ?? 0) > 1

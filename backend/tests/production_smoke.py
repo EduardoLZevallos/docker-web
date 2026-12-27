@@ -114,6 +114,20 @@ def verify_proxy(inner, proxy):
     require(ping == b"OK", f"unexpected proxy ping response: {ping!r}")
     containers = json.loads(curl("--fail", "http://localhost/containers/json").stdout)
     require(isinstance(containers, list), "proxy container inventory is not a list")
+    require(containers and len(containers[0].get("Id", "")) == 64, "proxy fixture has no full container ID")
+    inspect_id = containers[0]["Id"]
+    for path in (f"/containers/{inspect_id}/json", f"/v1.44/containers/{inspect_id}/json"):
+        code = curl_status(inner, proxy, "GET", path)
+        require(code == b"200", f"exact full-ID health inspect was denied: {path}: {code!r}")
+    for method, path, expected in (
+        ("GET", f"/containers/{inspect_id[:12]}/json", b"403"),
+        ("GET", f"/v1x44/containers/{inspect_id}/json", b"403"),
+        ("GET", f"/containers/{inspect_id.upper()}/json", b"403"),
+        ("GET", f"/containers/{inspect_id}/json?probe=1", b"400"),
+        ("POST", f"/containers/{inspect_id}/json", b"405"),
+    ):
+        code = curl_status(inner, proxy, method, path)
+        require(code == expected, f"unexpected health inspect status for {method} {path}: {code!r}")
     for path in ("/v1.44/_ping", "/containers/json?all=true&size=false",
                  "/v1.44/containers/json?all=false&size=false", "/v1.44/networks", "/volumes", "/v1.44/volumes"):
         curl("--fail", f"http://localhost{path}")

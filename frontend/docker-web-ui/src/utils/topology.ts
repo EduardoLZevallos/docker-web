@@ -10,6 +10,19 @@ import type {
 import ipaddr from 'ipaddr.js';
 import { parseIpAddress, stripIpAddressBrackets } from './ipAddress.ts';
 
+export function containerHealthLabel(health: Container['health']): string {
+  switch (health) {
+    case 'starting': return 'Starting';
+    case 'healthy': return 'Healthy';
+    case 'unhealthy': return 'Unhealthy';
+    case 'no_check': return 'No health check';
+    case 'none': return 'Health check disabled';
+    case 'configured_missing': return 'Waiting for health status';
+    case 'stopped': return 'Stopped';
+    default: return 'Unknown';
+  }
+}
+
 export type HostBindingKind = 'unknown' | 'wildcard' | 'loopback' | 'specific';
 
 export interface HostBindingClassification {
