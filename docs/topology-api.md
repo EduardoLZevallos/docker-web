@@ -67,15 +67,19 @@ authoritative snapshot.
 The watcher accepts only container, network, and volume events. It forwards lifecycle
 and attachment changes, container renames, network and volume removal, and
 `health_status` changes. Health invalidations include only a bounded Docker
-resource ID; actor attributes and other raw event payload are discarded. A
-fixed 200 ms debounce window batches up to 32 distinct invalidations, then
-requests a topology snapshot. Overflow emits an engine-wide reconciliation
-invalidation. Each browser stream gets an immediate reconciliation event and
-reconciles again after every stream reconnect. Docker stream handshake failures
-retry with exponential backoff capped at 30 seconds; the next successful
-handshake emits reconciliation. Browser EventSource uses native network retry
-and bounded retries for terminal HTTP failures. The one-second authenticated
-heartbeat closes revoked or expired sessions.
+resource ID; actor attributes and other raw event payload are discarded. Events
+use the configured engine ID, and resource IDs are host-scoped when multiple
+engines are configured. A fixed 200 ms debounce window batches up to 32 distinct
+invalidations, then requests a topology snapshot. Overflow emits an engine-wide
+reconciliation invalidation. Each browser stream gets an immediate
+reconciliation event and reconciles again after every stream reconnect. Docker
+event streams use the configured Bollard connection and retry after stream
+failures with exponential backoff capped at 30 seconds. Since Bollard exposes the
+event body but not response headers, the client timeout bounds response-header
+connection attempts; a quiet stream triggers reconciliation after a six-second
+grace, and a failed established stream reconciles after reconnect. Browser EventSource uses native network retry and bounded retries for
+terminal HTTP failures. The one-second authenticated heartbeat closes revoked or
+expired sessions.
 
 Periodic polling remains enabled using `discovery_interval` from `/api/config`
 (default 30 seconds, configured in `config/config.yaml`) and manual refresh is
@@ -105,11 +109,17 @@ server logs.
 
 ## Selected container metrics
 
-The authenticated `GET /api/engines/default/containers/{full-id}/metrics`
+The authenticated `GET /api/engines/{engine-id}/containers/{full-id}/metrics`
 endpoint performs one bounded stats read for the selected full lowercase
-container ID. It does not alter `/api/topology` or poll containers in the
-background. The backend accepts no query string and returns `Cache-Control:
-no-store`. The Docker socket proxy permits only the exact read-only
+container ID on that configured engine. With no named engines, the engine ID
+is `local`; with named engines, the first configured engine is the default
+target for generic engine operations. Metrics are available for the implicit
+local engine and configured Unix socket engines. Other configured transports
+return unavailable without changing topology. In a multi-engine topology, the
+UI removes the `<engine-id>:` topology prefix before requesting the raw Docker ID.
+It does not alter `/api/topology` or poll containers in the background. The
+backend accepts no query string and returns `Cache-Control: no-store`. The
+Docker socket proxy permits only the exact read-only
 `GET /containers/{full-id}/stats?stream=false&one-shot=false` form (also with
 the pinned `/v1.44` prefix). That Docker request has its own configurable rate
 bucket; metrics work therefore does not consume the inventory bucket used by
@@ -118,15 +128,18 @@ topology and logs.
 The response includes `engine_id`, `container_id`, `status`, `sampled_at`, and
 `age_ms`. Status is `available`, `stopped`, `unavailable`, or `stale`. Stopped
 Docker stats return a canonical ID and a zero sample time; this is reported as
-`stopped`. Missing or malformed sample provenance is not replaced with the
-server's current time. If collection times out, the engine is rate limited, or
-Docker returns a server error, the backend may return the most recent sample
-for the same engine and container as `stale` for up to 30 seconds. Container
-lifecycle events and Docker event-stream reconnection invalidate cached samples.
-The bounded cache holds at most 128 container entries. Missing containers and
-stopped containers clear that container's cached values. The API is isolated
-from topology collection by its one-at-a-time metrics capacity and 2.5-second
-deadline.
+`stopped`. `sampled_at` preserves Docker's timestamp for display, while
+`age_ms` measures time since this service received the sample using a
+monotonic clock. A future Docker timestamp therefore does not reject a fresh
+sample. Replayed identical timestamps do not renew the cached sample's age.
+If collection times out, the engine is rate limited, or Docker returns a
+server error, the backend may return the most recent sample for the same
+engine and container as `stale` for up to 30 seconds. Missing containers,
+mismatched Docker IDs, and stopped containers clear that container's cached
+values. Container lifecycle events and Docker event-stream reconnection
+invalidate cached samples. Each engine has an at-most-one in-flight metrics
+request and a bounded cache of at most 128 container entries. The API is
+isolated from topology collection by a 2.5-second deadline.
 
 Metric values are omitted when Docker does not report sufficient data:
 
@@ -147,10 +160,10 @@ The Details panel requests metrics only while a running container is selected,
 refreshing five seconds after each completed request. Selection changes, a
 panel close, or a transition away from running aborts the in-flight request and
 timer. A failed refresh can show the last sample as stale until it reaches 30
-seconds of age, then the details show unavailable. A topology outage also clears
-the visible sample and pauses collection. A metrics error does not clear or
-delay topology data. Engines that omit the CPU or memory counters can still
-report network counters.
+seconds of age, then the details show unavailable. A whole-topology outage or
+selected-engine outage also clears the visible sample and pauses collection. A
+metrics error does not clear or delay topology data. Engines that omit the CPU
+or memory counters can still report network counters.
 
 ## Container object
 
@@ -343,6 +356,7 @@ as previously exposed. `ipam_configs` is the complete structured view.
   ],
   "compose_dependencies": [
     {
+      "host_id": "beta",
       "project": "storefront",
       "source": "/app/compose-inputs/storefront.yaml",
       "source_service": "backend",
@@ -408,20 +422,26 @@ the limits of list-only data clear.
 ### Configured Compose dependencies
 
 Each configured source produces logical service dependency records in
-`compose_dependencies`. A record carries the Compose project, source file,
-dependent `source_service`, prerequisite `target_service`, and optional
+`compose_dependencies`. A record carries the Docker Engine `host_id`, Compose
+project, source file, dependent `source_service`, prerequisite `target_service`, and optional
 `condition` (`service_started`, `service_healthy`, or
-`service_completed_successfully`). Both short list syntax and long mapping
-syntax are supported. Repeated short-form names are deduplicated. A source with
-an undefined dependency target is reported in `compose_diagnostics` and
-produces no partial services or dependencies. Only one Compose source may be
-configured per project; duplicate project sources produce a diagnostic.
+`service_completed_successfully`). Records are scoped by `(host_id, project,
+source_service, target_service)`. Older payloads may omit `host_id`; the UI
+interprets that as the legacy local engine. Both short list syntax and long mapping
+syntax are supported. Repeated short-form names are deduplicated. A dependency
+marked `required: false` may reference a service absent from the source and is
+omitted from the graph when no endpoint exists. An undefined required target
+is reported in `compose_diagnostics` and produces no partial services or
+dependencies. Only one Compose source may be configured per `(host_id,
+project)`; duplicate sources for the same engine and project produce a
+diagnostic.
 
 These records do not add physical entries to the API `edges` array. The UI
-projects one directed `compose_dependency` graph edge per logical pair, using
-the lowest full-ID visible replica for each endpoint, or the corresponding
-planned-service node when no visible replica exists. If an endpoint is absent
-from the visible topology, that pair has no rendered edge. This keeps configured
+projects one directed `compose_dependency` graph edge per logical pair on the
+same host. It uses the lowest full-ID visible replica for each endpoint, or
+the corresponding planned-service node when no visible replica exists. It
+never resolves a dependency through a matching service on another host. If an
+endpoint is absent from the visible topology, that pair has no rendered edge. This keeps configured
 ordering distinct from Docker network membership, namespace configuration,
 runtime health, and traffic. The UI shows conditions and source file in service
 and container details.
@@ -540,7 +560,9 @@ ambiguous, so visibility intent cannot accidentally attach to either one.
 
 `proxy_route_visibility` is an explicit handoff for exposure reporting. Entries
 are keyed by `engine_id`, `provider`, `proxy_id`, and `route_id`, with
-`visibility` set to `lan_only` or `public`. Hostnames never imply visibility.
+`visibility` set to `lan_only` or `public`. Use the configured Engine ID;
+`default` remains an alias for the first configured Engine. Hostnames never
+imply visibility.
 The same values may be supplied as a JSON array in
 `DOCKER_WEB_PROXY_ROUTE_VISIBILITY`. Route/source payloads contain no provider
 credentials, and existing API authentication protects these fields.
@@ -567,14 +589,15 @@ visible as unattached evidence under the Unknown filter; they are not assigned
 to a guessed container.
 
 A current loopback bind is classified `loopback`. A current specific host address
-is `lan` only when it matches an explicitly configured LAN CIDR for the same
-engine. Unspecified IPv4/IPv6 addresses (including IPv4-mapped IPv6 forms) are
-always `unknown`, even when a configured CIDR is broad; a CIDR must use the same
-address family as the specific binding. Other addresses and missing address
-information are `unknown`. Configure LAN networks with
-`DOCKER_WEB_EXPOSURE_LAN_NETWORKS` as a JSON array, for example
-`[{"engine_id":"default","cidr":"192.168.1.0/24"}]`. The current deployment
-has one default Docker engine.
+is `lan` only when it matches a LAN subnet configured for that same Engine.
+Subnets from the Engine's LAN configuration are used directly; the optional
+`DOCKER_WEB_EXPOSURE_LAN_NETWORKS` JSON array remains available for additional
+per-engine CIDRs, for example
+`[{"engine_id":"alpha","cidr":"192.168.1.0/24"}]`. `default` remains an
+alias for the first configured Engine. Unspecified IPv4/IPv6 addresses
+(including IPv4-mapped IPv6 forms) are always `unknown`, even when a configured
+CIDR is broad; a CIDR must use the same address family as the specific binding.
+Other addresses and missing address information are `unknown`.
 
 Ingress is classified `lan` or `public` only when the matching route has explicit
 visibility intent in `proxy_route_visibility`, is enabled, fresh, uniquely
@@ -599,8 +622,16 @@ network membership; ingress evidence follows only its configured proxy network.
 
 `GET /api/topology` returns `host_listener_sources` and `host_listeners` separately
 from `containers[].ports` and `exposures`. The feature is opt-in. Configure at
-most one observer snapshot for the current `default` engine with
-`host_listener_sources: [{ engine_id: "default", path: "/run/docker-web/listeners.json" }]`.
+most one observer snapshot per Engine. `engine_id: "default"` is a compatibility
+alias for the first configured Engine; otherwise use an exact configured Engine
+ID. Snapshot `engine_id` values always use the actual Engine ID. The implicit
+local Engine ID is `local`.
+
+```yaml
+host_listener_sources:
+  - engine_id: default
+    path: /run/docker-web/listeners.json
+```
 The default Compose deployment does not require this directory. To opt in,
 create a user-owned Compose override and a directory for observer output:
 
@@ -616,7 +647,7 @@ services:
           create_host_path: false
 ```
 
-Then configure the source path above in `deploy/config/config.yaml` and start
+Then configure the source path in `deploy/config/config.yaml` and start
 Compose with both files. Do not mount `/proc` or give the backend extra Docker
 or host privileges. The equivalent
 environment override is `DOCKER_WEB_HOST_LISTENER_SOURCES`, a JSON array.
@@ -635,18 +666,21 @@ old or 30 seconds in the future, and reads only regular files through a bounded
 loader. Missing, stale, malformed, oversized, FIFO, or wrong-engine snapshots
 are reported as `unavailable`; one invalid row makes the snapshot unavailable.
 
-Source states are `unavailable`, `unknown`, and `observed`. `observed` with an
+Source states are `unavailable`, `unknown`, and `observed`. A source is
+unavailable while its owning Engine is offline. `observed` with an
 empty `host_listeners` array means the observer successfully reported no
 listeners. A valid record with no unique owner, ambiguous ownership, no current
 container, or failed lifecycle corroboration is retained as a detached row and
 sets source state to `unknown`. The API exposes an observer container ID only
-when it exactly matches a current host-network container and its
+when it belongs to the source Engine, matches a current host-network container,
+and its
 `container_started_at` exactly matches the narrow Docker inspect `State.StartedAt`
-projection. The inspect uses the shared two-per-second health collection
-budget/cache; unavailable lifecycle evidence never attributes a row. Process
+projection. Lifecycle and exposed-port hints use the same bounded per-engine
+inspect cache as health; unavailable lifecycle evidence never attributes a row. Process
 start time must not be later than the snapshot sample time. If it predates the
 container `StartedAt` by more than one second, the row is detached as unknown;
-this allowance covers process clock/tick rounding only. Duplicate observer
+this allowance covers process clock/tick rounding only. Exact duplicate records
+for the same coherent process and owner collapse to one row. Conflicting duplicate
 bind tuples are detached as unknown. These checks prevent stale records from
 being carried across a quick container replacement.
 
@@ -668,10 +702,11 @@ host_listener_hints:
     description: Operator supplied hint
 ```
 
-Each hint requires exactly one selector, either a full lowercase container ID
-or an exact stable container name. Name hints remain configured across
-container replacement. A hint only gains a container association when exactly
-one current host-network container matches; otherwise its row remains unknown.
+Each hint requires exactly one selector, either a full lowercase raw container
+ID or an exact stable container name, and is scoped to its stated Engine. Name
+hints remain configured across container replacement. A hint only gains a
+container association when exactly one current host-network container on that
+Engine matches; otherwise its row remains unknown.
 Set `DOCKER_WEB_HOST_LISTENER_HINTS` to supply the same array through the
 environment.
 

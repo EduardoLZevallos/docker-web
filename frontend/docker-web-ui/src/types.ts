@@ -1,15 +1,20 @@
 export type {
   AlertItem,
   AlertsSnapshot,
+  AuthStatus,
   Container,
   ContainerMetrics,
   ContainerNetworkEndpoint,
   ContainerPort,
+  EngineStatus,
+  Exposure,
   HostListener,
   IpamConfig,
   Network,
+  PlannedService,
   ProxyRoute,
   ProxyRouteSource,
+  ComposeDiagnostic,
   RuntimeConfig,
   ThemeName,
   Topology,
@@ -26,14 +31,15 @@ export interface NodeSelection {
   id: string;
   project?: string;
   service?: string;
+  hostId?: string;
 }
 
 export interface DisplayTopology {
   topology: Topology;
   active: boolean;
   query: string;
+  hostId: string | null;
   networkId: string | null;
-  projectName: string | null;
   publishedOnly: boolean;
   exposureFilter: 'all' | 'loopback' | 'lan' | 'public' | 'unknown';
   hasMatches: boolean;

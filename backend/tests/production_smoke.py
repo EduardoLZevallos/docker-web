@@ -546,7 +546,7 @@ def verify_inventory(inner, curl, run_id, auth=False):
     )
 
     # GIVEN the running fixture in topology
-    metrics_url = f"{WEB_URL}/api/engines/default/containers/{container_id}/metrics"
+    metrics_url = f"{WEB_URL}/api/engines/local/containers/{container_id}/metrics"
     # WHEN the UI-facing endpoint is called through the production web proxy
     if auth:
         denied = curl("-o", "/dev/null", "-w", "%{http_code}", metrics_url, check=False).stdout

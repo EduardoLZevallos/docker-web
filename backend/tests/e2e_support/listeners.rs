@@ -34,7 +34,7 @@ async fn ensure_python_image(h: &E2eHarness) {
 fn snapshot(generated_at: &str, listeners: Value, status: &str) -> String {
     json!({
         "schema_version": 1,
-        "engine_id": "default",
+        "engine_id": "local",
         "generated_at": generated_at,
         "status": status,
         "listeners": listeners,

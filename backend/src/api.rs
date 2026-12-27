@@ -13,7 +13,15 @@ use tokio::sync::broadcast;
 use crate::alerts::AlertStore;
 use crate::auth::{self, Sessions};
 use crate::config::Config;
-use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent};
+use crate::docker::{
+    ContainerInfo, DockerClient, EngineStatus, NetworkInfo, TopologyEvent, VolumeInfo,
+    valid_container_id,
+};
+
+fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
+    let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
+    web::Bytes::from(format!("event: invalidate\ndata: {data}\n\n"))
+}
 
 /// Stream sanitized invalidations; clients must reconcile from `/topology`.
 pub async fn topology_events(
@@ -27,6 +35,7 @@ pub async fn topology_events(
         return HttpResponse::Unauthorized().finish();
     }
     let receiver = docker_client.subscribe_events();
+    let engine_id = docker_client.default_engine_id().to_owned();
     let authenticated = config.auth.is_some();
     let request = request.clone();
     let stream = stream::unfold(
@@ -35,11 +44,21 @@ pub async fn topology_events(
             request,
             sessions.get_ref().clone(),
             authenticated,
+            engine_id,
             tokio::time::interval(Duration::from_secs(1)),
             true,
             shutdown.get_ref().clone(),
         ),
-        |(mut receiver, request, sessions, authenticated, mut heartbeat, initial, mut shutdown)| async move {
+        |(
+            mut receiver,
+            request,
+            sessions,
+            authenticated,
+            engine_id,
+            mut heartbeat,
+            initial,
+            mut shutdown,
+        )| async move {
             if initial {
                 if *shutdown.borrow()
                     || (authenticated && !auth::session_valid(&request, &sessions))
@@ -47,22 +66,19 @@ pub async fn topology_events(
                     return None;
                 }
                 let event = TopologyEvent {
-                    engine_id: "default".into(),
+                    engine_id: engine_id.clone(),
                     kind: "reconcile",
                     resource_id: None,
                     reconcile: true,
                 };
-                let frame = format!(
-                    "event: invalidate\ndata: {}\n\n",
-                    serde_json::to_string(&event).unwrap_or_else(|_| "{}".into())
-                );
                 return Some((
-                    Ok::<_, actix_web::Error>(web::Bytes::from(frame)),
+                    Ok::<_, actix_web::Error>(invalidation_frame(&event)),
                     (
                         receiver,
                         request,
                         sessions,
                         authenticated,
+                        engine_id,
                         heartbeat,
                         false,
                         shutdown,
@@ -73,21 +89,18 @@ pub async fn topology_events(
                 tokio::select! {
                     _ = heartbeat.tick() => {
                         if authenticated && !auth::session_valid(&request, &sessions) { return None; }
-                        return Some((Ok::<_, actix_web::Error>(web::Bytes::from_static(b": keepalive\n\n")), (receiver, request, sessions, authenticated, heartbeat, false, shutdown)));
+                        return Some((Ok::<_, actix_web::Error>(web::Bytes::from_static(b": keepalive\n\n")), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
                     }
                     _ = shutdown.changed() => { if *shutdown.borrow() { return None; } }
                     message = receiver.recv() => match message {
                         Ok(event) => {
                             if authenticated && !auth::session_valid(&request, &sessions) { return None; }
-                            let data = serde_json::to_string(&event).unwrap_or_else(|_| "{}".to_owned());
-                            let frame = format!("event: invalidate\ndata: {data}\n\n");
-                        return Some((Ok(web::Bytes::from(frame)), (receiver, request, sessions, authenticated, heartbeat, false, shutdown)));
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             if authenticated && !auth::session_valid(&request, &sessions) { return None; }
-                            let event = TopologyEvent { engine_id: "default".into(), kind: "reconcile", resource_id: None, reconcile: true };
-                            let frame = format!("event: invalidate\ndata: {}\n\n", serde_json::to_string(&event).unwrap_or_else(|_| "{}".into()));
-                        return Some((Ok(web::Bytes::from(frame)), (receiver, request, sessions, authenticated, heartbeat, false, shutdown)));
+                            let event = TopologyEvent { engine_id: engine_id.clone(), kind: "reconcile", resource_id: None, reconcile: true };
+                        return Some((Ok(invalidation_frame(&event)), (receiver, request, sessions, authenticated, engine_id, heartbeat, false, shutdown)));
                         }
                         Err(broadcast::error::RecvError::Closed) => return None,
                     }
@@ -107,50 +120,263 @@ static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock:
 static PROXY_ROUTE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 static HOST_LISTENER_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
+async fn host_listener_projection(
+    config: &Config,
+    docker_client: &DockerClient,
+    containers: &[ContainerInfo],
+    hosts: &[EngineStatus],
+) -> (
+    Vec<crate::host_listeners::ListenerSourceStatus>,
+    Vec<crate::host_listeners::HostListener>,
+) {
+    let default_engine_id = docker_client.default_engine_id();
+    let mut sources = Vec::new();
+    let mut listeners = Vec::new();
+    for source in &config.host_listener_sources {
+        let engine_id = if source.engine_id == "default" {
+            default_engine_id
+        } else {
+            source.engine_id.as_str()
+        };
+        if !docker_client.has_engine(engine_id)
+            || !hosts.iter().any(|host| host.id == engine_id && host.online)
+        {
+            sources.push(crate::host_listeners::ListenerSourceStatus {
+                engine_id: engine_id.to_owned(),
+                state: "unavailable",
+                provenance: "observer",
+                sampled_at: None,
+            });
+            continue;
+        }
+        let listener_permit = HOST_LISTENER_LOADER_PERMITS
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+            .clone()
+            .try_acquire_owned();
+        let Ok(permit) = listener_permit else {
+            sources.push(crate::host_listeners::ListenerSourceStatus {
+                engine_id: engine_id.to_owned(),
+                state: "unavailable",
+                provenance: "observer",
+                sampled_at: None,
+            });
+            continue;
+        };
+        let path = source.path.clone();
+        let sample_engine_id = engine_id.to_owned();
+        let collected = tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                crate::host_listeners::collect(std::path::Path::new(&path), &sample_engine_id)
+            }),
+        )
+        .await;
+        match collected {
+            Ok(Ok((mut status, mut rows))) => {
+                status.engine_id = engine_id.to_owned();
+                for listener in &mut rows {
+                    listener.engine_id = engine_id.to_owned();
+                    let Some(raw_id) = listener.container_id.as_deref() else {
+                        continue;
+                    };
+                    let container = containers.iter().find(|container| {
+                        container.host_id.as_deref() == Some(engine_id)
+                            && (container.id == raw_id
+                                || container.id == format!("{engine_id}:{raw_id}"))
+                            && container.network_mode.as_deref() == Some("host")
+                            && matches!(container.state.as_deref(), Some("running" | "paused"))
+                    });
+                    let inspected = docker_client.inspected_started_at(engine_id, raw_id).await;
+                    let correlated = container.is_some_and(|_| {
+                        let Some(sampled_started) =
+                            listener.observed_container_started_at.as_deref()
+                        else {
+                            return false;
+                        };
+                        let (Some(expected), Some(actual)) = (
+                            time::OffsetDateTime::parse(
+                                sampled_started,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .ok(),
+                            inspected.as_deref().and_then(|value| {
+                                time::OffsetDateTime::parse(
+                                    value,
+                                    &time::format_description::well_known::Rfc3339,
+                                )
+                                .ok()
+                            }),
+                        ) else {
+                            return false;
+                        };
+                        expected == actual
+                    });
+                    if correlated {
+                        if let Some(container) = container {
+                            listener.attribution = "attributed";
+                            listener.container_id = Some(container.id.clone());
+                            listener.container_name = Some(container.name.clone());
+                        }
+                    } else {
+                        listener.container_id = None;
+                        listener.container_name = None;
+                    }
+                }
+                if rows
+                    .iter()
+                    .any(|listener| listener.attribution == "unknown")
+                {
+                    status.state = "unknown";
+                }
+                sources.push(status);
+                listeners.extend(rows);
+            }
+            _ => sources.push(crate::host_listeners::ListenerSourceStatus {
+                engine_id: engine_id.to_owned(),
+                state: "unavailable",
+                provenance: "observer",
+                sampled_at: None,
+            }),
+        }
+    }
+    for hint in &config.host_listener_hints {
+        let engine_id = if hint.engine_id == "default" {
+            default_engine_id
+        } else {
+            hint.engine_id.as_str()
+        };
+        if !docker_client.has_engine(engine_id)
+            || !hosts.iter().any(|host| host.id == engine_id && host.online)
+        {
+            continue;
+        }
+        let matches: Vec<_> = containers
+            .iter()
+            .filter(|container| {
+                container.host_id.as_deref() == Some(engine_id)
+                    && container.network_mode.as_deref() == Some("host")
+                    && hint.container_id.as_deref().is_none_or(|id| {
+                        container.id == id || container.id == format!("{engine_id}:{id}")
+                    })
+                    && hint
+                        .container_name
+                        .as_deref()
+                        .is_none_or(|name| container.name == name)
+            })
+            .collect();
+        let matched = matches.first().copied().filter(|_| matches.len() == 1);
+        if let Some(container) = matched
+            && listeners.iter().any(|listener| {
+                listener.provenance == "observed"
+                    && listener.attribution == "attributed"
+                    && listener.container_id.as_deref() == Some(container.id.as_str())
+                    && listener.protocol == hint.protocol
+                    && listener.address == hint.address
+                    && listener.port == hint.port
+            })
+        {
+            continue;
+        }
+        listeners.push(crate::host_listeners::HostListener {
+            engine_id: engine_id.to_owned(),
+            container_id: matched.map(|container| container.id.clone()),
+            container_name: hint
+                .container_name
+                .clone()
+                .or_else(|| matched.map(|container| container.name.clone())),
+            protocol: hint.protocol.clone(),
+            socket_state: None,
+            address: hint.address.clone(),
+            address_family: hint
+                .address
+                .as_deref()
+                .and_then(|address| address.parse::<IpAddr>().ok())
+                .map(|address| if address.is_ipv4() { "ipv4" } else { "ipv6" }.to_owned()),
+            port: hint.port,
+            provenance: "configured",
+            attribution: if matched.is_some() {
+                "attributed"
+            } else {
+                "unknown"
+            },
+            sampled_at: None,
+            description: hint.description.clone(),
+            observed_container_started_at: None,
+            observer_process_identity: None,
+        });
+    }
+    if config.host_listener_estimates_enabled {
+        for container in containers.iter().filter(|container| {
+            container.network_mode.as_deref() == Some("host")
+                && matches!(container.state.as_deref(), Some("running" | "paused"))
+        }) {
+            let Some(engine_id) = container.host_id.as_deref() else {
+                continue;
+            };
+            if !hosts.iter().any(|host| host.id == engine_id && host.online) {
+                continue;
+            }
+            let raw_id = container
+                .id
+                .strip_prefix(&format!("{engine_id}:"))
+                .unwrap_or(&container.id);
+            for (port, protocol) in docker_client
+                .inspected_exposed_ports(engine_id, raw_id)
+                .await
+            {
+                let has_current_binding = container.ports.iter().any(|binding| {
+                    binding.public.is_some()
+                        && binding.private == port
+                        && binding.protocol == protocol
+                });
+                let has_stronger_listener = listeners.iter().any(|listener| {
+                    listener.attribution == "attributed"
+                        && listener.container_id.as_deref() == Some(container.id.as_str())
+                        && listener.protocol == protocol
+                        && listener.port == port
+                });
+                if !has_current_binding && !has_stronger_listener {
+                    listeners.push(crate::host_listeners::HostListener {
+                        engine_id: engine_id.to_owned(),
+                        container_id: Some(container.id.clone()),
+                        container_name: Some(container.name.clone()),
+                        protocol,
+                        socket_state: None,
+                        address: None,
+                        address_family: None,
+                        port,
+                        provenance: "estimated",
+                        attribution: "attributed",
+                        sampled_at: None,
+                        description: Some(
+                            "Docker exposed-port metadata; listener not observed".into(),
+                        ),
+                        observed_container_started_at: None,
+                        observer_process_identity: None,
+                    });
+                }
+            }
+        }
+    }
+    (sources, listeners)
+}
+
 #[derive(Debug, Serialize)]
 struct Edge {
     source: String,
     target: String,
     kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    destination: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only: Option<bool>,
 }
 
 fn timestamp_now() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
-}
-
-fn ip_in_cidr(address: IpAddr, cidr: &str) -> bool {
-    let Some((network, prefix)) = cidr.split_once('/') else {
-        return false;
-    };
-    let Ok(network) = network.parse::<IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-    match (address, network) {
-        (IpAddr::V4(address), IpAddr::V4(network)) if prefix <= 32 => {
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u32::MAX << (32 - prefix)
-            };
-            u32::from(address) & mask == u32::from(network) & mask
-        }
-        (IpAddr::V6(address), IpAddr::V6(network)) if prefix <= 128 => {
-            let a = u128::from(address);
-            let n = u128::from(network);
-            let mask = if prefix == 0 {
-                0
-            } else {
-                u128::MAX << (128 - prefix)
-            };
-            a & mask == n & mask
-        }
-        _ => false,
-    }
 }
 
 fn normalize_mapped_ip(address: IpAddr) -> IpAddr {
@@ -163,10 +389,17 @@ fn normalize_mapped_ip(address: IpAddr) -> IpAddr {
     }
 }
 
+fn container_engine_id<'a>(container: &'a ContainerInfo, default_engine_id: &'a str) -> &'a str {
+    container.host_id.as_deref().unwrap_or(default_engine_id)
+}
+
 fn classify_binding_host(
     host: &str,
     current: bool,
-    lan_networks: &[crate::config::ExposureLanNetwork],
+    engine_id: &str,
+    default_engine_id: &str,
+    host_lan_subnets: &[String],
+    configured_lan_networks: &[crate::config::ExposureLanNetwork],
 ) -> (&'static str, Option<String>) {
     if !current {
         return ("unknown", None);
@@ -181,16 +414,23 @@ fn classify_binding_host(
     if normalized.is_unspecified() {
         return ("unknown", None);
     }
-    if let Some(network) = lan_networks
+    if let Some(cidr) = host_lan_subnets
         .iter()
-        .find(|network| network.engine_id == "default" && ip_in_cidr(address, &network.cidr))
+        .find(|cidr| crate::ip_network::contains(cidr, address))
     {
+        return ("lan", Some(cidr.clone()));
+    }
+    if let Some(network) = configured_lan_networks.iter().find(|network| {
+        (network.engine_id == engine_id
+            || (network.engine_id == "default" && engine_id == default_engine_id))
+            && crate::ip_network::contains(&network.cidr, address)
+    }) {
         return ("lan", Some(network.cidr.clone()));
     }
     ("unknown", None)
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct BindingEvidence {
     host_ip: Option<String>,
     published_port: u16,
@@ -199,7 +439,7 @@ struct BindingEvidence {
     lan_cidr: Option<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct IngressEvidence {
     provider: String,
     proxy_id: String,
@@ -214,7 +454,7 @@ struct IngressEvidence {
     source: String,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct ExposureRow {
     id: String,
     engine_id: String,
@@ -233,23 +473,40 @@ struct ExposureRow {
 fn exposure_rows(
     containers: &[ContainerInfo],
     routes: &[crate::proxy_routes::ProxyRoute],
-    lan_networks: &[crate::config::ExposureLanNetwork],
+    hosts: &[EngineStatus],
+    default_engine_id: &str,
+    configured_lan_networks: &[crate::config::ExposureLanNetwork],
 ) -> Vec<ExposureRow> {
+    let hosts_by_id: HashMap<&str, &EngineStatus> =
+        hosts.iter().map(|host| (host.id.as_str(), host)).collect();
     let mut rows = Vec::new();
     for container in containers {
+        let engine_id = container_engine_id(container, default_engine_id);
+        let host_online = hosts_by_id.get(engine_id).is_some_and(|host| host.online);
+        let lan_subnets = hosts_by_id
+            .get(engine_id)
+            .map_or(&[][..], |host| host.lan_subnets.as_slice());
         for (index, port) in container
             .ports
             .iter()
             .filter(|port| port.public.is_some())
             .enumerate()
         {
-            let current = matches!(container.state.as_deref(), Some("running" | "paused"));
+            let running = matches!(container.state.as_deref(), Some("running" | "paused"));
+            let current = host_online && running;
             let host = port.host_ip.as_deref().unwrap_or_default().trim();
-            let (classification, lan_cidr) = classify_binding_host(host, current, lan_networks);
+            let (classification, lan_cidr) = classify_binding_host(
+                host,
+                current,
+                engine_id,
+                default_engine_id,
+                lan_subnets,
+                configured_lan_networks,
+            );
             let host_label = if host.is_empty() {
-                "host IP unspecified".to_owned()
+                "host IP unspecified"
             } else {
-                host.to_owned()
+                host
             };
             let evidence = format!(
                 "{host_label}:{} -> {}/{}{}",
@@ -262,8 +519,8 @@ fn exposure_rows(
                     .unwrap_or_default()
             );
             rows.push(ExposureRow {
-                id: format!("binding:{}:{}", container.id, index),
-                engine_id: "default".into(),
+                id: format!("binding:{engine_id}:{}:{index}", container.id),
+                engine_id: engine_id.to_owned(),
                 container_id: Some(container.id.clone()),
                 container_name: Some(container.name.clone()),
                 network_name: None,
@@ -271,27 +528,39 @@ fn exposure_rows(
                 classification,
                 evidence,
                 source: "Docker published port".into(),
-                freshness: if current { "current" } else { "metadata" },
+                freshness: if !host_online {
+                    "unknown"
+                } else if running {
+                    "current"
+                } else {
+                    "metadata"
+                },
                 binding: Some(BindingEvidence {
                     host_ip: port.host_ip.clone(),
                     published_port: port.public.unwrap_or_default(),
                     private_port: port.private,
                     protocol: port.protocol.clone(),
-                    lan_cidr: lan_cidr.clone(),
+                    lan_cidr,
                 }),
                 ingress: None,
             });
         }
     }
     for (route_index, route) in routes.iter().enumerate() {
-        let resolved_container = route
-            .container_id
-            .as_ref()
-            .and_then(|id| containers.iter().find(|container| &container.id == id));
-        let current_container = resolved_container.is_some_and(|container| {
-            matches!(container.state.as_deref(), Some("running" | "paused"))
+        let engine_online = hosts_by_id
+            .get(route.engine_id.as_str())
+            .is_some_and(|host| host.online);
+        let resolved_container = route.container_id.as_ref().and_then(|id| {
+            containers.iter().find(|container| {
+                &container.id == id
+                    && container_engine_id(container, default_engine_id) == route.engine_id
+            })
         });
-        let usable = route.enabled
+        let current_container = resolved_container.is_some_and(|container| {
+            engine_online && matches!(container.state.as_deref(), Some("running" | "paused"))
+        });
+        let usable = engine_online
+            && route.enabled
             && route.freshness == "fresh"
             && route.resolution == "resolved"
             && current_container;
@@ -318,10 +587,10 @@ fn exposure_rows(
         }
         rows.push(ExposureRow {
             id: format!(
-                "route:{}:{}:{}:{}",
-                route.provider, route.proxy_id, route.id, route_index
+                "route:{}:{}:{}:{}:{}",
+                route.engine_id, route.provider, route.proxy_id, route.id, route_index
             ),
-            engine_id: "default".into(),
+            engine_id: route.engine_id.clone(),
             container_id: route.container_id.clone(),
             container_name: route.container_name.clone(),
             network_name: route.network_name.clone(),
@@ -329,7 +598,9 @@ fn exposure_rows(
             classification,
             evidence,
             source,
-            freshness: if route.freshness == "stale"
+            freshness: if !engine_online {
+                "unknown"
+            } else if route.freshness == "stale"
                 || (resolved_container.is_some() && !current_container)
             {
                 "metadata"
@@ -358,15 +629,18 @@ fn exposure_rows(
 /// Builds container-to-network edges from Docker list data.
 ///
 /// The attachment's full Docker network ID is preferred. A network name is
-/// used only when the attachment has no ID, and only when that name maps to a
-/// single listed network. An attachment with a stale or unknown ID never falls
-/// back to name matching, so it cannot produce a dangling or incorrect edge.
+/// used only when the attachment has no ID, and only when it identifies one
+/// network on the container's host. An attachment with a stale or unknown ID
+/// never falls back to name matching.
 fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec<Edge> {
-    let network_ids: HashSet<&str> = networks.iter().map(|network| network.id.as_str()).collect();
-    let mut unique_name_ids: HashMap<&str, Option<&str>> = HashMap::new();
+    let network_ids: HashSet<(Option<&str>, &str)> = networks
+        .iter()
+        .map(|network| (network.host_id.as_deref(), network.id.as_str()))
+        .collect();
+    let mut unique_name_ids: HashMap<(Option<&str>, &str), Option<&str>> = HashMap::new();
     for network in networks {
         unique_name_ids
-            .entry(network.name.as_str())
+            .entry((network.host_id.as_deref(), network.name.as_str()))
             .and_modify(|id| *id = None)
             .or_insert(Some(network.id.as_str()));
     }
@@ -390,10 +664,12 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
                 .as_deref()
                 .filter(|network_id| !network_id.trim().is_empty());
             let target = if let Some(network_id) = attachment_id {
-                network_ids.contains(network_id).then_some(network_id)
+                network_ids
+                    .contains(&(container.host_id.as_deref(), network_id))
+                    .then_some(network_id)
             } else {
                 unique_name_ids
-                    .get(name.as_str())
+                    .get(&(container.host_id.as_deref(), name.as_str()))
                     .and_then(|network_id| *network_id)
             };
             let Some(target) = target else {
@@ -405,6 +681,8 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
                     source: edge.0,
                     target: edge.1,
                     kind: "membership",
+                    destination: None,
+                    read_only: None,
                 });
             }
         }
@@ -425,7 +703,47 @@ fn topology_edges(containers: &[ContainerInfo], networks: &[NetworkInfo]) -> Vec
             source: child.id.clone(),
             target: parent_id.to_owned(),
             kind: "namespace_share",
+            destination: None,
+            read_only: None,
         });
+    }
+    edges
+}
+
+fn mount_edges(containers: &[ContainerInfo], volumes: &[VolumeInfo]) -> Vec<Edge> {
+    let volume_ids: HashMap<(Option<&str>, &str), &str> = volumes
+        .iter()
+        .map(|volume| {
+            (
+                (volume.host_id.as_deref(), volume.name.as_str()),
+                volume.id.as_str(),
+            )
+        })
+        .collect();
+    let mut seen = HashSet::new();
+    let mut edges = Vec::new();
+    for container in containers {
+        for mount in &container.mounts {
+            if mount.kind != "volume" {
+                continue;
+            }
+            let Some(name) = mount.name.as_deref() else {
+                continue;
+            };
+            let Some(target) = volume_ids.get(&(container.host_id.as_deref(), name)) else {
+                continue;
+            };
+            let key = (container.id.as_str(), *target, mount.destination.as_str());
+            if seen.insert(key) {
+                edges.push(Edge {
+                    source: container.id.clone(),
+                    target: (*target).to_owned(),
+                    kind: "mount",
+                    destination: Some(mount.destination.clone()),
+                    read_only: mount.read_only,
+                });
+            }
+        }
     }
     edges
 }
@@ -521,20 +839,26 @@ pub async fn get_network_topology(
     docker_client: web::Data<DockerClient>,
     config: web::Data<Config>,
 ) -> ActixResult<HttpResponse> {
-    let (containers_result, networks_result, volumes_result) = tokio::join!(
-        docker_client.list_containers(),
-        docker_client.list_networks(),
-        docker_client.list_volumes()
+    let (snapshot, (volumes, volume_inventory_degraded)) = tokio::join!(
+        docker_client.refresh_topology(),
+        docker_client.list_volumes(),
     );
-
-    match (containers_result, networks_result) {
-        (Ok(containers), Ok(networks)) => {
+    match snapshot {
+        Ok((containers, networks, hosts)) => {
             log::info!(
                 "Successfully retrieved {} containers and {} networks",
                 containers.len(),
                 networks.len()
             );
 
+            let inventory = Arc::new(containers);
+            let mut edges = topology_edges(inventory.as_ref(), &networks);
+            edges.extend(mount_edges(inventory.as_ref(), &volumes));
+            let online_host_ids = hosts
+                .iter()
+                .filter(|host| host.online)
+                .map(|host| host.id.clone())
+                .collect::<HashSet<_>>();
             let loaded = if config.compose_sources.is_empty() {
                 Ok((Vec::new(), Vec::new(), Vec::new()))
             } else {
@@ -545,10 +869,15 @@ pub async fn get_network_topology(
                     Err(_) => Err("Compose loader is at capacity"),
                     Ok(permit) => {
                         let sources = config.compose_sources.clone();
-                        let inventory = containers.clone();
+                        let inventory = Arc::clone(&inventory);
+                        let online_host_ids = online_host_ids.clone();
                         let task = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
-                            crate::compose::planned_services(&sources, &inventory)
+                            crate::compose::planned_services(
+                                &sources,
+                                inventory.as_ref(),
+                                &online_host_ids,
+                            )
                         });
                         match tokio::time::timeout(Duration::from_millis(500), task).await {
                             Ok(Ok(result)) => Ok(result),
@@ -568,6 +897,7 @@ pub async fn get_network_topology(
                         Vec::new(),
                         Vec::new(),
                         vec![crate::compose::ComposeDiagnostic {
+                            host_id: None,
                             project: String::new(),
                             source: String::new(),
                             error: error.into(),
@@ -576,6 +906,28 @@ pub async fn get_network_topology(
                 }
             };
 
+            let default_engine_id = docker_client.default_engine_id().to_owned();
+            let default_inventory_available = hosts
+                .iter()
+                .any(|host| host.id == default_engine_id && host.online);
+            let route_containers: Vec<_> = if default_inventory_available {
+                inventory
+                    .iter()
+                    .filter(|container| container.host_id.as_deref() == Some(&default_engine_id))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let route_networks: Vec<_> = if default_inventory_available {
+                networks
+                    .iter()
+                    .filter(|network| network.host_id.as_deref() == Some(&default_engine_id))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let proxy_routes_loaded = if config.proxy_route_sources.is_empty() {
                 Ok((Vec::new(), Vec::new()))
             } else {
@@ -587,15 +939,16 @@ pub async fn get_network_topology(
                     Ok(permit) => {
                         let sources = config.proxy_route_sources.clone();
                         let visibility = config.proxy_route_visibility.clone();
-                        let inventory = containers.clone();
-                        let network_inventory = networks.clone();
+                        let engine_id = default_engine_id.clone();
                         let task = tokio::task::spawn_blocking(move || {
                             let _permit = permit;
                             crate::proxy_routes::collect(
                                 &sources,
-                                &inventory,
-                                &network_inventory,
+                                &route_containers,
+                                &route_networks,
                                 &visibility,
+                                &engine_id,
+                                default_inventory_available,
                             )
                         });
                         match tokio::time::timeout(Duration::from_millis(500), task).await {
@@ -612,6 +965,7 @@ pub async fn get_network_topology(
                     (
                         Vec::new(),
                         vec![crate::proxy_routes::ProxyRouteSourceStatus {
+                            engine_id: docker_client.default_engine_id().to_owned(),
                             provider: "configured".into(),
                             source: "Reverse-proxy configuration".into(),
                             state: "unavailable".into(),
@@ -624,229 +978,27 @@ pub async fn get_network_topology(
                     )
                 }
             };
-            let exposures =
-                exposure_rows(&containers, &proxy_routes, &config.exposure_lan_networks);
+            let exposures = exposure_rows(
+                inventory.as_ref(),
+                &proxy_routes,
+                &hosts,
+                &default_engine_id,
+                &config.exposure_lan_networks,
+            );
+            let (host_listener_sources, host_listeners) = host_listener_projection(
+                config.as_ref(),
+                docker_client.as_ref(),
+                &inventory,
+                &hosts,
+            )
+            .await;
 
-            let mut host_listener_sources = Vec::new();
-            let mut host_listeners = Vec::new();
-            for source in &config.host_listener_sources {
-                let listener_permit = HOST_LISTENER_LOADER_PERMITS
-                    .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
-                    .clone()
-                    .try_acquire_owned();
-                let Ok(permit) = listener_permit else {
-                    host_listener_sources.push(crate::host_listeners::ListenerSourceStatus {
-                        engine_id: source.engine_id.clone(),
-                        state: "unavailable",
-                        provenance: "observer",
-                        sampled_at: None,
-                    });
-                    continue;
-                };
-                let path = source.path.clone();
-                let engine_id = source.engine_id.clone();
-                let collected = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        crate::host_listeners::collect(std::path::Path::new(&path), &engine_id)
-                    }),
-                )
-                .await;
-                match collected {
-                    Ok(Ok((mut status, mut listeners))) => {
-                        for listener in &mut listeners {
-                            let Some(id) = listener.container_id.as_deref() else {
-                                continue;
-                            };
-                            let container = containers.iter().find(|container| {
-                                container.id == id
-                                    && container.network_mode.as_deref() == Some("host")
-                                    && matches!(
-                                        container.state.as_deref(),
-                                        Some("running" | "paused")
-                                    )
-                            });
-                            let inspected = docker_client.inspected_started_at(id).await;
-                            let correlated = container.is_some_and(|_| {
-                                let Some(sampled_started) =
-                                    listener.observed_container_started_at.as_deref()
-                                else {
-                                    return false;
-                                };
-                                let (Some(expected), Some(actual)) = (
-                                    time::OffsetDateTime::parse(
-                                        sampled_started,
-                                        &time::format_description::well_known::Rfc3339,
-                                    )
-                                    .ok(),
-                                    inspected.as_deref().and_then(|value| {
-                                        time::OffsetDateTime::parse(
-                                            value,
-                                            &time::format_description::well_known::Rfc3339,
-                                        )
-                                        .ok()
-                                    }),
-                                ) else {
-                                    return false;
-                                };
-                                expected == actual
-                            });
-                            if correlated {
-                                listener.attribution = "attributed";
-                                listener.container_name =
-                                    container.map(|container| container.name.clone());
-                            } else {
-                                listener.container_id = None;
-                                listener.container_name = None;
-                            }
-                        }
-                        if listeners
-                            .iter()
-                            .any(|listener| listener.attribution == "unknown")
-                        {
-                            status.state = "unknown";
-                        }
-                        host_listener_sources.push(status);
-                        host_listeners.extend(listeners);
-                    }
-                    _ => host_listener_sources.push(crate::host_listeners::ListenerSourceStatus {
-                        engine_id: source.engine_id.clone(),
-                        state: "unavailable",
-                        provenance: "observer",
-                        sampled_at: None,
-                    }),
-                }
-            }
-            for hint in &config.host_listener_hints {
-                let matches: Vec<_> = containers
-                    .iter()
-                    .filter(|container| {
-                        container.network_mode.as_deref() == Some("host")
-                            && hint
-                                .container_id
-                                .as_deref()
-                                .is_none_or(|id| container.id == id)
-                            && hint
-                                .container_name
-                                .as_deref()
-                                .is_none_or(|name| container.name == name)
-                    })
-                    .collect();
-                if matches.len() == 1
-                    && host_listeners.iter().any(|listener| {
-                        listener.provenance == "observed"
-                            && listener.attribution == "attributed"
-                            && listener.container_id.as_deref() == Some(matches[0].id.as_str())
-                            && listener.protocol == hint.protocol
-                            && listener.address == hint.address
-                            && listener.port == hint.port
-                    })
-                {
-                    continue;
-                }
-                host_listeners.push(crate::host_listeners::HostListener {
-                    engine_id: hint.engine_id.clone(),
-                    container_id: (matches.len() == 1).then(|| matches[0].id.clone()),
-                    container_name: hint
-                        .container_name
-                        .clone()
-                        .or_else(|| (matches.len() == 1).then(|| matches[0].name.clone())),
-                    protocol: hint.protocol.clone(),
-                    socket_state: None,
-                    address: hint.address.clone(),
-                    address_family: hint
-                        .address
-                        .as_deref()
-                        .and_then(|address| address.parse::<IpAddr>().ok())
-                        .map(|address| if address.is_ipv4() { "ipv4" } else { "ipv6" }.to_owned()),
-                    port: hint.port,
-                    provenance: "configured",
-                    attribution: if matches.len() == 1 {
-                        "attributed"
-                    } else {
-                        "unknown"
-                    },
-                    sampled_at: None,
-                    description: hint.description.clone(),
-                    observed_container_started_at: None,
-                    observer_process_identity: None,
-                });
-            }
-            if config.host_listener_estimates_enabled {
-                for container in &containers {
-                    if container.network_mode.as_deref() != Some("host")
-                        || !matches!(container.state.as_deref(), Some("running" | "paused"))
-                    {
-                        continue;
-                    }
-                    for (port, protocol) in &container.host_exposed_ports {
-                        let has_current_binding = container.ports.iter().any(|binding| {
-                            binding.public.is_some()
-                                && binding.private == *port
-                                && binding.protocol == *protocol
-                        });
-                        let has_stronger_listener = host_listeners.iter().any(|listener| {
-                            listener.attribution == "attributed"
-                                && listener.container_id.as_deref() == Some(container.id.as_str())
-                                && listener.protocol == *protocol
-                                && listener.port == *port
-                        });
-                        if *port > 0
-                            && matches!(protocol.as_str(), "tcp" | "udp")
-                            && !has_current_binding
-                            && !has_stronger_listener
-                        {
-                            host_listeners.push(crate::host_listeners::HostListener {
-                                engine_id: "default".into(),
-                                container_id: Some(container.id.clone()),
-                                container_name: Some(container.name.clone()),
-                                protocol: protocol.clone(),
-                                socket_state: None,
-                                address: None,
-                                address_family: None,
-                                port: *port,
-                                provenance: "estimated",
-                                attribution: "attributed",
-                                sampled_at: None,
-                                description: Some(
-                                    "Docker exposed-port metadata; listener not observed".into(),
-                                ),
-                                observed_container_started_at: None,
-                                observer_process_identity: None,
-                            });
-                        }
-                    }
-                }
-            }
-
-            let (volumes, volume_warning) = match volumes_result {
-                Ok((volumes, warnings)) => (volumes, warnings),
-                Err(error) => {
-                    log::warn!("Volume inventory is unavailable: {error}");
-                    (Vec::new(), true)
-                }
-            };
-            let mut edges: Vec<serde_json::Value> = topology_edges(&containers, &networks)
-                .into_iter().map(|edge| serde_json::json!({"source":edge.source,"target":edge.target,"kind":edge.kind})).collect();
-            for container in &containers {
-                for mount in &container.mounts {
-                    if mount.kind == "volume"
-                        && let Some(name) = mount
-                            .name
-                            .as_deref()
-                            .filter(|name| volumes.iter().any(|volume| volume.name == *name))
-                    {
-                        edges.push(serde_json::json!({ "source": container.id, "target": name.to_string(), "kind": "mount", "destination": mount.destination, "read_only": mount.read_only }));
-                    }
-                }
-            }
             let topology = serde_json::json!({
-                "containers": containers,
+                "containers": inventory.as_ref(),
                 "networks": networks,
                 "volumes": volumes,
-                "volume_inventory_degraded": volume_warning,
-                "health_inventory_degraded": containers.iter().any(|container| {
+                "volume_inventory_degraded": volume_inventory_degraded,
+                "health_inventory_degraded": inventory.iter().any(|container| {
                     matches!(container.state.as_deref(), Some("running" | "paused" | "restarting"))
                         && matches!(container.health, Some(crate::docker::ContainerHealth::Unknown))
                 }),
@@ -860,6 +1012,7 @@ pub async fn get_network_topology(
                 "exposures": exposures,
                 "host_listener_sources": host_listener_sources,
                 "host_listeners": host_listeners,
+                "hosts": hosts,
                 "timestamp": timestamp_now()
             });
 
@@ -867,12 +1020,8 @@ pub async fn get_network_topology(
                 .insert_header((actix_web::http::header::CACHE_CONTROL, "no-store"))
                 .json(topology))
         }
-        (Err(container_err), _) => {
-            log::error!("Failed to retrieve containers: {}", container_err);
-            Ok(docker_error_response())
-        }
-        (_, Err(network_err)) => {
-            log::error!("Failed to retrieve networks: {}", network_err);
+        Err(error) => {
+            log::error!("Failed to retrieve complete Docker topology: {}", error);
             Ok(docker_error_response())
         }
     }
@@ -901,7 +1050,7 @@ pub async fn get_alerts(store: web::Data<AlertStore>) -> ActixResult<HttpRespons
         .json(store.snapshot().await))
 }
 
-/// Return one bounded stats sample for a selected container on the default engine.
+/// Return one bounded stats sample for a selected container on a configured engine.
 pub async fn get_container_metrics(
     request: HttpRequest,
     path: web::Path<(String, String)>,
@@ -913,17 +1062,14 @@ pub async fn get_container_metrics(
             .insert_header((header::CACHE_CONTROL, "no-store"))
             .finish());
     }
-    if engine_id != "default"
-        || container_id.len() != 64
-        || !container_id
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    if !docker_client.has_engine(&engine_id) || !valid_container_id(&container_id) {
         return Ok(HttpResponse::NotFound()
             .insert_header((header::CACHE_CONTROL, "no-store"))
             .finish());
     }
-    let metrics = docker_client.container_metrics(&container_id).await;
+    let metrics = docker_client
+        .container_metrics(&engine_id, &container_id)
+        .await;
     Ok(HttpResponse::Ok()
         .insert_header((header::CACHE_CONTROL, "no-store"))
         .json(metrics))
@@ -951,44 +1097,9 @@ mod tests {
     use super::*;
     use crate::docker::{ContainerNetworkInfo, IpamConfigInfo, PortInfo};
 
-    #[test]
-    fn classify_binding_host_handles_mapped_and_inactive_addresses_conservatively() {
-        // GIVEN a configured broad IPv4 LAN network and a specific binding
-        let lan = vec![crate::config::ExposureLanNetwork {
-            engine_id: "default".into(),
-            cidr: "0.0.0.0/0".into(),
-        }];
-
-        // WHEN classifying saved or IPv4-mapped IPv6 Docker addresses
-        // THEN inactive mappings and wildcard addresses remain unknown, while mapped loopback is loopback
-        assert_eq!(
-            classify_binding_host("192.168.1.4", false, &lan).0,
-            "unknown"
-        );
-        assert_eq!(
-            classify_binding_host("::ffff:0.0.0.0", true, &lan).0,
-            "unknown"
-        );
-        assert_eq!(
-            classify_binding_host("::ffff:127.0.0.1", true, &lan).0,
-            "loopback"
-        );
-        let mapped_v6_lan = vec![crate::config::ExposureLanNetwork {
-            engine_id: "default".into(),
-            cidr: "::ffff:192.168.1.0/120".into(),
-        }];
-        assert_eq!(
-            classify_binding_host("::ffff:192.168.1.4", true, &mapped_v6_lan).0,
-            "lan"
-        );
-        assert_eq!(
-            classify_binding_host("::ffff:192.168.1.4", true, &lan).0,
-            "unknown"
-        );
-    }
-
     fn network(id: &str, name: &str) -> NetworkInfo {
         NetworkInfo {
+            host_id: None,
             id: id.to_string(),
             name: name.to_string(),
             driver: "bridge".to_string(),
@@ -1006,19 +1117,20 @@ mod tests {
         attachments: &[(&str, Option<&str>)],
     ) -> ContainerInfo {
         ContainerInfo {
+            host_id: None,
             id: id.to_string(),
             name: id.to_string(),
             image: "alpine:3.20".to_string(),
             compose_project: None,
             compose_service: None,
             proxy_labels: HashMap::new(),
+            compose_oneoff: false,
             status: "Up 1 minute".to_string(),
             state: state.map(str::to_string),
             health: None,
             network_mode: None,
             created: 1_700_000_000,
             ports: Vec::<PortInfo>::new(),
-            host_exposed_ports: Vec::new(),
             networks: attachments
                 .iter()
                 .map(|(name, network_id)| {
@@ -1106,6 +1218,64 @@ mod tests {
         )];
 
         assert!(topology_edges(&containers, &networks).is_empty());
+    }
+
+    #[test]
+    fn missing_attachment_id_matches_same_named_network_on_each_host() {
+        let mut alpha_network = network("alpha:shared-id", "shared");
+        alpha_network.host_id = Some("alpha".into());
+        let mut beta_network = network("beta:shared-id", "shared");
+        beta_network.host_id = Some("beta".into());
+        let networks = vec![alpha_network, beta_network];
+        let mut alpha_container =
+            container("alpha:container", Some("running"), &[("shared", None)]);
+        alpha_container.host_id = Some("alpha".into());
+        let mut beta_container = container("beta:container", Some("running"), &[("shared", None)]);
+        beta_container.host_id = Some("beta".into());
+
+        assert_eq!(
+            edge_set(topology_edges(
+                &[alpha_container, beta_container],
+                &networks
+            )),
+            HashSet::from([
+                ("alpha:container".into(), "alpha:shared-id".into()),
+                ("beta:container".into(), "beta:shared-id".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn missing_attachment_id_does_not_match_network_from_only_peer_host() {
+        let mut beta_network = network("beta:shared-id", "shared");
+        beta_network.host_id = Some("beta".into());
+        let mut alpha_container =
+            container("alpha:container", Some("running"), &[("shared", None)]);
+        alpha_container.host_id = Some("alpha".into());
+
+        assert!(topology_edges(&[alpha_container], &[beta_network]).is_empty());
+    }
+
+    #[test]
+    fn explicit_network_id_is_resolved_within_container_host_when_ids_repeat() {
+        let mut alpha_network = network("shared-id", "shared");
+        alpha_network.host_id = Some("alpha".into());
+        let mut beta_network = network("shared-id", "shared");
+        beta_network.host_id = Some("beta".into());
+        let mut alpha_container = container(
+            "alpha:container",
+            Some("running"),
+            &[("other-name", Some("shared-id"))],
+        );
+        alpha_container.host_id = Some("alpha".into());
+
+        assert_eq!(
+            edge_set(topology_edges(
+                &[alpha_container],
+                &[alpha_network, beta_network]
+            )),
+            HashSet::from([("alpha:container".into(), "shared-id".into())])
+        );
     }
 
     #[test]

@@ -18,9 +18,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use super::{
-    E2eHarness, HOST_LISTENER_SNAPSHOT_PATH, HarnessOverrides, PROXY_ROUTE_EXPORT_PATH, fixtures,
-};
+use super::{E2eHarness, HOST_LISTENER_SNAPSHOT_PATH, HarnessOverrides, fixtures};
 
 const DEFAULT_PLAYWRIGHT_TIMEOUT_SECONDS: u64 = 1800;
 const GROUP_SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -37,67 +35,69 @@ const NODE_PATH_HINTS: [&str; 2] = [
 /// The frontend test process receives the backend proxy origin, the shared
 /// inner Docker socket, the run label, and the exact owned outer container IDs.
 pub async fn run_playwright_frontend_e2e() {
+    run_playwright_suite(HarnessOverrides::new(), None).await;
+}
+
+/// Runs only the real two-engine host-filter browser acceptance case.
+pub async fn run_playwright_multi_host_host_filter_e2e() {
+    run_playwright_suite(
+        HarnessOverrides::new().with_engine_count(2),
+        Some(vec!["e2e/host-filter.spec.ts".to_owned()]),
+    )
+    .await;
+}
+
+async fn run_playwright_suite(
+    overrides: HarnessOverrides,
+    selected_playwright_args: Option<Vec<String>>,
+) {
     let frontend = frontend_dir();
     let npm = preflight(&frontend);
     let theme = browser_theme();
+    let listener_engine_id = if overrides.engine_count > 1 {
+        "alpha"
+    } else {
+        "local"
+    };
     let generated_at = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
-        .expect("format proxy fixture timestamp");
-    let proxy_sources = serde_json::json!([
-        {"provider": "traefik", "proxy_id": "traefik-fixture"},
-        {"provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "path": PROXY_ROUTE_EXPORT_PATH, "network": "bridge"},
-        {"provider": "nginx_proxy_manager", "proxy_id": "npm-unavailable-fixture", "path": "/app/missing-proxy-route-fixture.json", "network": "bridge"},
-    ]);
-    let overrides = HarnessOverrides::new()
+        .expect("format initial host-listener fixture timestamp");
+    let overrides = overrides
         .config("discovery_interval", "5")
         .config("frontend_theme", theme.clone())
         .config("demo_mode", "false")
-        .config("proxy_route_sources", proxy_sources.to_string())
         .config(
             "host_listener_sources",
-            serde_json::json!([{ "engine_id": "default", "path": HOST_LISTENER_SNAPSHOT_PATH }])
-                .to_string(),
+            serde_json::json!([{
+                "engine_id": "default",
+                "path": HOST_LISTENER_SNAPSHOT_PATH,
+            }])
+            .to_string(),
         )
         .config(
             "host_listener_hints",
             serde_json::json!([{
-                "engine_id": "default", "container_name": HOST_LISTENER_HINT_NAME,
-                "protocol": "tcp", "address": "127.0.0.1", "port": 26001,
+                "engine_id": "default",
+                "container_name": HOST_LISTENER_HINT_NAME,
+                "protocol": "tcp",
+                "address": "127.0.0.1",
+                "port": 26001,
             }])
             .to_string(),
         )
         .config(
             "host_listener_estimates_enabled",
-            env::var("E2E_HOST_LISTENER_ESTIMATES_ENABLED").is_ok_and(|value| value == "true").to_string(),
+            env::var("E2E_HOST_LISTENER_ESTIMATES_ENABLED")
+                .is_ok_and(|value| value == "true")
+                .to_string(),
         )
         .host_listener_snapshot(
             serde_json::json!({
-                "schema_version": 1, "engine_id": "default", "generated_at": generated_at,
-                "status": "available", "listeners": [],
-            })
-            .to_string(),
-        )
-        .config(
-            "exposure_lan_networks",
-            serde_json::json!([{"engine_id": "default", "cidr": "198.18.48.0/24"}]).to_string(),
-        )
-        .config(
-            "proxy_route_visibility",
-            serde_json::json!([
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "43", "visibility": "lan_only"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "68", "visibility": "public"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "69", "visibility": "lan_only"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "70", "visibility": "public"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "72", "visibility": "public"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "73", "visibility": "public"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "73", "visibility": "lan_only"},
-                {"engine_id": "default", "provider": "traefik", "proxy_id": "traefik-fixture", "route_id": "inactive-source", "visibility": "public"},
-            ])
-            .to_string(),
-        )
-        .proxy_route_export(
-            serde_json::json!({
-                "schema_version": 1, "generated_at": generated_at, "proxy_hosts": [],
+                "schema_version": 1,
+                "engine_id": listener_engine_id,
+                "generated_at": generated_at,
+                "status": "available",
+                "listeners": [],
             })
             .to_string(),
         );
@@ -105,7 +105,7 @@ pub async fn run_playwright_frontend_e2e() {
     E2eHarness::run_with_overrides(overrides, move |h| {
         Box::pin(async move {
             fixtures::ensure_image(h).await;
-            run_playwright(h, &frontend, &npm, &theme).await;
+            run_playwright(h, &frontend, &npm, &theme, selected_playwright_args).await;
         })
     })
     .await;
@@ -231,7 +231,36 @@ fn preflight(frontend: &Path) -> PathBuf {
     npm
 }
 
-async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str) {
+async fn run_playwright(
+    h: &E2eHarness,
+    frontend: &Path,
+    npm: &Path,
+    theme: &str,
+    selected_playwright_args: Option<Vec<String>>,
+) {
+    let generated_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("refresh host-listener fixture timestamp");
+    let listener_engine_id = if h.second_inner_socket_path().is_some() {
+        "alpha"
+    } else {
+        "local"
+    };
+    let listener_snapshot_path = h
+        .host_listener_snapshot_path()
+        .expect("browser host-listener fixture exists");
+    std::fs::write(
+        &listener_snapshot_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "engine_id": listener_engine_id,
+            "generated_at": generated_at,
+            "status": "available",
+            "listeners": [],
+        })
+        .to_string(),
+    )
+    .expect("refresh private host-listener fixture");
     let preview_pid_file = preview_pid_file(h);
     let _ = std::fs::remove_file(&preview_pid_file);
 
@@ -239,7 +268,7 @@ async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str
     command
         .current_dir(frontend)
         .args(["run", "test:e2e", "--"])
-        .args(playwright_args())
+        .args(selected_playwright_args.unwrap_or_else(playwright_args))
         .env("PATH", tool_path())
         .env("BACKEND_URL", &h.base_url)
         .env("E2E_BACKEND_URL", &h.base_url)
@@ -248,19 +277,23 @@ async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str
         .env("E2E_DIND_ID", h.dind_container_id())
         .env("E2E_BACKEND_ID", h.backend_container_id())
         .env("E2E_RUN_LABEL", RUN_LABEL)
+        .env("E2E_HOST_LISTENER_SNAPSHOT_FILE", &listener_snapshot_path)
+        .env("E2E_HOST_LISTENER_ENGINE_ID", listener_engine_id)
+        .env("E2E_HOST_LISTENER_HINT_NAME", HOST_LISTENER_HINT_NAME)
+        .env(
+            "E2E_HOST_LISTENER_ESTIMATES_ENABLED",
+            env::var("E2E_HOST_LISTENER_ESTIMATES_ENABLED").unwrap_or_else(|_| "false".to_owned()),
+        )
+        .env(
+            "E2E_HOST_MODE",
+            if h.second_inner_socket_path().is_some() {
+                "multi"
+            } else {
+                "single"
+            },
+        )
         .env("E2E_FRONTEND_THEME", theme)
         .env("E2E_PREVIEW_PID_FILE", &preview_pid_file)
-        .env(
-            "E2E_PROXY_ROUTE_EXPORT_FILE",
-            h.proxy_export_path()
-                .expect("browser export fixture exists"),
-        )
-        .env(
-            "E2E_HOST_LISTENER_SNAPSHOT_FILE",
-            h.host_listener_snapshot_path()
-                .expect("browser host listener fixture exists"),
-        )
-        .env("E2E_HOST_LISTENER_HINT_NAME", HOST_LISTENER_HINT_NAME)
         .env("VITE_E2E", "true")
         .env("PLAYWRIGHT_HTML_OPEN", "never")
         .stdin(Stdio::null())
@@ -271,6 +304,11 @@ async fn run_playwright(h: &E2eHarness, frontend: &Path, npm: &Path, theme: &str
         command.env("E2E_OUTER_DOCKER_HOST", host);
     } else {
         command.env_remove("E2E_OUTER_DOCKER_HOST");
+    }
+    if let Some(socket) = h.second_inner_socket_path() {
+        command.env("E2E_SECOND_DOCKER_SOCKET", socket);
+    } else {
+        command.env_remove("E2E_SECOND_DOCKER_SOCKET");
     }
     #[cfg(unix)]
     command.process_group(0);

@@ -1,9 +1,14 @@
 import * as v from 'valibot';
 
 const nullableString = v.nullable(v.string());
-const optionalNullableBoolean = v.optional(v.nullable(v.boolean()));
 const optionalNullableString = v.optional(nullableString, null);
 const RECORD_KEY_PREFIX = 'docker-network-key:';
+
+export const authStatusSchema = v.object({
+  enabled: v.boolean(),
+  authenticated: v.boolean(),
+  expires_in_seconds: v.optional(v.nullable(v.number())),
+});
 
 const containerNetworkEndpointSchema = v.object({
   network_id: optionalNullableString,
@@ -47,22 +52,24 @@ const containerPortSchema = v.object({
 });
 
 const containerSchema = v.object({
+  host_id: v.optional(nullableString, null),
   id: v.string(),
   name: v.string(),
   image: v.string(),
   compose_project: optionalNullableString,
   compose_service: optionalNullableString,
+  compose_oneoff: v.optional(v.boolean(), false),
   status: v.string(),
   state: optionalNullableString,
-  health: v.optional(v.nullable(v.picklist(['starting', 'healthy', 'unhealthy', 'no_check', 'none', 'configured_missing', 'unknown', 'stopped'])), null),
+  health: v.optional(v.picklist(['starting', 'healthy', 'unhealthy', 'no_check', 'none', 'configured_missing', 'unknown', 'stopped']), 'unknown'),
   network_mode: v.optional(nullableString),
   created: v.pipe(v.number(), v.finite()),
   ports: v.array(containerPortSchema),
   networks: containerNetworksSchema,
-  mounts: v.optional(v.array(v.object({ kind: v.string(), name: optionalNullableString, destination: v.string(), read_only: optionalNullableBoolean })), []),
+  mounts: v.optional(v.array(v.object({ kind: v.string(), name: optionalNullableString, destination: v.string(), read_only: v.optional(v.nullable(v.boolean())) })), []),
 });
 
-const volumeSchema = v.object({ id: v.string(), name: v.string(), driver: v.string(), scope: optionalNullableString });
+const volumeSchema = v.object({ host_id: v.optional(nullableString, null), id: v.string(), name: v.string(), driver: v.string(), scope: optionalNullableString });
 
 const ipamConfigSchema = v.object({
   subnet: optionalNullableString,
@@ -70,6 +77,7 @@ const ipamConfigSchema = v.object({
 });
 
 const networkSchema = v.object({
+  host_id: v.optional(nullableString, null),
   id: v.string(),
   name: v.string(),
   driver: v.string(),
@@ -122,15 +130,12 @@ export type ContainerMetrics = v.InferOutput<typeof containerMetricsSchema>;
 const proxyProviderSchema = v.picklist(['traefik', 'nginx_proxy_manager']);
 const proxyVisibilitySchema = v.picklist(['lan_only', 'public']);
 const proxyRouteSchema = v.object({
+  engine_id: v.string(),
   id: v.string(),
   provider: proxyProviderSchema,
   proxy_id: v.string(),
   hostnames: v.array(v.string()),
-  upstream: v.object({
-    scheme: v.string(),
-    host: v.string(),
-    port: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(65_535)),
-  }),
+  upstream: v.object({ scheme: v.string(), host: v.string(), port: v.pipe(v.number(), v.integer(), v.minValue(0), v.maxValue(65_535)) }),
   source: v.string(),
   freshness: v.picklist(['fresh', 'stale']),
   enabled: v.boolean(),
@@ -142,6 +147,7 @@ const proxyRouteSchema = v.object({
   visibility: v.optional(v.nullable(proxyVisibilitySchema), null),
 });
 const proxyRouteSourceSchema = v.object({
+  engine_id: v.string(),
   provider: v.union([proxyProviderSchema, v.literal('configured')]),
   source: v.string(),
   state: v.picklist(['disabled', 'empty', 'fresh', 'stale', 'unavailable', 'invalid']),
@@ -152,59 +158,107 @@ const proxyRouteVisibilitySchema = v.object({
   engine_id: v.string(), provider: proxyProviderSchema, proxy_id: v.string(),
   route_id: v.string(), visibility: proxyVisibilitySchema,
 });
+
 const exposureSchema = v.object({
-  id: v.string(), engine_id: v.string(), container_id: nullableString, container_name: nullableString,
+  id: v.string(),
+  engine_id: v.string(),
+  container_id: nullableString,
+  container_name: nullableString,
   network_name: optionalNullableString,
-  kind: v.picklist(['binding', 'ingress']), classification: v.picklist(['loopback', 'lan', 'public', 'unknown']),
-  evidence: v.string(), source: v.string(), freshness: v.picklist(['current', 'metadata', 'unknown']),
-  binding: v.nullable(v.object({ host_ip: nullableString, published_port: v.number(), private_port: v.number(), protocol: v.string(), lan_cidr: nullableString })),
-  ingress: v.nullable(v.object({ provider: v.string(), proxy_id: v.string(), route_id: v.string(), hostnames: v.array(v.string()), upstream_scheme: v.string(), upstream_host: v.string(), upstream_port: v.number(), network_name: nullableString, diagnostic: nullableString, route_freshness: v.string(), source: v.string() })),
+  kind: v.picklist(['binding', 'ingress']),
+  classification: v.picklist(['loopback', 'lan', 'public', 'unknown']),
+  evidence: v.string(),
+  source: v.string(),
+  freshness: v.picklist(['current', 'metadata', 'unknown']),
+  binding: v.nullable(v.object({
+    host_ip: nullableString,
+    published_port: v.number(),
+    private_port: v.number(),
+    protocol: v.string(),
+    lan_cidr: nullableString,
+  })),
+  ingress: v.nullable(v.object({
+    provider: v.string(),
+    proxy_id: v.string(),
+    route_id: v.string(),
+    hostnames: v.array(v.string()),
+    upstream_scheme: v.string(),
+    upstream_host: v.string(),
+    upstream_port: v.number(),
+    network_name: nullableString,
+    diagnostic: nullableString,
+    route_freshness: v.string(),
+    source: v.string(),
+  })),
+});
+export type Exposure = v.InferOutput<typeof exposureSchema>;
+
+const hostListenerSchema = v.object({
+  engine_id: v.string(),
+  container_id: nullableString,
+  container_name: nullableString,
+  protocol: v.picklist(['tcp', 'udp']),
+  socket_state: optionalNullableString,
+  address: nullableString,
+  address_family: nullableString,
+  port: v.number(),
+  provenance: v.picklist(['observed', 'configured', 'estimated']),
+  attribution: v.picklist(['attributed', 'unknown']),
+  sampled_at: nullableString,
+  description: nullableString,
+});
+export type HostListener = v.InferOutput<typeof hostListenerSchema>;
+const hostListenerSourceSchema = v.object({
+  engine_id: v.string(),
+  state: v.picklist(['unavailable', 'unknown', 'observed']),
+  provenance: v.string(),
+  sampled_at: nullableString,
 });
 
 export type ProxyRoute = v.InferOutput<typeof proxyRouteSchema>;
 export type ProxyRouteSource = v.InferOutput<typeof proxyRouteSourceSchema>;
-export type Exposure = v.InferOutput<typeof exposureSchema>;
-export type HostListener = v.InferOutput<typeof hostListenerSchema>;
-
-const hostListenerSchema = v.object({
-  engine_id: v.string(), container_id: nullableString, container_name: nullableString,
-  protocol: v.picklist(['tcp', 'udp']), socket_state: optionalNullableString,
-  address: nullableString, address_family: nullableString, port: v.number(),
-  provenance: v.picklist(['observed', 'configured', 'estimated']),
-  attribution: v.picklist(['attributed', 'unknown']), sampled_at: nullableString,
-  description: nullableString,
-});
-const hostListenerSourceSchema = v.object({
-  engine_id: v.string(), state: v.picklist(['unavailable', 'unknown', 'observed']),
-  provenance: v.string(), sampled_at: nullableString,
-});
 
 const topologyEdgeSchema = v.object({
   source: v.string(),
   target: v.string(),
-  kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency'])),
+  kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency', 'mount'])),
   condition: v.optional(v.nullable(v.string())),
+  destination: v.optional(v.string()),
+  read_only: v.optional(v.nullable(v.boolean())),
+});
+
+const engineSchema = v.object({
+  id: v.string(),
+  name: v.string(),
+  online: v.boolean(),
+  lan_address: optionalNullableString,
+  lan_subnets: v.array(v.string()),
+  last_successful_refresh: optionalNullableString,
 });
 
 export const topologySchema = v.object({
   containers: v.array(containerSchema),
   planned_services: v.optional(v.array(v.object({
-    id: v.string(), project: v.string(), service: v.string(), profiles: v.array(v.string()),
+    id: v.string(), host_id: optionalNullableString, project: v.string(), service: v.string(), profiles: v.array(v.string()),
     profile_state: v.picklist(['default', 'active', 'inactive']), source: v.string(),
   })), []),
-  compose_diagnostics: v.optional(v.array(v.object({ project: v.string(), source: v.string(), error: v.string() })), []),
-  compose_dependencies: v.optional(v.array(v.object({ project: v.string(), source: v.string(), source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())) })), []),
+  compose_diagnostics: v.optional(v.array(v.object({ host_id: optionalNullableString, project: v.string(), source: v.string(), error: v.string() })), []),
+  compose_dependencies: v.optional(v.array(v.object({
+    host_id: optionalNullableString, project: v.string(), source: v.string(),
+    source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())),
+  })), []),
+  networks: v.array(networkSchema),
+  volumes: v.optional(v.array(volumeSchema), []),
+  volume_inventory_degraded: v.optional(v.boolean(), false),
+  health_inventory_degraded: v.optional(v.boolean(), false),
   proxy_routes: v.optional(v.array(proxyRouteSchema), []),
   proxy_route_sources: v.optional(v.array(proxyRouteSourceSchema), []),
   proxy_route_visibility: v.optional(v.array(proxyRouteVisibilitySchema), []),
   exposures: v.optional(v.array(exposureSchema), []),
   host_listeners: v.optional(v.array(hostListenerSchema), []),
   host_listener_sources: v.optional(v.array(hostListenerSourceSchema), []),
-  networks: v.array(networkSchema),
-  volumes: v.optional(v.array(volumeSchema), []),
-  volume_inventory_degraded: v.optional(v.boolean(), false),
-  health_inventory_degraded: v.optional(v.boolean(), false),
-  edges: v.array(v.object({ source: v.string(), target: v.string(), kind: v.optional(v.picklist(['membership', 'namespace_share', 'compose_dependency', 'mount'])), condition: v.optional(v.nullable(v.string())), destination: v.optional(v.string()), read_only: optionalNullableBoolean })),
+  edges: v.array(topologyEdgeSchema),
+  hosts: v.optional(v.array(engineSchema), []),
   timestamp: v.string(),
 });
 
@@ -231,15 +285,19 @@ export const runtimeConfigSchema = v.pipe(
   })),
 );
 
+export type AuthStatus = v.InferOutput<typeof authStatusSchema>;
 export type ContainerNetworkEndpoint = v.InferOutput<typeof containerNetworkEndpointSchema>;
 export type ContainerPort = v.InferOutput<typeof containerPortSchema>;
 export type Container = v.InferOutput<typeof containerSchema>;
+export type ContainerHealth = Container['health'];
 export type IpamConfig = v.InferOutput<typeof ipamConfigSchema>;
 export type Network = v.InferOutput<typeof networkSchema>;
 export type Volume = v.InferOutput<typeof volumeSchema>;
 export type TopologyEdge = v.InferOutput<typeof topologyEdgeSchema>;
+export type EngineStatus = v.InferOutput<typeof engineSchema>;
 export type Topology = v.InferOutput<typeof topologySchema>;
 export type PlannedService = Topology['planned_services'][number];
+export type ComposeDiagnostic = Topology['compose_diagnostics'][number];
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {

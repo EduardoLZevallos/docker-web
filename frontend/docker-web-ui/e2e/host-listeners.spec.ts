@@ -82,7 +82,7 @@ time.sleep(3600)
 
 const snapshot = (listeners: ObservedSocket[], extra: Record<string, unknown> = {}) => ({
   schema_version: 1,
-  engine_id: 'default',
+  engine_id: process.env.E2E_HOST_LISTENER_ENGINE_ID ?? 'local',
   generated_at: new Date().toISOString(),
   status: 'available',
   listeners,
@@ -133,7 +133,10 @@ async function readObservedSockets(docker: DockerFixture, container: FixtureCont
   }));
 }
 
-const source = (state: string) => expect.objectContaining({ engine_id: 'default', state });
+const source = (state: string) => expect.objectContaining({
+  engine_id: process.env.E2E_HOST_LISTENER_ENGINE_ID ?? 'local',
+  state,
+});
 
 test('host_listeners_two_real_owners_attribute_tcp_and_udp_and_invalidate_restarts', async ({
   page, docker, request, e2eEnvironment,

@@ -297,7 +297,7 @@ async fn wait_for_converged_topology(
 ) {
     let deadline = Instant::now() + LIMIT;
     loop {
-        let (status, body) = h.get("/api/topology").await;
+        let (status, body) = fixtures::get_primary(h, "/api/topology").await;
         assert_eq!(
             status,
             reqwest::StatusCode::OK,
