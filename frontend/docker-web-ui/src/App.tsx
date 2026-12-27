@@ -500,7 +500,9 @@ function App() {
       || (!restricted && listener.container_id === null && (!hostId || listener.engine_id === hostId)),
     );
   }, [display, hostId, networkId, projectKey, query, publishedOnly, exposureFilter, profileStateFilter, visibleContainerIds]);
-  const exposureCount = display?.topology.exposures.length ?? 0;
+  const exposureCount = display?.topology.exposures.filter((row) =>
+    exposureFilter === 'all' || row.classification === exposureFilter,
+  ).length ?? 0;
   const visibleNetworkMemberCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const edge of display?.topology.edges ?? []) {
