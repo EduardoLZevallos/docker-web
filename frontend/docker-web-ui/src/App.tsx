@@ -433,7 +433,9 @@ function App() {
     }) : null,
     [visibleHealthTopology, hostId, query, networkId, projectKey, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
   );
-  const exposureCount = display?.topology.exposures.length ?? 0;
+  const exposureCount = display?.topology.exposures.filter((row) =>
+    exposureFilter === 'all' || row.classification === exposureFilter,
+  ).length ?? 0;
   const visibleNetworkMemberCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const edge of display?.topology.edges ?? []) {
