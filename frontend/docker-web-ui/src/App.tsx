@@ -824,6 +824,7 @@ function App() {
                 visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectKey={projectKey || null}
+                metricsEnabled={!topologyError}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
               />
             )}

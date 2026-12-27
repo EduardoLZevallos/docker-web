@@ -23,6 +23,9 @@ const HEALTH_CACHE_TTL: Duration = Duration::from_secs(120);
 const HEALTH_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const HEALTH_COLLECTION_BUDGET: usize = 2;
 const HEALTH_COLLECTION_INTERVAL: Duration = Duration::from_secs(1);
+const METRICS_TIMEOUT: Duration = Duration::from_millis(2500);
+const METRICS_STALE_TTL: Duration = Duration::from_secs(30);
+const METRICS_BODY_LIMIT: usize = 1024 * 1024;
 
 /// Sanitized health state, separate from Docker's container lifecycle state.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -45,6 +48,215 @@ struct HealthCache {
     invalidated: HashSet<String>,
     last_collection: Option<Instant>,
     epoch: u64,
+}
+
+#[derive(Default)]
+struct MetricsCache {
+    entries: HashMap<String, (ContainerMetrics, Instant)>,
+    revisions: HashMap<String, u64>,
+    epoch: u64,
+}
+
+/// Sanitized status and resource values for one selected container's latest stats sample.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContainerMetrics {
+    pub engine_id: String,
+    pub container_id: String,
+    pub status: &'static str,
+    pub sampled_at: Option<String>,
+    /// Milliseconds since this service received the sample, measured monotonically.
+    pub age_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_used_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_rx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_tx_bytes: Option<u64>,
+}
+
+fn aged_metrics(sample: &ContainerMetrics, received: Instant) -> Option<ContainerMetrics> {
+    let age_ms = sample
+        .age_ms?
+        .saturating_add(received.elapsed().as_millis());
+    if age_ms > METRICS_STALE_TTL.as_millis() {
+        return None;
+    }
+    let mut stale = sample.clone();
+    stale.status = "stale";
+    stale.age_ms = Some(age_ms);
+    Some(stale)
+}
+
+async fn invalidate_metrics_engine(cache: &Mutex<MetricsCache>) {
+    let mut cache = cache.lock().await;
+    cache.epoch = cache.epoch.wrapping_add(1);
+    cache.entries.clear();
+    cache.revisions.clear();
+}
+
+async fn invalidate_metrics_resource(cache: &Mutex<MetricsCache>, id: &str) {
+    let mut cache = cache.lock().await;
+    if cache.entries.contains_key(id) || cache.revisions.contains_key(id) {
+        cache.entries.remove(id);
+        *cache.revisions.entry(id.to_owned()).or_default() += 1;
+    }
+}
+
+async fn bounded_response(response: reqwest::Response, limit: usize) -> Option<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.ok()?;
+        if body.len().checked_add(chunk.len())? > limit {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
+#[derive(serde::Deserialize)]
+struct SafeStatsResponse {
+    id: Option<String>,
+    read: Option<String>,
+    preread: Option<String>,
+    cpu_stats: Option<SafeCpuStats>,
+    precpu_stats: Option<SafeCpuStats>,
+    memory_stats: Option<SafeMemoryStats>,
+    networks: Option<HashMap<String, SafeNetworkStats>>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeCpuStats {
+    cpu_usage: Option<SafeCpuUsage>,
+    system_cpu_usage: Option<u64>,
+    online_cpus: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeCpuUsage {
+    total_usage: Option<u64>,
+    percpu_usage: Option<Vec<u64>>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeMemoryStats {
+    usage: Option<u64>,
+    limit: Option<u64>,
+    stats: Option<HashMap<String, serde_json::Value>>,
+}
+
+#[derive(serde::Deserialize)]
+struct SafeNetworkStats {
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+}
+
+fn metrics_from_stats(engine_id: &str, id: &str, stats: SafeStatsResponse) -> ContainerMetrics {
+    let cpu_percent = stats.cpu_stats.as_ref().and_then(|cpu| {
+        let previous = stats.precpu_stats.as_ref()?;
+        let cpu_delta = cpu
+            .cpu_usage
+            .as_ref()?
+            .total_usage?
+            .checked_sub(previous.cpu_usage.as_ref()?.total_usage?)?;
+        let system_delta = cpu
+            .system_cpu_usage?
+            .checked_sub(previous.system_cpu_usage?)?;
+        if system_delta == 0 {
+            return None;
+        }
+        let online = cpu.online_cpus.filter(|count| *count > 0).or_else(|| {
+            cpu.cpu_usage
+                .as_ref()?
+                .percpu_usage
+                .as_ref()
+                .and_then(|cpus| u32::try_from(cpus.len()).ok())
+                .filter(|count| *count > 0)
+        })?;
+        let value = cpu_delta as f64 / system_delta as f64 * f64::from(online) * 100.0;
+        value.is_finite().then_some(value)
+    });
+    let (memory_used_bytes, memory_limit_bytes) =
+        stats.memory_stats.map_or((None, None), |memory| {
+            let inactive = memory
+                .stats
+                .as_ref()
+                .and_then(|values| {
+                    values
+                        .get("total_inactive_file")
+                        .or_else(|| values.get("inactive_file"))
+                })
+                .and_then(serde_json::Value::as_u64);
+            (
+                memory.usage.map(|usage| {
+                    inactive
+                        .filter(|cache| *cache < usage)
+                        .map_or(usage, |cache| usage - cache)
+                }),
+                memory.limit,
+            )
+        });
+    let (network_rx_bytes, network_tx_bytes) = stats.networks.map_or((None, None), |networks| {
+        if networks.is_empty() {
+            return (None, None);
+        }
+        let rx = networks
+            .values()
+            .try_fold(0_u64, |sum, network| sum.checked_add(network.rx_bytes?));
+        let tx = networks
+            .values()
+            .try_fold(0_u64, |sum, network| sum.checked_add(network.tx_bytes?));
+        (rx, tx)
+    });
+    let sampled_at = stats
+        .read
+        .as_deref()
+        .and_then(|read| {
+            time::OffsetDateTime::parse(read, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .filter(|read| read.year() > 1)
+        .and_then(|read| {
+            read.format(&time::format_description::well_known::Rfc3339)
+                .ok()
+        });
+    ContainerMetrics {
+        engine_id: engine_id.to_owned(),
+        container_id: id.to_owned(),
+        status: "available",
+        sampled_at,
+        age_ms: Some(0),
+        cpu_percent,
+        memory_used_bytes,
+        memory_limit_bytes,
+        network_rx_bytes,
+        network_tx_bytes,
+    }
+}
+
+fn unavailable_metrics(engine_id: &str, id: &str, status: &'static str) -> ContainerMetrics {
+    ContainerMetrics {
+        engine_id: engine_id.to_owned(),
+        container_id: id.to_owned(),
+        status,
+        sampled_at: None,
+        age_ms: None,
+        cpu_percent: None,
+        memory_used_bytes: None,
+        memory_limit_bytes: None,
+        network_rx_bytes: None,
+        network_tx_bytes: None,
+    }
 }
 
 async fn invalidate_health_cache(cache: &Mutex<HealthCache>) {
@@ -133,7 +345,7 @@ fn health_from_inspect(inspect: &SafeHealthInspect) -> ContainerHealth {
     }
 }
 
-fn valid_container_id(id: &str) -> bool {
+pub(crate) fn valid_container_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
@@ -282,6 +494,8 @@ struct EngineClient {
     health_cache: Arc<Mutex<HealthCache>>,
     health_collector: Arc<Mutex<()>>,
     health_http: Option<reqwest::Client>,
+    metrics_permit: Arc<tokio::sync::Semaphore>,
+    metrics_cache: Arc<Mutex<MetricsCache>>,
 }
 
 impl EngineClient {
@@ -368,6 +582,8 @@ impl DockerClient {
                 named: false,
                 health_cache: Arc::default(),
                 health_collector: Arc::default(),
+                metrics_permit: Arc::new(tokio::sync::Semaphore::new(1)),
+                metrics_cache: Arc::default(),
             }]
         } else {
             config
@@ -396,6 +612,8 @@ impl DockerClient {
                         health_http,
                         health_cache: Arc::default(),
                         health_collector: Arc::default(),
+                        metrics_permit: Arc::new(tokio::sync::Semaphore::new(1)),
+                        metrics_cache: Arc::default(),
                     })
                 })
                 .collect::<Result<Vec<_>, DockerError>>()?
@@ -419,12 +637,164 @@ impl DockerClient {
             .map_or("local", |engine| engine.id.as_str())
     }
 
+    /// Whether the configured engine identifier is known to this client.
+    pub fn has_engine(&self, engine_id: &str) -> bool {
+        self.engines.iter().any(|engine| engine.id == engine_id)
+    }
+
+    /// Collect a bounded sanitized stats sample from one selected configured engine.
+    pub async fn container_metrics(&self, engine_id: &str, id: &str) -> ContainerMetrics {
+        let unavailable = || unavailable_metrics(engine_id, id, "unavailable");
+        if !valid_container_id(id) {
+            return unavailable();
+        }
+        let Some(engine) = self.engines.iter().find(|engine| engine.id == engine_id) else {
+            return unavailable();
+        };
+        let key = id;
+        let Ok(_permit) = engine.metrics_permit.clone().try_acquire_owned() else {
+            return Self::stale_or_unavailable(&engine.metrics_cache, engine_id, id).await;
+        };
+        let Some(http) = engine.health_http.as_ref() else {
+            return unavailable();
+        };
+        let (revision, epoch) = {
+            let mut cache = engine.metrics_cache.lock().await;
+            if cache.revisions.len() >= 512 && !cache.revisions.contains_key(key) {
+                cache.revisions.clear();
+                cache.epoch = cache.epoch.wrapping_add(1);
+                cache.entries.clear();
+            }
+            let revision = *cache.revisions.entry(key.to_owned()).or_default();
+            (revision, cache.epoch)
+        };
+        let sample = tokio::time::timeout(METRICS_TIMEOUT, async {
+            let url =
+                format!("http://localhost/v1.44/containers/{id}/stats?stream=false&one-shot=false");
+            let response = http.get(url).send().await.ok()?;
+            if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+                || response.status().is_server_error()
+            {
+                return None;
+            }
+            if !response.status().is_success() {
+                return Some(Err("gone"));
+            }
+            let body = bounded_response(response, METRICS_BODY_LIMIT).await?;
+            let mut stats: SafeStatsResponse = serde_json::from_slice(&body).ok()?;
+            if stats.id.as_deref() != Some(id) {
+                return Some(Err("gone"));
+            }
+            let read = stats.read.as_deref().and_then(|value| {
+                time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            });
+            let inactive = read.is_none_or(|read| read.year() <= 1)
+                && stats
+                    .cpu_stats
+                    .as_ref()
+                    .and_then(|cpu| cpu.cpu_usage.as_ref())
+                    .and_then(|usage| usage.total_usage)
+                    .unwrap_or(0)
+                    == 0
+                && stats
+                    .memory_stats
+                    .as_ref()
+                    .and_then(|memory| memory.usage)
+                    .unwrap_or(0)
+                    == 0
+                && stats.networks.as_ref().is_none_or(HashMap::is_empty);
+            if inactive {
+                return Some(Err("stopped"));
+            }
+            let preread = stats.preread.as_deref().and_then(|value| {
+                time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                    .ok()
+            });
+            if preread.is_none_or(|preread| {
+                preread.year() <= 1 || read.is_none_or(|read| read <= preread)
+            }) {
+                stats.precpu_stats = None;
+            }
+            let metrics = metrics_from_stats(engine_id, id, stats);
+            if metrics.sampled_at.is_none()
+                || (metrics.cpu_percent.is_none()
+                    && metrics.memory_used_bytes.is_none()
+                    && metrics.memory_limit_bytes.is_none()
+                    && metrics.network_rx_bytes.is_none()
+                    && metrics.network_tx_bytes.is_none())
+            {
+                return Some(Err("unavailable"));
+            }
+            Some(Ok(metrics))
+        })
+        .await;
+        match sample {
+            Ok(Some(Ok(metrics))) => {
+                let mut cache = engine.metrics_cache.lock().await;
+                if cache.revisions.get(key).copied().unwrap_or_default() != revision
+                    || cache.epoch != epoch
+                {
+                    return unavailable();
+                }
+                if let Some((previous, received)) = cache
+                    .entries
+                    .get(key)
+                    .map(|(previous, received)| (previous.clone(), *received))
+                    && previous.sampled_at == metrics.sampled_at
+                {
+                    return aged_metrics(&previous, received).unwrap_or_else(unavailable);
+                }
+                if cache.entries.len() >= 128
+                    && !cache.entries.contains_key(key)
+                    && let Some(oldest) = cache
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, (_, received))| *received)
+                        .map(|(key, _)| key.clone())
+                {
+                    cache.entries.remove(&oldest);
+                }
+                cache
+                    .entries
+                    .insert(key.to_owned(), (metrics.clone(), Instant::now()));
+                metrics
+            }
+            Ok(Some(Err("stopped"))) => {
+                let mut cache = engine.metrics_cache.lock().await;
+                cache.entries.remove(key);
+                unavailable_metrics(engine_id, id, "stopped")
+            }
+            Ok(Some(Err("gone"))) => {
+                engine.metrics_cache.lock().await.entries.remove(key);
+                unavailable()
+            }
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => {
+                Self::stale_or_unavailable(&engine.metrics_cache, engine_id, id).await
+            }
+        }
+    }
+
+    async fn stale_or_unavailable(
+        metrics_cache: &Mutex<MetricsCache>,
+        engine_id: &str,
+        id: &str,
+    ) -> ContainerMetrics {
+        let cache = metrics_cache.lock().await;
+        cache
+            .entries
+            .get(id)
+            .and_then(|(sample, received)| aged_metrics(sample, *received))
+            .unwrap_or_else(|| unavailable_metrics(engine_id, id, "unavailable"))
+    }
+
     /// Watch each configured Engine using its existing Bollard connection.
     pub fn start_event_watcher_with_shutdown(&self, shutdown: tokio::sync::watch::Receiver<bool>) {
         let scoped = self.engines.len() > 1;
         for engine in self.engines.clone() {
             let events = self.events.clone();
             let health_cache = engine.health_cache.clone();
+            let metrics_cache = engine.metrics_cache.clone();
             let mut stop = shutdown.clone();
             tokio::spawn(async move {
                 let mut backoff = std::time::Duration::from_secs(1);
@@ -435,6 +805,7 @@ impl DockerClient {
                     }
                     let Ok(client) = engine.event_client().await else {
                         invalidate_health_cache(&health_cache).await;
+                        invalidate_metrics_engine(&metrics_cache).await;
                         if wait_or_stop(&mut stop, backoff).await {
                             break;
                         }
@@ -479,11 +850,18 @@ impl DockerClient {
                                     if let Some(event) = sanitized_event(message, &engine.id, scoped) {
                                         if event.reconcile {
                                             invalidate_health_cache(&health_cache).await;
+                                            invalidate_metrics_engine(&metrics_cache).await;
                                         } else if (event.kind == "health_status" || event.kind == "container")
                                             && let Some(id) = event.resource_id.as_deref() {
                                             let raw_id = id.strip_prefix(&format!("{}:", engine.id)).unwrap_or(id);
                                             let mut cache = health_cache.lock().await;
                                             invalidate_tracked_health_entry(&mut cache, raw_id);
+                                        }
+                                        if event.kind == "container"
+                                            && let Some(id) = event.resource_id.as_deref()
+                                        {
+                                            let raw_id = id.strip_prefix(&format!("{}:", engine.id)).unwrap_or(id);
+                                            invalidate_metrics_resource(&metrics_cache, raw_id).await;
                                         }
                                         let key = (event.kind, event.resource_id.clone());
                                         if pending.len() < 32 || pending.contains_key(&key) { pending.insert(key, event); }
@@ -493,12 +871,14 @@ impl DockerClient {
                                 },
                                 Some(Err(error)) => {
                                     invalidate_health_cache(&health_cache).await;
+                                    invalidate_metrics_engine(&metrics_cache).await;
                                     if stream_established { reconciliation_pending = true; }
                                     log::warn!("Docker events unavailable for Engine {}: {error}", engine.id);
                                     break;
                                 },
                                 None => {
                                     invalidate_health_cache(&health_cache).await;
+                                    invalidate_metrics_engine(&metrics_cache).await;
                                     if stream_established { reconciliation_pending = true; }
                                     break;
                                 },
@@ -778,17 +1158,9 @@ impl DockerClient {
         if !response.status().is_success() {
             return ContainerHealth::Unknown;
         }
-        let mut body = Vec::with_capacity(16_384);
-        let mut stream = response.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let Ok(chunk) = chunk else {
-                return ContainerHealth::Unknown;
-            };
-            if body.len() + chunk.len() > 65_536 {
-                return ContainerHealth::Unknown;
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let Some(body) = bounded_response(response, 65_536).await else {
+            return ContainerHealth::Unknown;
+        };
         serde_json::from_slice::<SafeHealthInspect>(&body)
             .map(|inspect| health_from_inspect(&inspect))
             .unwrap_or(ContainerHealth::Unknown)

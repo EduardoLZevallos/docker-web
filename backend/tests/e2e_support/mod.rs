@@ -32,6 +32,7 @@ use tokio::{process::Command as TokioCommand, time::Instant};
 pub mod browser;
 pub mod fixtures;
 pub mod lifecycle;
+pub mod metrics;
 pub mod multi_host;
 pub mod resilience;
 pub mod shutdown;

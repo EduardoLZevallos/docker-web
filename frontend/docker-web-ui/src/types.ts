@@ -3,6 +3,7 @@ export type {
   AlertsSnapshot,
   AuthStatus,
   Container,
+  ContainerMetrics,
   ContainerNetworkEndpoint,
   ContainerPort,
   EngineStatus,

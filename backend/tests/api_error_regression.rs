@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use actix_web::{App, HttpResponse, HttpServer, http::StatusCode, test, web};
+use actix_web::{App, HttpRequest, HttpResponse, HttpServer, http::StatusCode, test, web};
 use docker_web::{
     api,
     config::{Config, DockerHostConfig},
@@ -23,11 +23,14 @@ struct FakeDockerApi {
     id: &'static str,
     fail_networks: Arc<AtomicBool>,
     delay_containers_ms: Arc<AtomicU64>,
+    stall_stats: Arc<AtomicBool>,
+    stats_sampled_at: String,
 }
 
 struct FakeDockerServer {
     fail_networks: Arc<AtomicBool>,
     delay_containers_ms: Arc<AtomicU64>,
+    stall_stats: Arc<AtomicBool>,
     handle: actix_web::dev::ServerHandle,
 }
 
@@ -37,14 +40,21 @@ async fn start_fault_engine(socket_path: &std::path::Path, id: &'static str) -> 
         id,
         fail_networks: Arc::new(AtomicBool::new(false)),
         delay_containers_ms: Arc::new(AtomicU64::new(0)),
+        stall_stats: Arc::new(AtomicBool::new(false)),
+        stats_sampled_at: (time::OffsetDateTime::now_utc() + time::Duration::seconds(30))
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("format future stats time"),
     };
     let fail_networks = Arc::clone(&state.fail_networks);
     let delay_containers_ms = Arc::clone(&state.delay_containers_ms);
+    let stall_stats = Arc::clone(&state.stall_stats);
     let server = HttpServer::new(move || {
         App::new()
             .app_data(web::Data::new(state.clone()))
             .route("/v1.44/containers/json", web::get().to(fake_containers))
             .route("/v1.44/networks", web::get().to(fake_networks))
+            .route("/v1.44/containers/{id}/stats", web::get().to(fake_stats))
+            .route("/v1.44/volumes", web::get().to(fake_volumes))
             .route("/containers/json", web::get().to(fake_containers))
             .route("/networks", web::get().to(fake_networks))
             .route("/_ping", web::get().to(fake_ping))
@@ -58,8 +68,43 @@ async fn start_fault_engine(socket_path: &std::path::Path, id: &'static str) -> 
     FakeDockerServer {
         fail_networks,
         delay_containers_ms,
+        stall_stats,
         handle,
     }
+}
+
+async fn fake_stats(
+    request: HttpRequest,
+    state: web::Data<FakeDockerApi>,
+    id: web::Path<String>,
+) -> HttpResponse {
+    if request.query_string() != "stream=false&one-shot=false" {
+        return HttpResponse::BadRequest().finish();
+    }
+    if state.stall_stats.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+    let now = time::OffsetDateTime::parse(
+        &state.stats_sampled_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .expect("saved stats timestamp is valid");
+    let preread = (now - time::Duration::seconds(1))
+        .format(&time::format_description::well_known::Rfc3339)
+        .expect("format prior stats time");
+    HttpResponse::Ok().json(serde_json::json!({
+        "id": id.as_str(),
+        "read": state.stats_sampled_at,
+        "preread": preread,
+        "cpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 1000, "online_cpus": 2},
+        "precpu_stats": {"cpu_usage": {"total_usage": 100}, "system_cpu_usage": 900},
+        "memory_stats": {"usage": 400, "limit": 1000, "stats": {"inactive_file": 100}},
+        "networks": {"eth0": {"rx_bytes": 20, "tx_bytes": 30}}
+    }))
+}
+
+async fn fake_volumes() -> HttpResponse {
+    HttpResponse::Ok().json(serde_json::json!({"Volumes": [], "Warnings": []}))
 }
 
 async fn fake_containers(state: web::Data<FakeDockerApi>) -> HttpResponse {
@@ -604,6 +649,72 @@ async fn configured_data_timeout_preserves_legacy_reads_and_bounds_named_host_re
     let body: serde_json::Value = test::read_body_json(response).await;
     assert_eq!(body["status"], "healthy");
     assert!(started.elapsed() < Duration::from_secs(2));
+
+    alpha_server.handle.stop(true).await;
+    beta_server.handle.stop(true).await;
+}
+
+#[actix_web::test]
+async fn selected_engine_metrics_preserve_raw_id_clock_skew_and_stale_expiry() {
+    // GIVEN two isolated configured engines and a raw full container ID on alpha
+    let socket_dir = tempfile::tempdir().expect("create isolated engine sockets");
+    let alpha_server = start_fault_engine(&socket_dir.path().join("alpha.sock"), "alpha").await;
+    let beta_server = start_fault_engine(&socket_dir.path().join("beta.sock"), "beta").await;
+    let config = multi_engine_config(socket_dir.path());
+    let client = DockerClient::new(&config).expect("construct selected-engine client");
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(config))
+            .app_data(web::Data::new(client))
+            .service(web::scope("/api").configure(api::configure_routes)),
+    )
+    .await;
+    let id = "a".repeat(64);
+    let path = format!("/api/engines/alpha/containers/{id}/metrics");
+    let request = || test::TestRequest::get().uri(&path).to_request();
+
+    // WHEN alpha returns a future-dated sample through the exact stats query
+    let initial_response = test::call_service(&app, request()).await;
+    assert_eq!(initial_response.status(), StatusCode::OK);
+    let initial: serde_json::Value = test::read_body_json(initial_response).await;
+    let sample_received = Instant::now();
+
+    // THEN the response stays scoped to alpha and the fresh sample is not rejected by clock skew
+    assert_eq!(initial["engine_id"], "alpha");
+    assert_eq!(initial["container_id"], id);
+    assert_eq!(initial["status"], "available");
+    assert_eq!(initial["age_ms"], 0);
+    assert_eq!(initial["memory_used_bytes"], 300);
+
+    // WHEN alpha repeats the same sample timestamp and then stalls its stats response
+    tokio::time::sleep(Duration::from_millis(225)).await;
+    let repeated: serde_json::Value = test::call_and_read_body_json(&app, request()).await;
+    assert_eq!(repeated["status"], "stale");
+    assert!(
+        repeated["age_ms"].as_u64().unwrap_or_default()
+            <= sample_received.elapsed().as_millis() as u64 + 100
+    );
+    alpha_server.stall_stats.store(true, Ordering::SeqCst);
+    let (metrics_response, topology_response) = tokio::join!(
+        test::call_service(&app, request()),
+        test::call_service(
+            &app,
+            test::TestRequest::get().uri("/api/topology").to_request(),
+        ),
+    );
+
+    // THEN the stale age advances once while topology continues to serve both engines
+    assert_eq!(metrics_response.status(), StatusCode::OK);
+    let metrics: serde_json::Value = test::read_body_json(metrics_response).await;
+    assert_eq!(topology_response.status(), StatusCode::OK);
+    let topology: serde_json::Value = test::read_body_json(topology_response).await;
+    assert_eq!(topology["containers"].as_array().map(Vec::len), Some(2));
+    assert_eq!(metrics["status"], "stale");
+    assert!(metrics["age_ms"].as_u64() > repeated["age_ms"].as_u64());
+    assert!(
+        metrics["age_ms"].as_u64().unwrap_or_default()
+            <= sample_received.elapsed().as_millis() as u64 + 100
+    );
 
     alpha_server.handle.stop(true).await;
     beta_server.handle.stop(true).await;

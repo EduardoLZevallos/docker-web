@@ -12,7 +12,9 @@ use tokio::sync::broadcast;
 use crate::alerts::AlertStore;
 use crate::auth::{self, Sessions};
 use crate::config::Config;
-use crate::docker::{ContainerInfo, DockerClient, NetworkInfo, TopologyEvent, VolumeInfo};
+use crate::docker::{
+    ContainerInfo, DockerClient, NetworkInfo, TopologyEvent, VolumeInfo, valid_container_id,
+};
 
 fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
     let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
@@ -462,11 +464,40 @@ pub async fn get_alerts(store: web::Data<AlertStore>) -> ActixResult<HttpRespons
         .json(store.snapshot().await))
 }
 
+/// Return one bounded stats sample for a selected container on a configured engine.
+pub async fn get_container_metrics(
+    request: HttpRequest,
+    path: web::Path<(String, String)>,
+    docker_client: web::Data<DockerClient>,
+) -> ActixResult<HttpResponse> {
+    let (engine_id, container_id) = path.into_inner();
+    if !request.query_string().is_empty() {
+        return Ok(HttpResponse::BadRequest()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .finish());
+    }
+    if !docker_client.has_engine(&engine_id) || !valid_container_id(&container_id) {
+        return Ok(HttpResponse::NotFound()
+            .insert_header((header::CACHE_CONTROL, "no-store"))
+            .finish());
+    }
+    let metrics = docker_client
+        .container_metrics(&engine_id, &container_id)
+        .await;
+    Ok(HttpResponse::Ok()
+        .insert_header((header::CACHE_CONTROL, "no-store"))
+        .json(metrics))
+}
+
 /// Register all API routes under the given service config scope.
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
     cfg.route("/health", web::get().to(health))
         .route("/alerts", web::get().to(get_alerts))
         .route("/config", web::get().to(get_config))
+        .route(
+            "/engines/{engine_id}/containers/{id}/metrics",
+            web::get().to(get_container_metrics),
+        )
         .route("/containers", web::get().to(get_containers))
         .route("/networks", web::get().to(get_networks))
         .route("/topology", web::get().to(get_network_topology))

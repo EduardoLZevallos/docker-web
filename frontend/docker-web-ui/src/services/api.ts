@@ -2,11 +2,12 @@ import * as v from 'valibot';
 import {
   alertsSchema,
   authStatusSchema,
+  containerMetricsSchema,
   runtimeConfigSchema,
   topologySchema,
   validationMessage,
 } from '../apiSchemas';
-import type { AlertsSnapshot, AuthStatus, RuntimeConfig, Topology } from '../types';
+import type { AlertsSnapshot, AuthStatus, ContainerMetrics, RuntimeConfig, Topology } from '../types';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -171,4 +172,14 @@ export async function fetchTopology(signal?: AbortSignal): Promise<Topology> {
 
 export async function fetchAlerts(signal?: AbortSignal): Promise<AlertsSnapshot> {
   return parseResponse(alertsSchema, await fetchJson('/api/alerts', signal), 'alerts');
+}
+
+/** Read one fresh stats sample from a selected container's configured engine. */
+export async function fetchContainerMetrics(
+  engineId: string,
+  containerId: string,
+  signal?: AbortSignal,
+): Promise<ContainerMetrics> {
+  const path = `/api/engines/${encodeURIComponent(engineId)}/containers/${encodeURIComponent(containerId)}/metrics`;
+  return parseResponse(containerMetricsSchema, await fetchJson(path, signal), 'container metrics');
 }

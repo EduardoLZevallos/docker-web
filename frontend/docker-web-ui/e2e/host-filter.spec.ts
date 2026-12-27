@@ -50,7 +50,15 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
       .locator('xpath=ancestor::tr');
     await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
     await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
+    const betaMetricsPath = `/api/engines/beta/containers/${betaContainerId}/metrics`;
+    const betaMetricsResponse = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === betaMetricsPath && response.ok(),
+    );
     await betaContainerRow.getByRole('button', { name: `Select container ${alphaContainer.name} on Beta` }).click();
+    const betaMetrics = await (await betaMetricsResponse).json();
+    expect(betaMetrics).toMatchObject({
+      engine_id: 'beta', container_id: betaContainerId, status: 'available',
+    });
     await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
     await page.getByRole('button', { name: 'Graph', exact: true }).click();
 

@@ -92,17 +92,78 @@ outage.
 ## Docker socket proxy
 
 The deployment proxy permits only `GET` requests to the versioned and
-unversioned ping, container-list, network-list, and exact filtered event paths. Ping and network-list
+unversioned ping, container-list, network-list, stats, and exact filtered event paths. Ping and network-list
 requests accept no query parameters. Container-list requests accept no query or
 exactly `all=true&size=false` or `all=false&size=false`. Unknown paths return
 403, other methods return 405, and invalid query parameters return 400. A shared
-limiter covers every permitted request, including ping. Defaults are 10 requests
+inventory limiter covers the other permitted requests, including ping. Defaults are 10 requests
 per second with a burst of 20. Set `DOCKER_PROXY_RATE_PER_SECOND` and
 `DOCKER_PROXY_RATE_BURST` in the deployment environment or `.env` to positive
-integers of at most four digits. Saturated requests receive 429. Docker
+integers of at most four digits. Metrics use an independent limiter with defaults
+of 2 requests per second and burst 1; configure it with
+`DOCKER_PROXY_METRICS_RATE_PER_SECOND` and `DOCKER_PROXY_METRICS_RATE_BURST`.
+Saturated requests receive 429. Docker
 operation failures on backend inventory endpoints return HTTP 503 with the
 generic `Docker connection failed` message. Detailed daemon errors remain in
 server logs.
+
+## Selected container metrics
+
+The authenticated `GET /api/engines/{engine-id}/containers/{full-id}/metrics`
+endpoint performs one bounded stats read for the selected full lowercase
+container ID on that configured engine. With no named engines, the engine ID
+is `local`; with named engines, the first configured engine is the default
+target for generic engine operations. Metrics are available for the implicit
+local engine and configured Unix socket engines. Other configured transports
+return unavailable without changing topology. In a multi-engine topology, the
+UI removes the `<engine-id>:` topology prefix before requesting the raw Docker ID.
+It does not alter `/api/topology` or poll containers in the background. The
+backend accepts no query string and returns `Cache-Control: no-store`. The
+Docker socket proxy permits only the exact read-only
+`GET /containers/{full-id}/stats?stream=false&one-shot=false` form (also with
+the pinned `/v1.44` prefix). That Docker request has its own configurable rate
+bucket; metrics work therefore does not consume the inventory bucket used by
+topology and logs.
+
+The response includes `engine_id`, `container_id`, `status`, `sampled_at`, and
+`age_ms`. Status is `available`, `stopped`, `unavailable`, or `stale`. Stopped
+Docker stats return a canonical ID and a zero sample time; this is reported as
+`stopped`. `sampled_at` preserves Docker's timestamp for display, while
+`age_ms` measures time since this service received the sample using a
+monotonic clock. A future Docker timestamp therefore does not reject a fresh
+sample. Replayed identical timestamps do not renew the cached sample's age.
+If collection times out, the engine is rate limited, or Docker returns a
+server error, the backend may return the most recent sample for the same
+engine and container as `stale` for up to 30 seconds. Missing containers,
+mismatched Docker IDs, and stopped containers clear that container's cached
+values. Container lifecycle events and Docker event-stream reconnection
+invalidate cached samples. Each engine has an at-most-one in-flight metrics
+request and a bounded cache of at most 128 container entries. The API is
+isolated from topology collection by a 2.5-second deadline.
+
+Metric values are omitted when Docker does not report sufficient data:
+
+- `cpu_percent` is `(total_usage_delta / system_cpu_usage_delta) * online_cpus * 100`.
+  Both deltas must be nonnegative, the system delta must be positive, and the
+  Docker `read`/`preread` timestamps must provide a valid interval. The online
+  CPU count comes from Docker, falling back to the length of Docker's per-CPU
+  usage vector. A sample without a valid prior delta does not produce a CPU
+  estimate.
+- `memory_used_bytes` and `memory_limit_bytes` use Docker's memory `usage` and
+  `limit`. Used memory subtracts `total_inactive_file` (cgroup v1) or
+  `inactive_file` (cgroup v2) only when that cache counter is below usage.
+- `network_rx_bytes` and `network_tx_bytes` are byte counters summed across all
+  reported interfaces. Missing or overflowing interface counters omit that
+  direction. They are totals, not rates.
+
+The Details panel requests metrics only while a running container is selected,
+refreshing five seconds after each completed request. Selection changes, a
+panel close, or a transition away from running aborts the in-flight request and
+timer. A failed refresh can show the last sample as stale until it reaches 30
+seconds of age, then the details show unavailable. A whole-topology outage or
+selected-engine outage also clears the visible sample and pauses collection. A
+metrics error does not clear or delay topology data. Engines that omit the CPU
+or memory counters can still report network counters.
 
 ## Container object
 
