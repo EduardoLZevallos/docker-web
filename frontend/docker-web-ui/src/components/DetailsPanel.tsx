@@ -220,8 +220,13 @@ function DetailsPanel({ topology, exposureRows, visibleContainers, selection, pr
       );
     }
 
+    const containerEngineId = container.host_id ?? topology.hosts[0]?.id ?? 'local';
+    const ingressEvidenceUnavailable = topology.proxy_route_sources.some((source) =>
+      source.engine_id === containerEngineId && ['unavailable', 'stale', 'invalid'].includes(source.state),
+    );
+
     const attachments = getContainerNetworkAttachments(topology, container);
-    const engineId = container.host_id ?? topology.hosts[0]?.id ?? 'local';
+    const engineId = containerEngineId;
     const engine = topology.hosts.find((host) => host.id === engineId);
     const metricsContainerId = container.id.startsWith(`${engineId}:`)
       ? container.id.slice(engineId.length + 1)
@@ -418,6 +423,9 @@ function DetailsPanel({ topology, exposureRows, visibleContainers, selection, pr
                     </li>
                   ))}
                 </ul>
+              )}
+              {ingressEvidenceUnavailable && (
+                <p className="details-note" role="status">Some configured ingress evidence is unavailable or stale; Docker rows are retained independently.</p>
               )}
             </dd>
           </div>
