@@ -6,6 +6,20 @@ from pathlib import Path
 import re
 import sys
 
+MODULE_DECLARATION = re.compile(
+    r"\s*(?:(?:pub(?:\s*\(\s*(?:crate|self|super|in\s+[A-Za-z_][A-Za-z0-9_:]*)\s*\))?)\s+)?"
+    r"mod\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*;\s*"
+)
+
+
+def is_declaration_only_module_root(text):
+    lines = [
+        line for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("//")
+    ]
+    return bool(lines) and all(MODULE_DECLARATION.fullmatch(line) for line in lines)
+
+
 with open(sys.argv[1], encoding="utf-8") as report_file:
     report = json.load(report_file)
 files = report["data"][0]["files"]
@@ -21,9 +35,7 @@ for filename in sorted(production_sources - present):
     text = (Path(sys.argv[3]) / filename).read_text(encoding="utf-8")
     # Declaration-only module roots do not produce an LLVM mapping. Fail on
     # other omissions rather than silently dropping new code from the floor.
-    if any(line.strip() and not line.lstrip().startswith("//")
-           and not re.fullmatch(r"\s*(?:pub\s+)?mod\s+\w+;\s*", line)
-           for line in text.splitlines()):
+    if not is_declaration_only_module_root(text):
         raise SystemExit(f"error: LLVM coverage omitted production source {filename}")
     source_files.append({
         "filename": prefix + filename,

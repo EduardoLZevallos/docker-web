@@ -76,6 +76,7 @@ function App() {
   const [query, setQuery] = useState('');
   const [networkId, setNetworkId] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
+  const [exposureFilter, setExposureFilter] = useState<'all' | 'loopback' | 'lan' | 'public' | 'unknown'>('all');
   const [profileStateFilter, setProfileStateFilter] = useState<'all' | 'default' | 'active' | 'inactive'>('all');
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
@@ -120,6 +121,7 @@ function App() {
     setNetworkId('');
     setProjectKey('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setProfileStateFilter('all');
     setSelection({ kind: 'container', id: alert.resource_id, hostId: alert.engine_id });
   }, []);
@@ -134,6 +136,7 @@ function App() {
       ? composeProjectKey(container.host_id ?? null, container.compose_project)
       : '');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setProfileStateFilter('all');
     setSelection({ kind: 'container', id: route.container_id, hostId: route.engine_id });
     setSelectionNotice(`Showing ${container?.name ?? route.container_name ?? 'container'} from the reverse proxy route.`);
@@ -164,6 +167,7 @@ function App() {
     setHostId('');
     setNetworkId('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
   }, []);
 
@@ -413,6 +417,7 @@ function App() {
       ...topology,
       health_inventory_degraded: true,
       containers: topology.containers.map((container) => ({ ...container, health: 'unknown' as const })),
+      exposures: topology.exposures.map((row) => ({ ...row, classification: 'unknown' as const, freshness: 'unknown' as const })),
     };
   }, [topology, topologyError]);
 
@@ -422,11 +427,15 @@ function App() {
       projectKey: projectKey || null,
       networkId: networkId || null,
       publishedOnly,
+      exposure: exposureFilter,
       profileState: profileStateFilter,
       pinnedNetworkId,
     }) : null,
-    [visibleHealthTopology, hostId, query, networkId, projectKey, publishedOnly, profileStateFilter, pinnedNetworkId],
+    [visibleHealthTopology, hostId, query, networkId, projectKey, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
   );
+  const exposureCount = display?.topology.exposures.filter((row) =>
+    exposureFilter === 'all' || row.classification === exposureFilter,
+  ).length ?? 0;
   const visibleNetworkMemberCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const edge of display?.topology.edges ?? []) {
@@ -524,6 +533,7 @@ function App() {
     setQuery('');
     setNetworkId('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setProfileStateFilter('all');
     setHostId('');
     setProjectKey('');
@@ -601,7 +611,7 @@ function App() {
   const visibleNetworks = display?.visibleNetworks ?? 0;
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
-  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly || profileStateFilter !== 'all');
+  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly || exposureFilter !== 'all' || profileStateFilter !== 'all');
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -688,7 +698,7 @@ function App() {
           />
           {topology && (topology.proxy_routes.length > 0 || topology.proxy_route_sources.length > 0) && (
             <ProxyRoutesPanel
-              routes={topology.proxy_routes}
+              routes={display?.topology.proxy_routes ?? []}
               sources={topology.proxy_route_sources}
               containers={topology.containers}
               hostId={hostId}
@@ -789,12 +799,15 @@ function App() {
             profileStateFilter={profileStateFilter}
             networkId={networkId}
             publishedOnly={publishedOnly}
+            exposureFilter={exposureFilter}
+            exposureCount={exposureCount}
             publishedCount={publishedCount}
             query={query}
             onChangeHost={(nextHostId) => { setHostId(nextHostId); setNetworkId(''); setProjectKey(''); }}
             onChangeNetwork={setNetworkId}
             onChangeProject={setProjectKey}
             onChangePublishedOnly={setPublishedOnly}
+            onChangeExposure={setExposureFilter}
             onChangeProfileState={setProfileStateFilter}
             onReset={handleClearFilters}
           />
@@ -827,9 +840,10 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${profileStateFilter}`}
+              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${exposureFilter}|${profileStateFilter}`}
             /> : <TopologyTable
               containers={display?.topology.containers ?? []}
+              exposures={display?.topology.exposures ?? []}
               networks={display?.topology.networks ?? []}
               hosts={topology?.hosts ?? []}
               selection={selection}
@@ -843,6 +857,7 @@ function App() {
           <aside className="sidebar" aria-label="Topology browser">
             <TopologyList
               containers={display?.topology.containers ?? []}
+              exposures={display?.topology.exposures ?? []}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
               volumes={display?.topology.volumes ?? []}
@@ -859,6 +874,7 @@ function App() {
             {selection && (
               <DetailsPanel
                 topology={visibleHealthTopology}
+                exposureRows={display?.topology.exposures ?? []}
                 visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectKey={projectKey || null}

@@ -45,6 +45,7 @@ fn tls_config(endpoint: String, cert_dir: &Path, missing_client_credentials: boo
         compose_sources: Vec::new(),
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
+        exposure_lan_networks: Vec::new(),
         auth: None,
     }
 }

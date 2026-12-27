@@ -7,6 +7,7 @@ export type {
   ContainerNetworkEndpoint,
   ContainerPort,
   EngineStatus,
+  Exposure,
   IpamConfig,
   Network,
   PlannedService,
@@ -39,6 +40,7 @@ export interface DisplayTopology {
   hostId: string | null;
   networkId: string | null;
   publishedOnly: boolean;
+  exposureFilter: 'all' | 'loopback' | 'lan' | 'public' | 'unknown';
   hasMatches: boolean;
   totalContainers: number;
   totalNetworks: number;

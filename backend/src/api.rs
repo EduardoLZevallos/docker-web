@@ -5,6 +5,7 @@ use actix_web::{HttpRequest, http::header};
 use actix_web::{HttpResponse, Result as ActixResult, web};
 use futures_util::stream;
 use serde::Serialize;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use time::OffsetDateTime;
 use tokio::sync::broadcast;
@@ -13,7 +14,8 @@ use crate::alerts::AlertStore;
 use crate::auth::{self, Sessions};
 use crate::config::Config;
 use crate::docker::{
-    ContainerInfo, DockerClient, NetworkInfo, TopologyEvent, VolumeInfo, valid_container_id,
+    ContainerInfo, DockerClient, EngineStatus, NetworkInfo, TopologyEvent, VolumeInfo,
+    valid_container_id,
 };
 
 fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
@@ -132,6 +134,253 @@ fn timestamp_now() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+fn normalize_mapped_ip(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V6(address) => address
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(address)),
+        address => address,
+    }
+}
+
+fn container_engine_id<'a>(container: &'a ContainerInfo, default_engine_id: &'a str) -> &'a str {
+    container.host_id.as_deref().unwrap_or(default_engine_id)
+}
+
+fn classify_binding_host(
+    host: &str,
+    current: bool,
+    engine_id: &str,
+    default_engine_id: &str,
+    host_lan_subnets: &[String],
+    configured_lan_networks: &[crate::config::ExposureLanNetwork],
+) -> (&'static str, Option<String>) {
+    if !current {
+        return ("unknown", None);
+    }
+    let Ok(address) = host.trim().parse::<IpAddr>() else {
+        return ("unknown", None);
+    };
+    let normalized = normalize_mapped_ip(address);
+    if normalized.is_loopback() {
+        return ("loopback", None);
+    }
+    if normalized.is_unspecified() {
+        return ("unknown", None);
+    }
+    if let Some(cidr) = host_lan_subnets
+        .iter()
+        .find(|cidr| crate::ip_network::contains(cidr, address))
+    {
+        return ("lan", Some(cidr.clone()));
+    }
+    if let Some(network) = configured_lan_networks.iter().find(|network| {
+        (network.engine_id == engine_id
+            || (network.engine_id == "default" && engine_id == default_engine_id))
+            && crate::ip_network::contains(&network.cidr, address)
+    }) {
+        return ("lan", Some(network.cidr.clone()));
+    }
+    ("unknown", None)
+}
+
+#[derive(Serialize)]
+struct BindingEvidence {
+    host_ip: Option<String>,
+    published_port: u16,
+    private_port: u16,
+    protocol: String,
+    lan_cidr: Option<String>,
+}
+
+#[derive(Serialize)]
+struct IngressEvidence {
+    provider: String,
+    proxy_id: String,
+    route_id: String,
+    hostnames: Vec<String>,
+    upstream_scheme: String,
+    upstream_host: String,
+    upstream_port: u16,
+    network_name: Option<String>,
+    diagnostic: Option<String>,
+    route_freshness: String,
+    source: String,
+}
+
+#[derive(Serialize)]
+struct ExposureRow {
+    id: String,
+    engine_id: String,
+    container_id: Option<String>,
+    container_name: Option<String>,
+    network_name: Option<String>,
+    kind: &'static str,
+    classification: &'static str,
+    evidence: String,
+    source: String,
+    freshness: &'static str,
+    binding: Option<BindingEvidence>,
+    ingress: Option<IngressEvidence>,
+}
+
+fn exposure_rows(
+    containers: &[ContainerInfo],
+    routes: &[crate::proxy_routes::ProxyRoute],
+    hosts: &[EngineStatus],
+    default_engine_id: &str,
+    configured_lan_networks: &[crate::config::ExposureLanNetwork],
+) -> Vec<ExposureRow> {
+    let hosts_by_id: HashMap<&str, &EngineStatus> =
+        hosts.iter().map(|host| (host.id.as_str(), host)).collect();
+    let mut rows = Vec::new();
+    for container in containers {
+        let engine_id = container_engine_id(container, default_engine_id);
+        let host_online = hosts_by_id.get(engine_id).is_some_and(|host| host.online);
+        let lan_subnets = hosts_by_id
+            .get(engine_id)
+            .map_or(&[][..], |host| host.lan_subnets.as_slice());
+        for (index, port) in container
+            .ports
+            .iter()
+            .filter(|port| port.public.is_some())
+            .enumerate()
+        {
+            let running = matches!(container.state.as_deref(), Some("running" | "paused"));
+            let current = host_online && running;
+            let host = port.host_ip.as_deref().unwrap_or_default().trim();
+            let (classification, lan_cidr) = classify_binding_host(
+                host,
+                current,
+                engine_id,
+                default_engine_id,
+                lan_subnets,
+                configured_lan_networks,
+            );
+            let host_label = if host.is_empty() {
+                "host IP unspecified"
+            } else {
+                host
+            };
+            let evidence = format!(
+                "{host_label}:{} -> {}/{}{}",
+                port.public.unwrap_or_default(),
+                port.private,
+                port.protocol,
+                lan_cidr
+                    .as_ref()
+                    .map(|cidr| format!(" (configured LAN CIDR {cidr})"))
+                    .unwrap_or_default()
+            );
+            rows.push(ExposureRow {
+                id: format!("binding:{engine_id}:{}:{index}", container.id),
+                engine_id: engine_id.to_owned(),
+                container_id: Some(container.id.clone()),
+                container_name: Some(container.name.clone()),
+                network_name: None,
+                kind: "binding",
+                classification,
+                evidence,
+                source: "Docker published port".into(),
+                freshness: if !host_online {
+                    "unknown"
+                } else if running {
+                    "current"
+                } else {
+                    "metadata"
+                },
+                binding: Some(BindingEvidence {
+                    host_ip: port.host_ip.clone(),
+                    published_port: port.public.unwrap_or_default(),
+                    private_port: port.private,
+                    protocol: port.protocol.clone(),
+                    lan_cidr,
+                }),
+                ingress: None,
+            });
+        }
+    }
+    for (route_index, route) in routes.iter().enumerate() {
+        let engine_online = hosts_by_id
+            .get(route.engine_id.as_str())
+            .is_some_and(|host| host.online);
+        let resolved_container = route.container_id.as_ref().and_then(|id| {
+            containers.iter().find(|container| {
+                &container.id == id
+                    && container_engine_id(container, default_engine_id) == route.engine_id
+            })
+        });
+        let current_container = resolved_container.is_some_and(|container| {
+            engine_online && matches!(container.state.as_deref(), Some("running" | "paused"))
+        });
+        let usable = engine_online
+            && route.enabled
+            && route.freshness == "fresh"
+            && route.resolution == "resolved"
+            && current_container;
+        let classification = if usable {
+            match route.visibility.as_deref() {
+                Some("public") => "public",
+                Some("lan_only") => "lan",
+                _ => "unknown",
+            }
+        } else {
+            "unknown"
+        };
+        let source = format!("{} · {}/{}", route.source, route.provider, route.proxy_id);
+        let mut evidence = format!(
+            "{} -> {}:{}",
+            route.hostnames.join(", "),
+            route.upstream.host,
+            route.upstream.port
+        );
+        if let Some(diagnostic) = &route.diagnostic {
+            evidence.push_str(&format!(" · {diagnostic}"));
+        } else if route.visibility.is_none() {
+            evidence.push_str(" · no explicit LAN/public visibility configured");
+        }
+        rows.push(ExposureRow {
+            id: format!(
+                "route:{}:{}:{}:{}:{}",
+                route.engine_id, route.provider, route.proxy_id, route.id, route_index
+            ),
+            engine_id: route.engine_id.clone(),
+            container_id: route.container_id.clone(),
+            container_name: route.container_name.clone(),
+            network_name: route.network_name.clone(),
+            kind: "ingress",
+            classification,
+            evidence,
+            source,
+            freshness: if !engine_online {
+                "unknown"
+            } else if route.freshness == "stale"
+                || (resolved_container.is_some() && !current_container)
+            {
+                "metadata"
+            } else {
+                "current"
+            },
+            binding: None,
+            ingress: Some(IngressEvidence {
+                provider: route.provider.clone(),
+                proxy_id: route.proxy_id.clone(),
+                route_id: route.id.clone(),
+                hostnames: route.hostnames.clone(),
+                upstream_scheme: route.upstream.scheme.clone(),
+                upstream_host: route.upstream.host.clone(),
+                upstream_port: route.upstream.port,
+                network_name: route.network_name.clone(),
+                diagnostic: route.diagnostic.clone(),
+                route_freshness: route.freshness.clone(),
+                source: route.source.clone(),
+            }),
+        });
+    }
+    rows
 }
 
 /// Builds container-to-network edges from Docker list data.
@@ -429,6 +678,7 @@ pub async fn get_network_topology(
                     Ok(permit) => {
                         let sources = config.proxy_route_sources.clone();
                         let visibility = config.proxy_route_visibility.clone();
+                        let engine_id = default_engine_id.clone();
                         let inventory = Arc::clone(&inventory);
                         let networks = networks.clone();
                         let task = tokio::task::spawn_blocking(move || {
@@ -437,7 +687,7 @@ pub async fn get_network_topology(
                                 inventory
                                     .iter()
                                     .filter(|container| {
-                                        container.host_id.as_deref() == Some(&default_engine_id)
+                                        container.host_id.as_deref() == Some(&engine_id)
                                     })
                                     .cloned()
                                     .collect()
@@ -448,7 +698,7 @@ pub async fn get_network_topology(
                                 networks
                                     .iter()
                                     .filter(|network| {
-                                        network.host_id.as_deref() == Some(&default_engine_id)
+                                        network.host_id.as_deref() == Some(&engine_id)
                                     })
                                     .cloned()
                                     .collect()
@@ -460,7 +710,7 @@ pub async fn get_network_topology(
                                 &route_containers,
                                 &route_networks,
                                 &visibility,
-                                &default_engine_id,
+                                &engine_id,
                                 default_inventory_available,
                             )
                         });
@@ -491,6 +741,13 @@ pub async fn get_network_topology(
                     )
                 }
             };
+            let exposures = exposure_rows(
+                inventory.as_ref(),
+                &proxy_routes,
+                &hosts,
+                &default_engine_id,
+                &config.exposure_lan_networks,
+            );
 
             let topology = serde_json::json!({
                 "containers": inventory.as_ref(),
@@ -508,6 +765,7 @@ pub async fn get_network_topology(
                 "proxy_routes": proxy_routes,
                 "proxy_route_sources": proxy_route_sources,
                 "proxy_route_visibility": config.proxy_route_visibility,
+                "exposures": exposures,
                 "hosts": hosts,
                 "timestamp": timestamp_now()
             });

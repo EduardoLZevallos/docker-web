@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import type { Container, EngineStatus, Network, NodeSelection } from "../types";
+import type { Container, EngineStatus, Exposure, Network, NodeSelection } from "../types";
 import {
   formatHostAddress,
   formatPort,
@@ -26,6 +26,7 @@ type SortKey =
 type SortDirection = "ascending" | "descending";
 interface TopologyTableProps {
   containers: Container[];
+  exposures: Exposure[];
   networks: Network[];
   hosts: EngineStatus[];
   selection: NodeSelection | null;
@@ -196,6 +197,7 @@ function formatTableBinding(
 
 function TopologyTable({
   containers,
+  exposures,
   networks,
   hosts,
   selection,
@@ -375,6 +377,7 @@ function TopologyTable({
               {header("project", "Project", "container")}
               {header("addresses", "IP addresses", "container")}
               {header("ports", "Published bindings", "container")}
+              <th scope="col">Exposure</th>
             </tr>
           </thead>
           <tbody>
@@ -434,6 +437,9 @@ function TopologyTable({
                         {formatTableBinding(port, container.state)}
                       </span>
                     ))}
+                </td>
+                <td data-testid={`table-exposure-${container.id}`}>
+                  {[...new Set(exposures.filter((row) => row.container_id === container.id).map((row) => row.classification))].join(', ') || 'No exposure rows'}
                 </td>
               </tr>
             ))}

@@ -118,6 +118,10 @@ pub struct Config {
     #[serde(default)]
     pub proxy_route_visibility: Vec<ProxyRouteVisibility>,
 
+    /// Additional LAN CIDRs scoped to an Engine; Engine LAN subnets are used as well.
+    #[serde(default)]
+    pub exposure_lan_networks: Vec<ExposureLanNetwork>,
+
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
@@ -168,6 +172,13 @@ pub struct ProxyRouteVisibility {
     pub proxy_id: String,
     pub route_id: String,
     pub visibility: String,
+}
+
+/// An additional subnet considered LAN reachable on one engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ExposureLanNetwork {
+    pub engine_id: String,
+    pub cidr: String,
 }
 
 /// Connection and LAN metadata for one named Docker Engine.
@@ -474,15 +485,7 @@ impl Config {
                 )));
             }
             for subnet in &host.lan_subnets {
-                let valid = subnet.rsplit_once('/').is_some_and(|(address, prefix)| {
-                    address
-                        .parse::<std::net::IpAddr>()
-                        .ok()
-                        .zip(prefix.parse::<u8>().ok())
-                        .is_some_and(|(address, prefix)| {
-                            prefix <= if address.is_ipv4() { 32 } else { 128 }
-                        })
-                });
+                let valid = crate::ip_network::parse_cidr(subnet).is_some();
                 if !valid {
                     return Err(ConfigError::ValidationError(format!(
                         "Docker host {} has an invalid LAN subnet: {subnet}",
@@ -513,6 +516,13 @@ impl Config {
                 ))
             })?;
         }
+        if let Ok(networks) = std::env::var("DOCKER_WEB_EXPOSURE_LAN_NETWORKS") {
+            config.exposure_lan_networks = serde_json::from_str(&networks).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_EXPOSURE_LAN_NETWORKS must be a JSON array of engine_id/cidr objects: {error}"
+                ))
+            })?;
+        }
         let engine_ids: Vec<&str> = if config.docker_hosts.is_empty() {
             vec!["local"]
         } else {
@@ -522,6 +532,15 @@ impl Config {
                 .map(|host| host.id.as_str())
                 .collect()
         };
+        if config.exposure_lan_networks.iter().any(|network| {
+            crate::ip_network::parse_cidr(&network.cidr).is_none()
+                || (network.engine_id != "default"
+                    && !engine_ids.contains(&network.engine_id.as_str()))
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Exposure LAN networks require a configured engine ID and valid CIDR".into(),
+            ));
+        }
         for source in &mut config.compose_sources {
             if source.host_id.is_none() {
                 if engine_ids.len() != 1 {
@@ -586,22 +605,16 @@ impl Config {
                 "At most one Traefik Docker-label source may be configured per engine".into(),
             ));
         }
-        let mut visibility_keys = std::collections::HashSet::new();
         if config.proxy_route_visibility.iter().any(|item| {
             !matches!(item.provider.as_str(), "traefik" | "nginx_proxy_manager")
                 || !matches!(item.visibility.as_str(), "lan_only" | "public")
                 || (item.engine_id != "default" && !engine_ids.contains(&item.engine_id.as_str()))
                 || !valid_compose_identifier(&item.proxy_id)
                 || !valid_compose_identifier(&item.route_id)
-                || !visibility_keys.insert((
-                    item.engine_id.clone(),
-                    item.provider.clone(),
-                    item.proxy_id.clone(),
-                    item.route_id.clone(),
-                ))
         }) {
             return Err(ConfigError::ValidationError(
-                "Proxy route visibility requires unique default-engine keys and lan_only/public intent".into(),
+                "Proxy route visibility requires a configured Engine ID and lan_only/public intent"
+                    .into(),
             ));
         }
 
