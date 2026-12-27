@@ -43,11 +43,18 @@ pub enum ContainerHealth {
 
 #[derive(Default)]
 struct HealthCache {
-    entries: HashMap<String, (ContainerHealth, Instant)>,
+    entries: HashMap<String, (InspectedContainer, Instant)>,
     revisions: HashMap<String, u64>,
     invalidated: HashSet<String>,
     last_collection: Option<Instant>,
     epoch: u64,
+}
+
+#[derive(Clone)]
+struct InspectedContainer {
+    health: ContainerHealth,
+    started_at: Option<String>,
+    host_exposed_ports: Vec<(u16, String)>,
 }
 
 #[derive(Default)]
@@ -287,6 +294,8 @@ struct SafeHealthInspect {
 struct SafeHealthConfig {
     #[serde(rename = "Healthcheck")]
     healthcheck: Option<SafeHealthCheck>,
+    #[serde(rename = "ExposedPorts")]
+    exposed_ports: Option<HashMap<String, serde_json::Value>>,
 }
 #[derive(serde::Deserialize)]
 struct SafeHealthCheck {
@@ -299,6 +308,8 @@ struct SafeHealthState {
     status: Option<String>,
     #[serde(rename = "Health")]
     health: Option<SafeHealthStatus>,
+    #[serde(rename = "StartedAt")]
+    started_at: Option<String>,
 }
 #[derive(serde::Deserialize)]
 struct SafeHealthStatus {
@@ -640,6 +651,38 @@ impl DockerClient {
     /// Whether the configured engine identifier is known to this client.
     pub fn has_engine(&self, engine_id: &str) -> bool {
         self.engines.iter().any(|engine| engine.id == engine_id)
+    }
+
+    /// Return a recent Docker lifecycle identity from the owning Engine's bounded inspect cache.
+    pub async fn inspected_started_at(&self, engine_id: &str, id: &str) -> Option<String> {
+        if !valid_container_id(id) {
+            return None;
+        }
+        let engine = self.engines.iter().find(|engine| engine.id == engine_id)?;
+        let cache = engine.health_cache.lock().await;
+        let (inspection, received) = cache.entries.get(id)?;
+        if received.elapsed() >= HEALTH_CACHE_TTL || cache.invalidated.contains(id) {
+            return None;
+        }
+        inspection.started_at.clone()
+    }
+
+    /// Return exposed TCP/UDP metadata from the same recent lifecycle inspection as health.
+    pub async fn inspected_exposed_ports(&self, engine_id: &str, id: &str) -> Vec<(u16, String)> {
+        if !valid_container_id(id) {
+            return Vec::new();
+        }
+        let Some(engine) = self.engines.iter().find(|engine| engine.id == engine_id) else {
+            return Vec::new();
+        };
+        let cache = engine.health_cache.lock().await;
+        let Some((inspection, received)) = cache.entries.get(id) else {
+            return Vec::new();
+        };
+        if received.elapsed() >= HEALTH_CACHE_TTL || cache.invalidated.contains(id) {
+            return Vec::new();
+        }
+        inspection.host_exposed_ports.clone()
     }
 
     /// Collect a bounded sanitized stats sample from one selected configured engine.
@@ -1100,10 +1143,12 @@ impl DockerClient {
                         let revision = *cache.revisions.entry(id.clone()).or_default();
                         (epoch, revision)
                     };
-                    let health = Self::inspect_health(engine, &id).await;
+                    let inspection = Self::inspect_health(engine, &id).await;
                     let mut cache = engine.health_cache.lock().await;
                     if cache.epoch == epoch && cache.revisions.get(&id) == Some(&revision) {
-                        cache.entries.insert(id.clone(), (health, Instant::now()));
+                        cache
+                            .entries
+                            .insert(id.clone(), (inspection, Instant::now()));
                         cache.invalidated.remove(&id);
                     }
                 }
@@ -1119,7 +1164,9 @@ impl DockerClient {
                     .entries
                     .get(&container.id)
                     .filter(|(_, at)| at.elapsed() < HEALTH_CACHE_TTL)
-                    .map_or(ContainerHealth::Unknown, |(health, _)| *health),
+                    .map_or(ContainerHealth::Unknown, |(inspection, _)| {
+                        inspection.health
+                    }),
                 Some(_) => ContainerHealth::Stopped,
                 None => ContainerHealth::Unknown,
             };
@@ -1132,38 +1179,74 @@ impl DockerClient {
             .collect()
     }
 
-    async fn inspect_health(engine: &EngineClient, id: &str) -> ContainerHealth {
+    async fn inspect_health(engine: &EngineClient, id: &str) -> InspectedContainer {
         tokio::time::timeout(
             HEALTH_INSPECT_TIMEOUT,
             Self::inspect_health_response(engine, id),
         )
         .await
-        .unwrap_or(ContainerHealth::Unknown)
+        .unwrap_or(InspectedContainer {
+            health: ContainerHealth::Unknown,
+            started_at: None,
+            host_exposed_ports: Vec::new(),
+        })
     }
 
-    async fn inspect_health_response(engine: &EngineClient, id: &str) -> ContainerHealth {
+    async fn inspect_health_response(engine: &EngineClient, id: &str) -> InspectedContainer {
+        let unavailable = || InspectedContainer {
+            health: ContainerHealth::Unknown,
+            started_at: None,
+            host_exposed_ports: Vec::new(),
+        };
         if !valid_container_id(id) {
-            return ContainerHealth::Unknown;
+            return unavailable();
         }
         let Some(client) = &engine.health_http else {
-            return ContainerHealth::Unknown;
+            return unavailable();
         };
         let Ok(response) = client
             .get(format!("http://localhost/v1.44/containers/{id}/json"))
             .send()
             .await
         else {
-            return ContainerHealth::Unknown;
+            return unavailable();
         };
         if !response.status().is_success() {
-            return ContainerHealth::Unknown;
+            return unavailable();
         }
         let Some(body) = bounded_response(response, 65_536).await else {
-            return ContainerHealth::Unknown;
+            return unavailable();
         };
         serde_json::from_slice::<SafeHealthInspect>(&body)
-            .map(|inspect| health_from_inspect(&inspect))
-            .unwrap_or(ContainerHealth::Unknown)
+            .map(|inspect| {
+                let started_at = inspect.state.as_ref().and_then(|state| {
+                    matches!(state.status.as_deref(), Some("running" | "paused"))
+                        .then(|| normalize_optional_string(state.started_at.clone()))
+                        .flatten()
+                });
+                let host_exposed_ports = started_at
+                    .as_ref()
+                    .and(inspect.config.as_ref())
+                    .and_then(|config| config.exposed_ports.as_ref())
+                    .map(|ports| {
+                        ports
+                            .keys()
+                            .filter_map(|value| {
+                                let (port, protocol) = value.split_once('/')?;
+                                let port = port.parse::<u16>().ok().filter(|port| *port > 0)?;
+                                matches!(protocol, "tcp" | "udp")
+                                    .then(|| (port, protocol.to_owned()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                InspectedContainer {
+                    health: health_from_inspect(&inspect),
+                    started_at,
+                    host_exposed_ports,
+                }
+            })
+            .unwrap_or_else(|_| unavailable())
     }
 
     async fn fetch_containers(engine: &EngineClient) -> Result<Vec<ContainerSummary>, DockerError> {
@@ -2021,9 +2104,17 @@ mod tests {
         // GIVEN a health cache with no active inspection and one tracked inspection
         let mut cache = HealthCache::default();
         cache.revisions.insert("tracked".into(), 4);
-        cache
-            .entries
-            .insert("tracked".into(), (ContainerHealth::Healthy, Instant::now()));
+        cache.entries.insert(
+            "tracked".into(),
+            (
+                InspectedContainer {
+                    health: ContainerHealth::Healthy,
+                    started_at: None,
+                    host_exposed_ports: Vec::new(),
+                },
+                Instant::now(),
+            ),
+        );
 
         // WHEN an event arrives for an untracked ID and then the tracked ID
         invalidate_tracked_health_entry(&mut cache, "untracked");

@@ -122,6 +122,18 @@ pub struct Config {
     #[serde(default)]
     pub exposure_lan_networks: Vec<ExposureLanNetwork>,
 
+    /// Opt-in bounded snapshots of host listeners, keyed to an Engine.
+    #[serde(default)]
+    pub host_listener_sources: Vec<HostListenerSource>,
+
+    /// Operator supplied host-network listener hints, keyed to an Engine.
+    #[serde(default)]
+    pub host_listener_hints: Vec<HostListenerHint>,
+
+    /// Add non-authoritative estimates from Docker exposed-port metadata.
+    #[serde(default)]
+    pub host_listener_estimates_enabled: bool,
+
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
@@ -179,6 +191,28 @@ pub struct ProxyRouteVisibility {
 pub struct ExposureLanNetwork {
     pub engine_id: String,
     pub cidr: String,
+}
+
+/// One external observer snapshot file for a Docker Engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct HostListenerSource {
+    pub engine_id: String,
+    pub path: String,
+}
+
+/// An operator supplied host-network listener hint.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct HostListenerHint {
+    pub engine_id: String,
+    #[serde(default)]
+    pub container_id: Option<String>,
+    #[serde(default)]
+    pub container_name: Option<String>,
+    pub protocol: String,
+    pub address: Option<String>,
+    pub port: u16,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// Connection and LAN metadata for one named Docker Engine.
@@ -523,6 +557,27 @@ impl Config {
                 ))
             })?;
         }
+        if let Ok(sources) = std::env::var("DOCKER_WEB_HOST_LISTENER_SOURCES") {
+            config.host_listener_sources = serde_json::from_str(&sources).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_HOST_LISTENER_SOURCES must be a JSON array: {error}"
+                ))
+            })?;
+        }
+        if let Ok(hints) = std::env::var("DOCKER_WEB_HOST_LISTENER_HINTS") {
+            config.host_listener_hints = serde_json::from_str(&hints).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_HOST_LISTENER_HINTS must be a JSON array: {error}"
+                ))
+            })?;
+        }
+        if let Ok(enabled) = std::env::var("DOCKER_WEB_HOST_LISTENER_ESTIMATES_ENABLED") {
+            config.host_listener_estimates_enabled = enabled.parse().map_err(|_| {
+                ConfigError::ValidationError(
+                    "DOCKER_WEB_HOST_LISTENER_ESTIMATES_ENABLED must be true or false".into(),
+                )
+            })?;
+        }
         let engine_ids: Vec<&str> = if config.docker_hosts.is_empty() {
             vec!["local"]
         } else {
@@ -532,6 +587,45 @@ impl Config {
                 .map(|host| host.id.as_str())
                 .collect()
         };
+        let mut listener_source_engines = std::collections::HashSet::new();
+        if config.host_listener_sources.iter().any(|source| {
+            let engine_id = if source.engine_id == "default" {
+                engine_ids.first().copied().unwrap_or("local")
+            } else {
+                source.engine_id.as_str()
+            };
+            !engine_ids.contains(&engine_id)
+                || source.path.len() > 512
+                || !Path::new(&source.path).is_absolute()
+                || !listener_source_engines.insert(engine_id.to_owned())
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Host listener sources require a unique configured engine and an absolute path up to 512 bytes".into(),
+            ));
+        }
+        if config.host_listener_hints.iter().any(|hint| {
+            (hint.engine_id != "default" && !engine_ids.contains(&hint.engine_id.as_str()))
+                || hint.container_id.is_some() == hint.container_name.is_some()
+                || hint.container_id.as_deref().is_some_and(|id| {
+                    id.len() != 64
+                        || !id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                || hint.container_name.as_deref().is_some_and(|name| {
+                    name.is_empty() || name.len() > 255 || name.starts_with('/')
+                })
+                || !matches!(hint.protocol.as_str(), "tcp" | "udp")
+                || hint
+                    .address
+                    .as_deref()
+                    .is_some_and(|address| address.parse::<std::net::IpAddr>().is_err())
+                || hint.port == 0
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Host listener hints require a configured engine, valid selector, protocol, address, and port".into(),
+            ));
+        }
         if config.exposure_lan_networks.iter().any(|network| {
             crate::ip_network::parse_cidr(&network.cidr).is_none()
                 || (network.engine_id != "default"

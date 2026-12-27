@@ -168,6 +168,9 @@ fn multi_engine_config(socket_dir: &std::path::Path) -> Config {
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
         exposure_lan_networks: Vec::new(),
+        host_listener_sources: Vec::new(),
+        host_listener_hints: Vec::new(),
+        host_listener_estimates_enabled: false,
         auth: None,
     }
 }
@@ -188,6 +191,9 @@ fn broken_socket_client() -> (tempfile::TempDir, DockerClient) {
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
         exposure_lan_networks: Vec::new(),
+        host_listener_sources: Vec::new(),
+        host_listener_hints: Vec::new(),
+        host_listener_estimates_enabled: false,
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -284,6 +290,9 @@ async fn topology_inspect_failures_preserve_inventory_and_respect_collection_bud
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
         exposure_lan_networks: Vec::new(),
+        host_listener_sources: Vec::new(),
+        host_listener_hints: Vec::new(),
+        host_listener_estimates_enabled: false,
         auth: None,
     };
     let client = DockerClient::new(&config).expect("construct Docker client");
@@ -416,6 +425,9 @@ async fn configure_routes_registers_runtime_config_endpoint() {
         proxy_route_sources: Vec::new(),
         proxy_route_visibility: Vec::new(),
         exposure_lan_networks: Vec::new(),
+        host_listener_sources: Vec::new(),
+        host_listener_hints: Vec::new(),
+        host_listener_estimates_enabled: false,
         auth: None,
     };
     let app = test::init_service(

@@ -1,6 +1,7 @@
 import { expect, test } from './support/test';
 import { runDocker } from './support/docker';
 import { listButton, openApp, readGraphSnapshot } from './support/ui';
+import { rename, writeFile } from 'node:fs/promises';
 
 test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ page, docker }) => {
   test.skip(process.env.E2E_HOST_MODE !== 'multi', 'requires the two-engine backend fixture');
@@ -33,6 +34,31 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
     ]);
     const betaNetworkNodeId = `beta:${betaNetworkId}`;
     const betaContainerNodeId = `beta:${betaContainerId}`;
+
+    // GIVEN one detached Alpha observation in the same-engine snapshot fixture.
+    const listenerPath = process.env.E2E_HOST_LISTENER_SNAPSHOT_FILE;
+    if (!listenerPath) throw new Error('host listener snapshot fixture path is missing');
+    const listenerNow = new Date().toISOString();
+    const nextListenerPath = `${listenerPath}.next`;
+    await writeFile(nextListenerPath, JSON.stringify({
+      schema_version: 1,
+      engine_id: 'alpha',
+      generated_at: listenerNow,
+      status: 'available',
+      listeners: [{
+        container_id: null,
+        container_started_at: null,
+        pid: 119,
+        process_started_at: listenerNow,
+        namespace_id: 'net:[4026535001]',
+        protocol: 'udp',
+        address: '::1',
+        address_family: 'ipv6',
+        port: 47001,
+        socket_state: 'udp_bound',
+      }],
+    }));
+    await rename(nextListenerPath, listenerPath);
 
     await openApp(page);
     const hostFilter = page.getByTestId('host-filter');
@@ -81,6 +107,7 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
       .not.toContain(alphaContainerNodeId);
     await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
       .not.toContain(alphaNetworkNodeId);
+    await expect(page.getByTestId('host-listener-exposure-view')).toHaveCount(0);
 
     // THEN selecting alpha exposes only alpha's independent fixtures.
     await hostFilter.selectOption('alpha');
@@ -92,6 +119,7 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
       .not.toContain(betaContainerNodeId);
     await expect.poll(async () => (await readGraphSnapshot(page))?.nodes.map((node) => node.rawId))
       .not.toContain(betaNetworkNodeId);
+    await expect(page.getByTestId('host-listener-exposure-view')).toContainText('47001');
 
     // WHEN the host-only filter is cleared.
     await expect(page.getByTestId('filter-reset')).toBeVisible();

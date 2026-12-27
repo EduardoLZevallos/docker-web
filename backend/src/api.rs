@@ -118,6 +118,262 @@ pub async fn topology_events(
 
 static COMPOSE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 static PROXY_ROUTE_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static HOST_LISTENER_LOADER_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+async fn host_listener_projection(
+    config: &Config,
+    docker_client: &DockerClient,
+    containers: &[ContainerInfo],
+    hosts: &[EngineStatus],
+) -> (
+    Vec<crate::host_listeners::ListenerSourceStatus>,
+    Vec<crate::host_listeners::HostListener>,
+) {
+    let default_engine_id = docker_client.default_engine_id();
+    let mut sources = Vec::new();
+    let mut listeners = Vec::new();
+    for source in &config.host_listener_sources {
+        let engine_id = if source.engine_id == "default" {
+            default_engine_id
+        } else {
+            source.engine_id.as_str()
+        };
+        if !docker_client.has_engine(engine_id)
+            || !hosts.iter().any(|host| host.id == engine_id && host.online)
+        {
+            sources.push(crate::host_listeners::ListenerSourceStatus {
+                engine_id: engine_id.to_owned(),
+                state: "unavailable",
+                provenance: "observer",
+                sampled_at: None,
+            });
+            continue;
+        }
+        let listener_permit = HOST_LISTENER_LOADER_PERMITS
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+            .clone()
+            .try_acquire_owned();
+        let Ok(permit) = listener_permit else {
+            sources.push(crate::host_listeners::ListenerSourceStatus {
+                engine_id: engine_id.to_owned(),
+                state: "unavailable",
+                provenance: "observer",
+                sampled_at: None,
+            });
+            continue;
+        };
+        let path = source.path.clone();
+        let sample_engine_id = engine_id.to_owned();
+        let accepts_default_alias = source.engine_id == "default";
+        let collected = tokio::time::timeout(
+            Duration::from_millis(500),
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                if accepts_default_alias {
+                    crate::host_listeners::collect_for_engines(
+                        std::path::Path::new(&path),
+                        &sample_engine_id,
+                        &["default", &sample_engine_id],
+                    )
+                } else {
+                    crate::host_listeners::collect(std::path::Path::new(&path), &sample_engine_id)
+                }
+            }),
+        )
+        .await;
+        match collected {
+            Ok(Ok((mut status, mut rows))) => {
+                status.engine_id = engine_id.to_owned();
+                for listener in &mut rows {
+                    listener.engine_id = engine_id.to_owned();
+                    let Some(raw_id) = listener.container_id.as_deref() else {
+                        continue;
+                    };
+                    let scoped_id = format!("{engine_id}:{raw_id}");
+                    let container = containers.iter().find(|container| {
+                        container.host_id.as_deref() == Some(engine_id)
+                            && (container.id == raw_id || container.id == scoped_id)
+                            && container.network_mode.as_deref() == Some("host")
+                            && matches!(container.state.as_deref(), Some("running" | "paused"))
+                    });
+                    let inspected = if container.is_some() {
+                        docker_client.inspected_started_at(engine_id, raw_id).await
+                    } else {
+                        None
+                    };
+                    let correlated = container.is_some_and(|_| {
+                        let Some(sampled_started) =
+                            listener.observed_container_started_at.as_deref()
+                        else {
+                            return false;
+                        };
+                        let (Some(expected), Some(actual)) = (
+                            time::OffsetDateTime::parse(
+                                sampled_started,
+                                &time::format_description::well_known::Rfc3339,
+                            )
+                            .ok(),
+                            inspected.as_deref().and_then(|value| {
+                                time::OffsetDateTime::parse(
+                                    value,
+                                    &time::format_description::well_known::Rfc3339,
+                                )
+                                .ok()
+                            }),
+                        ) else {
+                            return false;
+                        };
+                        expected == actual
+                    });
+                    if correlated {
+                        if let Some(container) = container {
+                            listener.attribution = "attributed";
+                            listener.container_id = Some(container.id.clone());
+                            listener.container_name = Some(container.name.clone());
+                        }
+                    } else {
+                        listener.container_id = None;
+                        listener.container_name = None;
+                    }
+                }
+                if rows
+                    .iter()
+                    .any(|listener| listener.attribution == "unknown")
+                {
+                    status.state = "unknown";
+                }
+                sources.push(status);
+                listeners.extend(rows);
+            }
+            _ => sources.push(crate::host_listeners::ListenerSourceStatus {
+                engine_id: engine_id.to_owned(),
+                state: "unavailable",
+                provenance: "observer",
+                sampled_at: None,
+            }),
+        }
+    }
+    for hint in &config.host_listener_hints {
+        let engine_id = if hint.engine_id == "default" {
+            default_engine_id
+        } else {
+            hint.engine_id.as_str()
+        };
+        if !docker_client.has_engine(engine_id)
+            || !hosts.iter().any(|host| host.id == engine_id && host.online)
+        {
+            continue;
+        }
+        let matches: Vec<_> = containers
+            .iter()
+            .filter(|container| {
+                container.host_id.as_deref() == Some(engine_id)
+                    && container.network_mode.as_deref() == Some("host")
+                    && hint.container_id.as_deref().is_none_or(|id| {
+                        container.id == id || container.id == format!("{engine_id}:{id}")
+                    })
+                    && hint
+                        .container_name
+                        .as_deref()
+                        .is_none_or(|name| container.name == name)
+            })
+            .collect();
+        let matched = matches.first().copied().filter(|_| matches.len() == 1);
+        if let Some(container) = matched
+            && listeners.iter().any(|listener| {
+                listener.provenance == "observed"
+                    && listener.attribution == "attributed"
+                    && listener.container_id.as_deref() == Some(container.id.as_str())
+                    && listener.protocol == hint.protocol
+                    && listener.address == hint.address
+                    && listener.port == hint.port
+            })
+        {
+            continue;
+        }
+        listeners.push(crate::host_listeners::HostListener {
+            engine_id: engine_id.to_owned(),
+            container_id: matched.map(|container| container.id.clone()),
+            container_name: hint
+                .container_name
+                .clone()
+                .or_else(|| matched.map(|container| container.name.clone())),
+            protocol: hint.protocol.clone(),
+            socket_state: None,
+            address: hint.address.clone(),
+            address_family: hint
+                .address
+                .as_deref()
+                .and_then(|address| address.parse::<IpAddr>().ok())
+                .map(|address| if address.is_ipv4() { "ipv4" } else { "ipv6" }.to_owned()),
+            port: hint.port,
+            provenance: "configured",
+            attribution: if matched.is_some() {
+                "attributed"
+            } else {
+                "unknown"
+            },
+            sampled_at: None,
+            description: hint.description.clone(),
+            observed_container_started_at: None,
+            observer_process_identity: None,
+        });
+    }
+    if config.host_listener_estimates_enabled {
+        for container in containers.iter().filter(|container| {
+            container.network_mode.as_deref() == Some("host")
+                && matches!(container.state.as_deref(), Some("running" | "paused"))
+        }) {
+            let Some(engine_id) = container.host_id.as_deref() else {
+                continue;
+            };
+            if !hosts.iter().any(|host| host.id == engine_id && host.online) {
+                continue;
+            }
+            let raw_id = container
+                .id
+                .strip_prefix(&format!("{engine_id}:"))
+                .unwrap_or(&container.id);
+            for (port, protocol) in docker_client
+                .inspected_exposed_ports(engine_id, raw_id)
+                .await
+            {
+                let has_current_binding = container.ports.iter().any(|binding| {
+                    binding.public.is_some()
+                        && binding.private == port
+                        && binding.protocol == protocol
+                });
+                let has_stronger_listener = listeners.iter().any(|listener| {
+                    listener.attribution == "attributed"
+                        && listener.container_id.as_deref() == Some(container.id.as_str())
+                        && listener.protocol == protocol
+                        && listener.port == port
+                });
+                if !has_current_binding && !has_stronger_listener {
+                    listeners.push(crate::host_listeners::HostListener {
+                        engine_id: engine_id.to_owned(),
+                        container_id: Some(container.id.clone()),
+                        container_name: Some(container.name.clone()),
+                        protocol,
+                        socket_state: None,
+                        address: None,
+                        address_family: None,
+                        port,
+                        provenance: "estimated",
+                        attribution: "attributed",
+                        sampled_at: None,
+                        description: Some(
+                            "Docker exposed-port metadata; listener not observed".into(),
+                        ),
+                        observed_container_started_at: None,
+                        observer_process_identity: None,
+                    });
+                }
+            }
+        }
+    }
+    (sources, listeners)
+}
 
 #[derive(Debug, Serialize)]
 struct Edge {
@@ -748,6 +1004,13 @@ pub async fn get_network_topology(
                 &default_engine_id,
                 &config.exposure_lan_networks,
             );
+            let (host_listener_sources, host_listeners) = host_listener_projection(
+                config.as_ref(),
+                docker_client.as_ref(),
+                &inventory,
+                &hosts,
+            )
+            .await;
 
             let topology = serde_json::json!({
                 "containers": inventory.as_ref(),
@@ -766,6 +1029,8 @@ pub async fn get_network_topology(
                 "proxy_route_sources": proxy_route_sources,
                 "proxy_route_visibility": config.proxy_route_visibility,
                 "exposures": exposures,
+                "host_listener_sources": host_listener_sources,
+                "host_listeners": host_listeners,
                 "hosts": hosts,
                 "timestamp": timestamp_now()
             });

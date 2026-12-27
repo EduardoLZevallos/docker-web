@@ -26,6 +26,7 @@ import './App.css';
 const THEME_STORAGE_KEY = 'docker-web-theme';
 const FALLBACK_INTERVAL_SECONDS = 30;
 const ALERT_REFRESH_INTERVAL_MS = 15_000;
+const HOST_LISTENER_TTL_MS = 120_000;
 
 function readStoredTheme(): ThemeName | null {
   try {
@@ -72,6 +73,7 @@ function App() {
   const [configError, setConfigError] = useState<string | null>(null);
   const [topology, setTopology] = useState<Topology | null>(null);
   const [topologyError, setTopologyError] = useState<string | null>(null);
+  const [listenerExpiryTick, setListenerExpiryTick] = useState(0);
   const [lastSuccess, setLastSuccess] = useState<LastSuccess | null>(null);
   const [query, setQuery] = useState('');
   const [networkId, setNetworkId] = useState('');
@@ -99,6 +101,7 @@ function App() {
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
   const trailingInvalidationRef = useRef(false);
+  const hostListenerExpiryRef = useRef(new Map<string, number>());
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
@@ -251,11 +254,27 @@ function App() {
         if (controller.signal.aborted) {
           return;
         }
+        const receivedAt = Date.now();
+        const monotonicReceivedAt = performance.now();
+        const serverTimestamp = Date.parse(nextTopology.timestamp);
+        for (const source of nextTopology.host_listener_sources) {
+          if (!source.sampled_at) continue;
+          const sampledAt = Date.parse(source.sampled_at);
+          const key = `${source.engine_id}:${source.sampled_at}`;
+          const deadline = monotonicReceivedAt + Math.max(0, sampledAt + HOST_LISTENER_TTL_MS - serverTimestamp);
+          const previousDeadline = hostListenerExpiryRef.current.get(key);
+          hostListenerExpiryRef.current.set(key, previousDeadline === undefined ? deadline : Math.min(previousDeadline, deadline));
+        }
+        while (hostListenerExpiryRef.current.size > 128) {
+          const oldestKey = hostListenerExpiryRef.current.keys().next().value;
+          if (oldestKey === undefined) break;
+          hostListenerExpiryRef.current.delete(oldestKey);
+        }
         setTopology(nextTopology);
         setTopologyError(null);
         setLastSuccess({
           timestamp: nextTopology.timestamp,
-          receivedAt: Date.now(),
+          receivedAt,
         });
       } catch (error) {
         if (controller.signal.aborted) {
@@ -418,11 +437,41 @@ function App() {
       health_inventory_degraded: true,
       containers: topology.containers.map((container) => ({ ...container, health: 'unknown' as const })),
       exposures: topology.exposures.map((row) => ({ ...row, classification: 'unknown' as const, freshness: 'unknown' as const })),
+      host_listeners: topology.host_listeners.filter((listener) => listener.provenance !== 'observed'),
+      host_listener_sources: topology.host_listener_sources.map((source) => ({ ...source, state: 'unavailable' as const })),
     };
   }, [topology, topologyError]);
 
+  const listenerDeadlines = (visibleHealthTopology?.host_listener_sources ?? []).flatMap((source) => {
+    if (!source.sampled_at) return [];
+    const deadline = hostListenerExpiryRef.current.get(`${source.engine_id}:${source.sampled_at}`);
+    return deadline !== undefined && deadline > performance.now() ? [deadline] : [];
+  });
+  const nextListenerDeadline = Math.min(...listenerDeadlines);
+  useEffect(() => {
+    if (!Number.isFinite(nextListenerDeadline)) return undefined;
+    const delay = Math.max(0, Math.ceil(nextListenerDeadline - performance.now()));
+    const timer = window.setTimeout(() => setListenerExpiryTick((value) => value + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextListenerDeadline]);
+
+  const freshListenerTopology = useMemo(() => {
+    if (!visibleHealthTopology) return visibleHealthTopology;
+    const isFresh = (engineId: string, sampledAt: string | null) => sampledAt !== null
+      && (hostListenerExpiryRef.current.get(`${engineId}:${sampledAt}`) ?? 0) > performance.now();
+    const freshSources = visibleHealthTopology.host_listener_sources.map((source) => {
+      return isFresh(source.engine_id, source.sampled_at) ? source : { ...source, state: 'unavailable' as const };
+    });
+    const activeEngines = new Set(freshSources.filter((source) => source.state !== 'unavailable').map((source) => source.engine_id));
+    return {
+      ...visibleHealthTopology,
+      host_listener_sources: freshSources,
+      host_listeners: visibleHealthTopology.host_listeners.filter((listener) => listener.provenance !== 'observed' || (activeEngines.has(listener.engine_id) && isFresh(listener.engine_id, listener.sampled_at))),
+    };
+  }, [visibleHealthTopology, listenerExpiryTick]);
+
   const display = useMemo(
-    () => visibleHealthTopology ? filterTopology(visibleHealthTopology, query, {
+    () => freshListenerTopology ? filterTopology(freshListenerTopology, query, {
       hostId,
       projectKey: projectKey || null,
       networkId: networkId || null,
@@ -431,8 +480,26 @@ function App() {
       profileState: profileStateFilter,
       pinnedNetworkId,
     }) : null,
-    [visibleHealthTopology, hostId, query, networkId, projectKey, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
+    [freshListenerTopology, hostId, query, networkId, projectKey, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
   );
+  const visibleContainerIds = useMemo(
+    () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
+    [display],
+  );
+  const visibleHostListenerSources = display?.topology.host_listener_sources.filter((source) =>
+    !hostId || source.engine_id === hostId,
+  ) ?? [];
+  const visibleHostListeners = useMemo(() => {
+    if (!display) return [];
+    const restricted = Boolean(
+      networkId || projectKey || query.trim() || publishedOnly
+      || exposureFilter !== 'all' || profileStateFilter !== 'all',
+    );
+    return display.topology.host_listeners.filter((listener) =>
+      (listener.container_id !== null && visibleContainerIds.has(listener.container_id))
+      || (!restricted && listener.container_id === null && (!hostId || listener.engine_id === hostId)),
+    );
+  }, [display, hostId, networkId, projectKey, query, publishedOnly, exposureFilter, profileStateFilter, visibleContainerIds]);
   const exposureCount = display?.topology.exposures.filter((row) =>
     exposureFilter === 'all' || row.classification === exposureFilter,
   ).length ?? 0;
@@ -844,6 +911,8 @@ function App() {
             /> : <TopologyTable
               containers={display?.topology.containers ?? []}
               exposures={display?.topology.exposures ?? []}
+              hostListeners={visibleHostListeners}
+              hostListenerSources={visibleHostListenerSources}
               networks={display?.topology.networks ?? []}
               hosts={topology?.hosts ?? []}
               selection={selection}
@@ -858,6 +927,8 @@ function App() {
             <TopologyList
               containers={display?.topology.containers ?? []}
               exposures={display?.topology.exposures ?? []}
+              hostListeners={visibleHostListeners}
+              hostListenerSources={visibleHostListenerSources}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
               volumes={display?.topology.volumes ?? []}
@@ -873,8 +944,10 @@ function App() {
             />
             {selection && (
               <DetailsPanel
-                topology={visibleHealthTopology}
+                topology={freshListenerTopology}
                 exposureRows={display?.topology.exposures ?? []}
+                hostListeners={visibleHostListeners.filter((listener) => listener.container_id === selection.id)}
+                hostListenerSources={visibleHostListenerSources}
                 visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectKey={projectKey || null}

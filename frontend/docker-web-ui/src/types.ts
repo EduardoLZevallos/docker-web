@@ -8,6 +8,7 @@ export type {
   ContainerPort,
   EngineStatus,
   Exposure,
+  HostListener,
   IpamConfig,
   Network,
   PlannedService,

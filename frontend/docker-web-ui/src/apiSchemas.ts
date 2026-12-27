@@ -193,6 +193,28 @@ const exposureSchema = v.object({
 });
 export type Exposure = v.InferOutput<typeof exposureSchema>;
 
+const hostListenerSchema = v.object({
+  engine_id: v.string(),
+  container_id: nullableString,
+  container_name: nullableString,
+  protocol: v.picklist(['tcp', 'udp']),
+  socket_state: optionalNullableString,
+  address: nullableString,
+  address_family: nullableString,
+  port: v.number(),
+  provenance: v.picklist(['observed', 'configured', 'estimated']),
+  attribution: v.picklist(['attributed', 'unknown']),
+  sampled_at: nullableString,
+  description: nullableString,
+});
+export type HostListener = v.InferOutput<typeof hostListenerSchema>;
+const hostListenerSourceSchema = v.object({
+  engine_id: v.string(),
+  state: v.picklist(['unavailable', 'unknown', 'observed']),
+  provenance: v.string(),
+  sampled_at: nullableString,
+});
+
 export type ProxyRoute = v.InferOutput<typeof proxyRouteSchema>;
 export type ProxyRouteSource = v.InferOutput<typeof proxyRouteSourceSchema>;
 
@@ -233,6 +255,8 @@ export const topologySchema = v.object({
   proxy_route_sources: v.optional(v.array(proxyRouteSourceSchema), []),
   proxy_route_visibility: v.optional(v.array(proxyRouteVisibilitySchema), []),
   exposures: v.optional(v.array(exposureSchema), []),
+  host_listeners: v.optional(v.array(hostListenerSchema), []),
+  host_listener_sources: v.optional(v.array(hostListenerSourceSchema), []),
   edges: v.array(topologyEdgeSchema),
   hosts: v.optional(v.array(engineSchema), []),
   timestamp: v.string(),
