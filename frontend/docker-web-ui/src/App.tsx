@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import AlertsPanel from './components/AlertsPanel';
 import DetailsPanel from './components/DetailsPanel';
 import GraphVisualization from './components/GraphVisualization';
 import SearchBar from './components/SearchBar';
@@ -6,8 +7,10 @@ import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
 import TopologyTable from './components/TopologyTable';
-import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
+import { ApiError, fetchAlerts, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
 import type {
+  AlertItem,
+  AlertsSnapshot,
   AuthStatus,
   LastSuccess,
   NodeSelection,
@@ -20,6 +23,7 @@ import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
 const FALLBACK_INTERVAL_SECONDS = 30;
+const ALERT_REFRESH_INTERVAL_MS = 15_000;
 
 function readStoredTheme(): ThemeName | null {
   try {
@@ -81,6 +85,9 @@ function App() {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [alertsSnapshot, setAlertsSnapshot] = useState<AlertsSnapshot | null>(null);
+  const [alertsLoading, setAlertsLoading] = useState(true);
+  const [alertsError, setAlertsError] = useState<string | null>(null);
 
   const configRef = useRef<RuntimeConfig | null>(null);
   const intervalRef = useRef(FALLBACK_INTERVAL_SECONDS);
@@ -92,6 +99,27 @@ function App() {
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
   const authStatusRequestRef = useRef(0);
+  const alertsAbortRef = useRef<AbortController | null>(null);
+
+  const currentContainerIds = useMemo(() => {
+    const engineId = alertsSnapshot?.engine_id;
+    if (!engineId || topologyError || !topology) return null;
+    const engine = topology.hosts.find((host) => host.id === engineId);
+    if (!engine?.online) return null;
+    return new Set(topology.containers
+      .filter((container) => container.host_id === engineId)
+      .map((container) => container.id));
+  }, [alertsSnapshot?.engine_id, topology, topologyError]);
+
+  const showAlertResource = useCallback((alert: AlertItem) => {
+    setQuery('');
+    setHostId(alert.engine_id);
+    setNetworkId('');
+    setProjectKey('');
+    setPublishedOnly(false);
+    setProfileStateFilter('all');
+    setSelection({ kind: 'container', id: alert.resource_id, hostId: alert.engine_id });
+  }, []);
 
   const invalidateSession = useCallback(() => {
     authStatusRequestRef.current += 1;
@@ -102,12 +130,16 @@ function App() {
     timerRef.current = null;
     authExpiryTimerRef.current = null;
     abortRef.current?.abort();
+    alertsAbortRef.current?.abort();
     configRef.current = null;
     intervalRef.current = FALLBACK_INTERVAL_SECONDS;
     setConfig(null);
     setTopology(null);
     setSelection(null);
     setLastSuccess(null);
+    setAlertsSnapshot(null);
+    setAlertsError(null);
+    setAlertsLoading(true);
     setQuery('');
     setProfileStateFilter('all');
     setHostId('');
@@ -115,6 +147,38 @@ function App() {
     setPublishedOnly(false);
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
   }, []);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    const controller = new AbortController();
+    alertsAbortRef.current = controller;
+    let timer: number | undefined;
+    const refreshAlerts = async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const snapshot = await fetchAlerts(controller.signal);
+        if (controller.signal.aborted) return;
+        setAlertsSnapshot(snapshot);
+        setAlertsError(null);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
+          return;
+        }
+        setAlertsError('Please try again shortly.');
+      }
+      setAlertsLoading(false);
+      if (!controller.signal.aborted) timer = window.setTimeout(() => void refreshAlerts(), ALERT_REFRESH_INTERVAL_MS);
+    };
+    setAlertsLoading(true);
+    void refreshAlerts();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      alertsAbortRef.current = null;
+    };
+  }, [authStatus?.authenticated, invalidateSession]);
 
   const runRefreshCycle = useCallback(async () => {
     if (refreshInFlightRef.current || !mountedRef.current) {
@@ -590,6 +654,14 @@ function App() {
 
       <main className="app-main">
         <div className="notice-stack">
+          <AlertsPanel
+            alerts={alertsSnapshot?.alerts ?? []}
+            stale={alertsSnapshot?.stale ?? false}
+            loading={alertsLoading}
+            error={alertsError}
+            currentContainerIds={currentContainerIds}
+            onSelect={showAlertResource}
+          />
           {authError && <div className="notice notice-error" role="alert">{authError}</div>}
           {isInitialLoad && (
             <div
