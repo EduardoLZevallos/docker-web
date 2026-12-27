@@ -56,8 +56,8 @@ pub async fn run_playwright_frontend_e2e() {
                 {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "69", "visibility": "lan_only"},
                 {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "70", "visibility": "public"},
                 {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "72", "visibility": "public"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "73", "visibility": "public"},
-                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "73", "visibility": "lan_only"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "73", "visibility": "public"},
+                {"engine_id": "default", "provider": "nginx_proxy_manager", "proxy_id": "npm-fixture", "route_id": "73", "visibility": "lan_only"},
                 {"engine_id": "default", "provider": "traefik", "proxy_id": "traefik-fixture", "route_id": "inactive-source", "visibility": "public"}
             ])
             .to_string(),
