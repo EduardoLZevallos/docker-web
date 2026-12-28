@@ -9,6 +9,8 @@ as-is, including legacy empty strings.
 The application exposes these read-only endpoints.
 
 - `GET /api/containers`
+- `GET /api/containers/{id}/logs`
+- `GET /api/containers/{id}/logs/stream`
 - `GET /api/networks`
 - `GET /api/topology`
 - `GET /api/topology/events` (authenticated when password protection is enabled)
@@ -23,6 +25,7 @@ and `/api/topology.networks`.
 
 Discovery uses list endpoints for container, network, and volume topology. A
 bounded container inspect path supplies sanitized health state only.
+The log endpoints additionally read Docker container logs on the selected engine.
 
 | Backend method | Docker API path | Used for |
 | --- | --- | --- |
@@ -31,13 +34,15 @@ bounded container inspect path supplies sanitized health state only.
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
 | `DockerClient::list_volumes()` | `GET /volumes` | named volume metadata only |
 | Docker event watcher | `GET /events?filters=...` | bounded invalidation hints only |
+| `DockerClient::probe_logs()` | `GET /containers/{id}/logs?...&follow=false&tail=0` | log availability probe before a follow stream |
+| `DockerClient::container_logs()` | `GET /containers/{id}/logs` | finite history and live follow streams |
 
 The production topology path calls the all-state container, network, and volume
 list endpoints concurrently, plus at most two health inspections per engine per
 second. The allowlist rejects other inspect paths, query strings, and non-GET
 methods. Health response parsing projects only `Config.Healthcheck.Test`,
 `State.Status`, and `State.Health.Status`; the command itself is never returned
-or logged. It does not call `/networks/{id}`, stats, or logs. Packaging needs
+or logged. Packaging needs
 read-only access to the Docker socket/API and the application HTTP port.
 
 Container data comes from the list response:
@@ -92,7 +97,7 @@ outage.
 ## Docker socket proxy
 
 The deployment proxy permits only `GET` requests to the versioned and
-unversioned ping, container-list, network-list, stats, and exact filtered event paths. Ping and network-list
+unversioned ping, container-list, network-list, stats, logs, and exact filtered event paths. Ping and network-list
 requests accept no query parameters. Container-list requests accept no query or
 exactly `all=true&size=false` or `all=false&size=false`. Unknown paths return
 403, other methods return 405, and invalid query parameters return 400. A shared
@@ -106,6 +111,81 @@ Saturated requests receive 429. Docker
 operation failures on backend inventory endpoints return HTTP 503 with the
 generic `Docker connection failed` message. Detailed daemon errors remain in
 server logs.
+
+Container-log requests accept only full 64-character lowercase hexadecimal
+container IDs. Their query must be exactly
+`follow=(true|false)&stdout=true&stderr=true&since=0&until=0&timestamps=true&tail=0..1000`,
+where `tail` is an integer from 0 to 1000. Container names, short IDs, uppercase
+IDs, extra or reordered parameters, and `tail=all` do not match the allowlist and
+are rejected.
+Log reads share the inventory rate limiter. The log locations disable proxy
+buffering and allow a 35-minute read timeout for follow streams.
+
+## Container logs
+
+`GET /api/containers/{id}/logs` returns a finite snapshot of recent log output.
+`{id}` must be a full 64-character lowercase hexadecimal Docker container ID.
+The optional `tail` query parameter defaults to `200` and accepts `1..=1000`.
+The optional `engine_id` selects a configured Docker engine. Both log endpoints
+use the first configured engine when it is omitted (`local` on a default setup).
+The response is never cached.
+
+```json
+{
+  "container_id": "f0d5c0e37a8f4c8d9b7a6e5d4c3b2a10987654321fedcba09876543210abcdef",
+  "entries": [
+    {
+      "timestamp": "2026-11-27T12:34:56.789012345Z",
+      "stream": "stdout",
+      "line": "server ready",
+      "truncated": false
+    }
+  ],
+  "truncated": false,
+  "fetched_at": "2026-11-27T12:34:57Z"
+}
+```
+
+`entries` preserves Docker stream order. `timestamp` is the Docker-provided
+RFC3339 timestamp or `null` when the chunk had none. `stream` is one of
+`stdout`, `stderr`, `stdin`, or `console`. An entry-level `truncated` is true when
+the line exceeded the 64 KiB backend line cap; the response-level `truncated` is
+true when any entry was truncated.
+
+`GET /api/containers/{id}/logs/stream` follows logs as NDJSON
+(`application/x-ndjson`). It validates `{id}` the same way; `tail` accepts
+`0..=1000` with a default of `200`. Each line is one event:
+
+```json
+{"type":"line","timestamp":"2026-11-27T12:34:56.789012345Z","stream":"stdout","line":"server ready","truncated":false}
+{"type":"heartbeat","at":"2026-11-27T12:34:59Z"}
+{"type":"end","reason":"stream_closed"}
+{"type":"error","code":"stream_failed","message":"The container log stream failed"}
+```
+
+- `line` carries a parsed log entry.
+- `heartbeat` is emitted every 15 seconds while no lines are available.
+- `end` closes the stream with `stream_closed`, `duration_limit`, or
+  `server_shutdown`.
+- `error` closes the stream with `stream_failed` or `docker_unavailable`.
+
+A follow session is capped at 30 minutes, and at most four follow streams may run
+concurrently. The backend truncates any single rendered line at 64 KiB. The UI
+retains at most 1000 lines and 256 KiB of streamed output.
+
+Log endpoints return:
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `invalid_request` | container ID or `tail` is invalid |
+| 404 | `container_not_found` | the engine or container was not found |
+| 429 | `docker_rate_limited` | Docker is rate limiting log requests |
+| 429 | `too_many_streams` | four follow streams are already active |
+| 501 | `logs_unsupported` | the logging driver cannot be read |
+| 503 | `docker_unavailable` | Docker is unreachable |
+
+Container logs may contain credentials, tokens, or other sensitive output. The
+log endpoints use the same password authentication as the rest of the API when enabled.
 
 ## Selected container metrics
 

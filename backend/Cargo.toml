@@ -33,6 +33,7 @@ libc = "0.2.191"
 yaml-rust2 = "0.13.2"
 reqwest = { version = "0.12", default-features = false, features = ["stream"] }
 ipnet = "2.12.3"
+tokio-util = { version = "0.7.20", features = ["rt"] }
 
 [dev-dependencies]
 reqwest = { version = "0.12", features = ["json", "rustls-tls", "stream"], default-features = false }

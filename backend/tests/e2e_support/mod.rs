@@ -34,6 +34,7 @@ pub mod exposure;
 pub mod fixtures;
 pub mod lifecycle;
 pub mod listeners;
+pub mod logs;
 pub mod metrics;
 pub mod multi_host;
 pub mod proxy_routes;

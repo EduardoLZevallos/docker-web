@@ -6,4 +6,5 @@ pub mod config;
 pub mod docker;
 pub mod host_listeners;
 pub(crate) mod ip_network;
+pub mod logs;
 pub mod proxy_routes;

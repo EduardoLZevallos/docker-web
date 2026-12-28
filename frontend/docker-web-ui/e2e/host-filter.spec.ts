@@ -30,7 +30,7 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
     ]);
     betaContainerId = runDocker(betaDocker, [
       'run', '-d', '--name', betaContainer, '--network', betaNetwork,
-      '--label', `${docker.env.runLabel}=${docker.env.runId}`, 'alpine:3.20', 'sh', '-c', 'sleep 3600',
+      '--label', `${docker.env.runLabel}=${docker.env.runId}`, 'alpine:3.20', 'sh', '-c', 'echo beta-log-marker; sleep 3600',
     ]);
     const betaNetworkNodeId = `beta:${betaNetworkId}`;
     const betaContainerNodeId = `beta:${betaContainerId}`;
@@ -86,6 +86,12 @@ test('real_backend_host_filter_selects_one_configured_docker_engine', async ({ p
       engine_id: 'beta', container_id: betaContainerId, status: 'available',
     });
     await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
+
+    // WHEN the log history is opened for a container on the second Docker engine.
+    await page.getByTestId('container-logs-toggle').click();
+    // THEN the selected engine supplies the log output even when the names match.
+    await expect(page.getByTestId('container-logs-list')).toContainText('beta-log-marker');
+    await page.getByTestId('container-logs-toggle').click();
     await page.getByRole('button', { name: 'Graph', exact: true }).click();
 
     const combined = await readGraphSnapshot(page);

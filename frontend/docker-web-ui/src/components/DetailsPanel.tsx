@@ -19,6 +19,7 @@ import {
   containerHealthLabel,
   textOrDash,
 } from '../utils/topology';
+import ContainerLogs from './ContainerLogs';
 import './DetailsPanel.css';
 
 const METRICS_REFRESH_MS = 5_000;
@@ -230,7 +231,7 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
     const attachments = getContainerNetworkAttachments(topology, container);
     const engineId = containerEngineId;
     const engine = topology.hosts.find((host) => host.id === engineId);
-    const metricsContainerId = container.id.startsWith(`${engineId}:`)
+    const rawContainerId = container.id.startsWith(`${engineId}:`)
       ? container.id.slice(engineId.length + 1)
       : container.id;
     const engineAvailable = engine?.online ?? true;
@@ -309,9 +310,9 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
             </dd>
           </div>
           <ContainerMetricsPanel
-            key={`${engineId}:${metricsContainerId}:${container.state === 'running'}:${metricsEnabled && engineAvailable}`}
+            key={`${engineId}:${rawContainerId}:${container.state === 'running'}:${metricsEnabled && engineAvailable}`}
             engineId={engineId}
-            containerId={metricsContainerId}
+            containerId={rawContainerId}
             state={container.state}
             enabled={metricsEnabled && engineAvailable}
           />
@@ -496,6 +497,12 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
             </p>
           </div>
         </dl>
+        <ContainerLogs
+          key={`${engineId}:${rawContainerId}`}
+          engineId={engineId}
+          containerId={rawContainerId}
+          canFollow={activeRuntime}
+        />
       </section>
     );
   }

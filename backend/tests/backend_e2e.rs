@@ -62,6 +62,24 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
             assert_eq!(body["enabled"], true);
             assert_eq!(body["authenticated"], false);
 
+            // GIVEN an isolated container that keeps emitting log lines
+            fixtures::ensure_image(h).await;
+            let log_container = fixtures::create_container(
+                h,
+                &h.unique_name("auth-logs"),
+                &[
+                    "sh",
+                    "-c",
+                    "while true; do echo auth-log-tick; sleep 0.2; done",
+                ],
+                HostConfig::default(),
+                None,
+                None,
+                "auth-logs",
+            )
+            .await;
+            fixtures::start_container(h, &log_container.id).await;
+
             // WHEN an HTTPS origin is sent against the configured HTTP origin
             let response = h
                 .http
@@ -146,6 +164,25 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
                 .unwrap()
                 .unwrap();
             assert!(String::from_utf8_lossy(&initial).contains("reconcile"));
+            let mut log_body = h
+                .http
+                .get(format!(
+                    "{}/api/containers/{}/logs/stream",
+                    h.base_url, log_container.id
+                ))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes_stream();
+            let initial_log = tokio::time::timeout(Duration::from_secs(5), log_body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&initial_log).contains("auth-log-tick"));
             let response = h
                 .http
                 .post(format!("{}/api/auth/logout", h.base_url))
@@ -157,6 +194,13 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
                 .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
             // THEN revocation terminates the already-open stream promptly
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(frame) = log_body.next().await {
+                    assert!(frame.is_ok(), "revoked log stream returned an error frame");
+                }
+            })
+            .await
+            .expect("revoked log stream must close even while Docker is emitting lines");
             let ended = tokio::time::timeout(Duration::from_secs(3), event_body.next())
                 .await
                 .unwrap();

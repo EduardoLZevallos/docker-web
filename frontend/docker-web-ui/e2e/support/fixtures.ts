@@ -115,6 +115,7 @@ export interface FixtureContainerOptions {
   publishPort?: number;
   exposePorts?: (number | `${number}/${'tcp' | 'udp' | 'sctp'}`)[];
   bindings?: FixturePortBinding[];
+  logDriver?: string;
   waitForState?: string;
   mounts?: string[];
   composeProject?: string;
@@ -699,6 +700,9 @@ export class DockerFixture {
     }
     for (const port of options.exposePorts ?? []) {
       args.push('--expose', typeof port === 'number' ? `${port}/tcp` : port);
+    }
+    if (options.logDriver) {
+      args.push('--log-driver', options.logDriver);
     }
     args.push(options.image ?? E2E_IMAGE);
     args.push(

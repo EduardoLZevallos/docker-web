@@ -8,8 +8,10 @@ use docker_web::{
     auth::{self, Sessions},
     config::Config,
     docker::DockerClient,
+    logs::LogStreamState,
 };
 use log::info;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send> {
@@ -79,11 +81,15 @@ async fn main() -> std::io::Result<()> {
     let bind_address = config.bind_address.clone();
     let sessions = Sessions::default();
     info!("Starting server on {}", bind_address);
+
+    let shutdown_token = CancellationToken::new();
+    let log_stream_state = web::Data::new(LogStreamState::new(shutdown_token.clone()));
     let shutdown_signal = shutdown_signal()?;
     let shutdown_tx = shutdown_tx.clone();
     let shutdown_with_events = async move {
         shutdown_signal.await;
         let _ = shutdown_tx.send(true);
+        shutdown_token.cancel();
     };
     // This custom hook handles SIGTERM and SIGINT; SIGQUIT remains OS-default.
     let server = HttpServer::new(move || {
@@ -99,6 +105,7 @@ async fn main() -> std::io::Result<()> {
             .app_data(web::Data::new(docker_client.clone()))
             .app_data(web::Data::new(alert_store.clone()))
             .app_data(web::Data::new(config.clone()))
+            .app_data(log_stream_state.clone())
             .app_data(web::Data::new(sessions.clone()))
             .app_data(web::Data::new(shutdown_rx.clone()))
             .wrap(Logger::default())

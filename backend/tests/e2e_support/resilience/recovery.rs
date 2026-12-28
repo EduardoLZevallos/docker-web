@@ -118,6 +118,14 @@ async fn given_running_fixture_when_daemon_outage_and_restart_occur_then_backend
                     );
                 }
             }
+            // THEN both log endpoints report the outage before sending a success response.
+            for suffix in ["logs", "logs/stream"] {
+                let path = format!("/api/containers/{}/{suffix}", initial.id);
+                let (status, headers, body) = h.get_with_headers(&path).await;
+                fixtures::assert_connection_error(status, &body, &path);
+                assert_eq!(body["code"], "docker_unavailable");
+                assert_eq!(headers[reqwest::header::CACHE_CONTROL], "no-store");
+            }
             let (config_code, config) = h.get("/api/config").await;
             assert_eq!(
                 config_code,
