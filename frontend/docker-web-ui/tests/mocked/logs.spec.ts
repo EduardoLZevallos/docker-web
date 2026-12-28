@@ -1,11 +1,12 @@
 import { expect, test, type Page } from '@playwright/test';
-import type { Topology } from '../../src/types';
+import type { InferInput } from 'valibot';
+import type { topologySchema } from '../../src/apiSchemas';
 
 const CONTAINER_ID = '1'.repeat(64);
 const NETWORK_ID = 'a'.repeat(64);
 const INITIAL_TIMESTAMP = '2026-12-06T12:00:00.000Z';
 
-const topology: Topology = {
+const topology: InferInput<typeof topologySchema> = {
   containers: [
     {
       id: CONTAINER_ID,
@@ -54,6 +55,10 @@ async function mockLogsApi(
 ): Promise<void> {
   await page.route('**/api/**', async (route) => {
     const pathname = new URL(route.request().url()).pathname;
+    if (pathname === '/api/auth/status') {
+      await route.fulfill({ json: { enabled: false, authenticated: true } });
+      return;
+    }
     if (pathname === '/api/config') {
       await route.fulfill({
         status: 200,

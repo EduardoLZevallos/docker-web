@@ -1,11 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { E2EEnvironment } from './env';
-import {
-  dockerLines,
-  innerDocker,
-  innerDockerJson,
-  sleep,
-} from './docker';
+import { dockerLines, innerDocker, innerDockerJson, sleep } from './docker';
 
 export const E2E_IMAGE = 'alpine:3.20';
 export const CASE_LABEL = 'com.docker-web.e2e.case';
@@ -111,16 +106,22 @@ export interface FixturePortBinding {
 }
 
 export interface FixtureContainerOptions {
+  name?: string;
   networks?: string[];
   command?: string[];
   image?: string;
   start?: boolean;
   pause?: boolean;
   publishPort?: number;
-  exposePorts?: number[];
+  exposePorts?: (number | `${number}/${'tcp' | 'udp' | 'sctp'}`)[];
   bindings?: FixturePortBinding[];
   logDriver?: string;
   waitForState?: string;
+  mounts?: string[];
+  composeProject?: string;
+  composeService?: string;
+  labels?: Readonly<Record<string, string>>;
+  healthCheck?: { command: string; interval?: string; retries?: number };
 }
 
 export interface ExpectedPortBinding {
@@ -457,9 +458,7 @@ export function filterExpectedTopology(
   };
 }
 
-export function inspectDockerTopology(
-  env: E2EEnvironment,
-): ExpectedTopology {
+export function inspectDockerTopology(env: E2EEnvironment): ExpectedTopology {
   const containerIds = dockerLines(env, ['ps', '--all', '--quiet', '--no-trunc']);
   const networkIds = dockerLines(env, ['network', 'ls', '--quiet']);
 
@@ -556,6 +555,7 @@ export class DockerFixture {
   private readonly caseTag: string;
   private readonly containers: FixtureContainer[] = [];
   private readonly networks: FixtureNetwork[] = [];
+  private readonly volumes: string[] = [];
   private swarmNetworkBaseline: Set<string> | null = null;
   private sequence = 0;
 
@@ -643,6 +643,13 @@ export class DockerFixture {
     return network;
   }
 
+  async createVolume(stem: string): Promise<string> {
+    const name = this.resourceName(stem);
+    innerDocker(this.env, ['volume', 'create', ...this.labelArgs(), name]);
+    this.volumes.push(name);
+    return name;
+  }
+
   async createContainer(
     stem: string,
     options: FixtureContainerOptions = {},
@@ -657,8 +664,11 @@ export class DockerFixture {
       );
     }
 
-    const name = this.resourceName(stem);
+    const name = options.name ?? this.resourceName(stem);
     const args = ['create', '--name', name, ...this.labelArgs()];
+    for (const [key, value] of Object.entries(options.labels ?? {})) args.push('--label', `${key}=${value}`);
+    if (options.composeProject) args.push('--label', `com.docker.compose.project=${options.composeProject}`);
+    if (options.composeService) args.push('--label', `com.docker.compose.service=${options.composeService}`);
     if (networks.length > 0) {
       args.push('--network', networks[0]);
     }
@@ -681,8 +691,15 @@ export class DockerFixture {
         `${hostIp}:${hostPort}:${binding.containerPort}/${binding.protocol ?? 'tcp'}`,
       );
     }
+    for (const mount of options.mounts ?? []) args.push('--mount', mount);
+    if (options.healthCheck) {
+      args.push('--health-cmd', options.healthCheck.command);
+      args.push('--health-interval', options.healthCheck.interval ?? '1s');
+      args.push('--health-timeout', '1s');
+      args.push('--health-retries', String(options.healthCheck.retries ?? 1));
+    }
     for (const port of options.exposePorts ?? []) {
-      args.push('--expose', `${port}/tcp`);
+      args.push('--expose', typeof port === 'number' ? `${port}/tcp` : port);
     }
     if (options.logDriver) {
       args.push('--log-driver', options.logDriver);
@@ -810,6 +827,9 @@ export class DockerFixture {
           error instanceof Error ? error.message : String(error),
         );
       }
+    }
+    for (const volume of [...this.volumes].reverse()) {
+      try { innerDocker(this.env, ['volume', 'rm', volume]); } catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
     }
     for (const network of [...this.networks].reverse()) {
       try {

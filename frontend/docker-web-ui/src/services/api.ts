@@ -1,5 +1,8 @@
 import * as v from 'valibot';
 import {
+  alertsSchema,
+  authStatusSchema,
+  containerMetricsSchema,
   logsHistorySchema,
   logStreamEventSchema,
   runtimeConfigSchema,
@@ -7,6 +10,9 @@ import {
   validationMessage,
 } from '../apiSchemas';
 import type {
+  AlertsSnapshot,
+  AuthStatus,
+  ContainerMetrics,
   LogStreamEvent,
   LogsHistory,
   RuntimeConfig,
@@ -22,6 +28,76 @@ export { ApiError, MAX_NDJSON_LINE_LENGTH, consumeNdjsonLines };
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const LOGS_TIMEOUT_MS = 35_000;
+
+export async function fetchAuthStatus(signal?: AbortSignal): Promise<AuthStatus> {
+  return parseResponse(authStatusSchema, await fetchJson('/api/auth/status', signal), 'auth status');
+}
+
+export async function signIn(password: string): Promise<void> {
+  const response = await fetch('/api/auth/login', { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ password }) });
+  if (!response.ok) throw new ApiError(response.status === 401 ? 'Incorrect password.' : `Sign in failed with HTTP ${response.status}.`, response.status);
+}
+
+export async function signOut(): Promise<void> {
+  const response = await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' });
+  if (!response.ok) throw new ApiError(`Sign out failed with HTTP ${response.status}.`, response.status);
+}
+
+/** Own the single topology invalidation stream and recover terminal EventSource failures. */
+export function openTopologyEventStream(onInvalidate: () => void): () => void {
+  let source: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let invalidationTimer: number | null = null;
+  let attempts = 0;
+  let closed = false;
+  const connect = () => {
+    if (closed) return;
+    source = new EventSource('/api/topology/events', { withCredentials: true });
+    source.onopen = () => { attempts = 0; };
+    source.addEventListener('invalidate', () => {
+      if (closed || invalidationTimer !== null) return;
+      invalidationTimer = window.setTimeout(() => {
+        invalidationTimer = null;
+        if (!closed) onInvalidate();
+      }, 75);
+    });
+    source.onerror = () => {
+      if (closed || source?.readyState !== EventSource.CLOSED || retryTimer !== null) return;
+      source.close();
+      source = null;
+      const delay = Math.min(1000 * 2 ** attempts, 15_000);
+      const scheduleReconnect = () => {
+        if (closed || retryTimer !== null) return;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = null;
+          attempts = Math.min(attempts + 1, 4);
+          connect();
+        }, delay);
+      };
+      void fetchAuthStatus().then((status) => {
+        if (closed) return;
+        if (status.enabled && !status.authenticated) {
+          window.dispatchEvent(new Event('docker-web-auth-required'));
+          return;
+        }
+        scheduleReconnect();
+      }).catch(() => {
+        attempts = Math.min(attempts + 1, 4);
+        scheduleReconnect();
+      });
+    };
+  };
+  connect();
+  return () => {
+    closed = true;
+    if (retryTimer !== null) window.clearTimeout(retryTimer);
+    if (invalidationTimer !== null) window.clearTimeout(invalidationTimer);
+    retryTimer = null;
+    invalidationTimer = null;
+    source?.close();
+    source = null;
+  };
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -130,10 +206,12 @@ export async function fetchTopology(signal?: AbortSignal): Promise<Topology> {
 }
 
 export async function fetchContainerLogs(
+  engineId: string,
   containerId: string,
   signal?: AbortSignal,
 ): Promise<LogsHistory> {
-  const path = `/api/containers/${encodeURIComponent(containerId)}/logs?tail=200`;
+  const query = new URLSearchParams({ engine_id: engineId, tail: '200' });
+  const path = `/api/containers/${encodeURIComponent(containerId)}/logs?${query}`;
   return parseResponse(
     logsHistorySchema,
     await fetchJson(path, signal, LOGS_TIMEOUT_MS),
@@ -158,11 +236,12 @@ function parseLogStreamLine(line: string): LogStreamEvent {
 }
 
 export async function streamContainerLogs(
+  engineId: string,
   containerId: string,
   options: StreamContainerLogsOptions,
 ): Promise<void> {
-  const tail = options.tail ?? 200;
-  const path = `/api/containers/${encodeURIComponent(containerId)}/logs/stream?tail=${tail}`;
+  const query = new URLSearchParams({ engine_id: engineId, tail: String(options.tail ?? 200) });
+  const path = `/api/containers/${encodeURIComponent(containerId)}/logs/stream?${query}`;
 
   let response: Response;
   try {
@@ -225,4 +304,18 @@ export async function streamContainerLogs(
   } finally {
     reader.releaseLock();
   }
+}
+
+export async function fetchAlerts(signal?: AbortSignal): Promise<AlertsSnapshot> {
+  return parseResponse(alertsSchema, await fetchJson('/api/alerts', signal), 'alerts');
+}
+
+/** Read one fresh stats sample from a selected container's configured engine. */
+export async function fetchContainerMetrics(
+  engineId: string,
+  containerId: string,
+  signal?: AbortSignal,
+): Promise<ContainerMetrics> {
+  const path = `/api/engines/${encodeURIComponent(engineId)}/containers/${encodeURIComponent(containerId)}/metrics`;
+  return parseResponse(containerMetricsSchema, await fetchJson(path, signal), 'container metrics');
 }

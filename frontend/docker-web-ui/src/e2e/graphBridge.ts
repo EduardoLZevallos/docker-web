@@ -81,7 +81,8 @@ function readString(value: unknown): string {
 }
 
 function readNodeKind(value: unknown): NodeKind {
-  return value === 'network' ? 'network' : 'container';
+  if (value === 'network' || value === 'planned-service') return value;
+  return 'container';
 }
 
 function readBounds(bounds: Bounds): Bounds {

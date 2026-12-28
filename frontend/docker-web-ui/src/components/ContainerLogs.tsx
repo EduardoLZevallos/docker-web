@@ -27,6 +27,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 interface ContainerLogsProps {
+  engineId: string;
   containerId: string;
   canFollow: boolean;
 }
@@ -162,6 +163,7 @@ function followEndMessage(
 }
 
 export default function ContainerLogs({
+  engineId,
   containerId,
   canFollow,
 }: ContainerLogsProps) {
@@ -265,7 +267,7 @@ export default function ContainerLogs({
     setHistoryError(null);
 
     try {
-      const history = await fetchContainerLogs(containerId, controller.signal);
+      const history = await fetchContainerLogs(engineId, containerId, controller.signal);
       if (controller.signal.aborted || historyAbortRef.current !== controller) {
         return;
       }
@@ -284,7 +286,7 @@ export default function ContainerLogs({
         historyAbortRef.current = null;
       }
     }
-  }, [containerId]);
+  }, [engineId, containerId]);
 
   const clearWatchdogTimer = () => {
     if (watchdogTimerRef.current !== null) {
@@ -509,7 +511,7 @@ export default function ContainerLogs({
     applyFollowState('connecting');
     armWatchdog(generation, CONNECT_TIMEOUT_MS, CONNECT_TIMEOUT_MESSAGE);
 
-    void streamContainerLogs(containerId, {
+    void streamContainerLogs(engineId, containerId, {
       tail: STREAM_TAIL,
       signal: controller.signal,
       onEvent: (event) => handleStreamEvent(generation, event),

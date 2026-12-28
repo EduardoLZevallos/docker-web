@@ -13,6 +13,7 @@ The application exposes these read-only endpoints.
 - `GET /api/containers/{id}/logs/stream`
 - `GET /api/networks`
 - `GET /api/topology`
+- `GET /api/topology/events` (authenticated when password protection is enabled)
 - `GET /api/config`
 - `GET /api/health`
 
@@ -22,23 +23,27 @@ and `/api/topology.networks`.
 
 ## Docker data source and packaging boundary
 
-Discovery is still list-only. No container or network inspect requests are
-needed for the topology payload. The log endpoints additionally call Docker's
-`GET /containers/{id}/logs`.
+Discovery uses list endpoints for container, network, and volume topology. A
+bounded container inspect path supplies sanitized health state only.
+The log endpoints additionally read Docker container logs on the selected engine.
 
 | Backend method | Docker API path | Used for |
 | --- | --- | --- |
 | `DockerClient::list_containers()` | `GET /containers/json?all=true&size=false` | all containers, including inactive ones |
+| Health enrichment | `GET /containers/{64-char-lowercase-hex-id}/json` | health check presence and runtime health/lifecycle status only |
 | `DockerClient::list_networks()` | `GET /networks` | all networks and IPAM metadata |
+| `DockerClient::list_volumes()` | `GET /volumes` | named volume metadata only |
+| Docker event watcher | `GET /events?filters=...` | bounded invalidation hints only |
 | `DockerClient::probe_logs()` | `GET /containers/{id}/logs?...&follow=false&tail=0` | log availability probe before a follow stream |
 | `DockerClient::container_logs()` | `GET /containers/{id}/logs` | finite history and live follow streams |
 
-The production topology path calls the all-state container list and the network
-list concurrently. The log endpoints call Docker's container logs endpoint,
-including a finite `tail=0&follow=false` probe before a follow stream. The
-backend does not call `/containers/{id}/json`, `/networks/{id}`, stats, or
-events. Packaging therefore only needs read-only access to the Docker
-socket/API and the application HTTP port.
+The production topology path calls the all-state container, network, and volume
+list endpoints concurrently, plus at most two health inspections per engine per
+second. The allowlist rejects other inspect paths, query strings, and non-GET
+methods. Health response parsing projects only `Config.Healthcheck.Test`,
+`State.Status`, and `State.Health.Status`; the command itself is never returned
+or logged. Packaging needs
+read-only access to the Docker socket/API and the application HTTP port.
 
 Container data comes from the list response:
 
@@ -59,33 +64,70 @@ Network data comes from the network list response:
 not populate network-side membership. Topology edges are derived from the
 container-side attachments instead.
 
+Events never supply inventory data; each event causes the UI to request an
+authoritative snapshot.
+
+## Event invalidation and refresh timing
+
+The watcher accepts only container, network, and volume events. It forwards lifecycle
+and attachment changes, container renames, network and volume removal, and
+`health_status` changes. Health invalidations include only a bounded Docker
+resource ID; actor attributes and other raw event payload are discarded. Events
+use the configured engine ID, and resource IDs are host-scoped when multiple
+engines are configured. A fixed 200 ms debounce window batches up to 32 distinct
+invalidations, then requests a topology snapshot. Overflow emits an engine-wide
+reconciliation invalidation. Each browser stream gets an immediate
+reconciliation event and reconciles again after every stream reconnect. Docker
+event streams use the configured Bollard connection and retry after stream
+failures with exponential backoff capped at 30 seconds. Since Bollard exposes the
+event body but not response headers, the client timeout bounds response-header
+connection attempts; a quiet stream triggers reconciliation after a six-second
+grace, and a failed established stream reconciles after reconnect. Browser EventSource uses native network retry and bounded retries for
+terminal HTTP failures. The one-second authenticated heartbeat closes revoked or
+expired sessions.
+
+Periodic polling remains enabled using `discovery_interval` from `/api/config`
+(default 30 seconds, configured in `config/config.yaml`) and manual refresh is
+available. The 200 ms debounce, one-second auth check, and five-second
+handshake deadline are nominal local bounds. Snapshot completion also depends
+on Docker availability and the runtime-config/topology HTTP request deadlines;
+the polling cadence is not a hard end-to-end freshness guarantee during an
+outage.
+
 ## Docker socket proxy
 
 The deployment proxy permits only `GET` requests to the versioned and
-unversioned ping, container-list, network-list, and container-log paths. Ping
-and network-list requests accept no query parameters. Container-list requests
-accept no query or exactly `all=true&size=false` or `all=false&size=false`.
+unversioned ping, container-list, network-list, stats, logs, and exact filtered event paths. Ping and network-list
+requests accept no query parameters. Container-list requests accept no query or
+exactly `all=true&size=false` or `all=false&size=false`. Unknown paths return
+403, other methods return 405, and invalid query parameters return 400. A shared
+inventory limiter covers the other permitted requests, including ping. Defaults are 10 requests
+per second with a burst of 20. Set `DOCKER_PROXY_RATE_PER_SECOND` and
+`DOCKER_PROXY_RATE_BURST` in the deployment environment or `.env` to positive
+integers of at most four digits. Metrics use an independent limiter with defaults
+of 2 requests per second and burst 1; configure it with
+`DOCKER_PROXY_METRICS_RATE_PER_SECOND` and `DOCKER_PROXY_METRICS_RATE_BURST`.
+Saturated requests receive 429. Docker
+operation failures on backend inventory endpoints return HTTP 503 with the
+generic `Docker connection failed` message. Detailed daemon errors remain in
+server logs.
+
 Container-log requests accept only full 64-character lowercase hexadecimal
 container IDs. Their query must be exactly
 `follow=(true|false)&stdout=true&stderr=true&since=0&until=0&timestamps=true&tail=0..1000`,
 where `tail` is an integer from 0 to 1000. Container names, short IDs, uppercase
 IDs, extra or reordered parameters, and `tail=all` do not match the allowlist and
-are rejected. Unknown paths return 403, other methods return 405, and invalid
-query parameters return 400. The log locations disable proxy buffering and use a
-35-minute read timeout for follow streams. A shared limiter covers every
-permitted request, including ping and log streams; each stream consumes one
-request slot when it is established. Defaults are 10 requests per second with a
-burst of 20. Set `DOCKER_PROXY_RATE_PER_SECOND` and `DOCKER_PROXY_RATE_BURST` in
-the deployment environment or `.env` to positive integers of at most four
-digits. Saturated requests receive 429. Docker operation failures on backend
-inventory endpoints return HTTP 503 with the generic `Docker connection failed`
-message. Detailed daemon errors remain in server logs.
+are rejected.
+Log reads share the inventory rate limiter. The log locations disable proxy
+buffering and allow a 35-minute read timeout for follow streams.
 
 ## Container logs
 
 `GET /api/containers/{id}/logs` returns a finite snapshot of recent log output.
 `{id}` must be a full 64-character lowercase hexadecimal Docker container ID.
 The optional `tail` query parameter defaults to `200` and accepts `1..=1000`.
+The optional `engine_id` selects a configured Docker engine. Both log endpoints
+use the first configured engine when it is omitted (`local` on a default setup).
 The response is never cached.
 
 ```json
@@ -136,14 +178,72 @@ Log endpoints return:
 | Status | Code | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_request` | container ID or `tail` is invalid |
-| 404 | `container_not_found` | Docker does not know the container |
+| 404 | `container_not_found` | the engine or container was not found |
 | 429 | `docker_rate_limited` | Docker is rate limiting log requests |
 | 429 | `too_many_streams` | four follow streams are already active |
 | 501 | `logs_unsupported` | the logging driver cannot be read |
 | 503 | `docker_unavailable` | Docker is unreachable |
 
 Container logs may contain credentials, tokens, or other sensitive output. The
-application has no authentication and must remain bound to loopback.
+log endpoints use the same password authentication as the rest of the API when enabled.
+
+## Selected container metrics
+
+The authenticated `GET /api/engines/{engine-id}/containers/{full-id}/metrics`
+endpoint performs one bounded stats read for the selected full lowercase
+container ID on that configured engine. With no named engines, the engine ID
+is `local`; with named engines, the first configured engine is the default
+target for generic engine operations. Metrics are available for the implicit
+local engine and configured Unix socket engines. Other configured transports
+return unavailable without changing topology. In a multi-engine topology, the
+UI removes the `<engine-id>:` topology prefix before requesting the raw Docker ID.
+It does not alter `/api/topology` or poll containers in the background. The
+backend accepts no query string and returns `Cache-Control: no-store`. The
+Docker socket proxy permits only the exact read-only
+`GET /containers/{full-id}/stats?stream=false&one-shot=false` form (also with
+the pinned `/v1.44` prefix). That Docker request has its own configurable rate
+bucket; metrics work therefore does not consume the inventory bucket used by
+topology and logs.
+
+The response includes `engine_id`, `container_id`, `status`, `sampled_at`, and
+`age_ms`. Status is `available`, `stopped`, `unavailable`, or `stale`. Stopped
+Docker stats return a canonical ID and a zero sample time; this is reported as
+`stopped`. `sampled_at` preserves Docker's timestamp for display, while
+`age_ms` measures time since this service received the sample using a
+monotonic clock. A future Docker timestamp therefore does not reject a fresh
+sample. Replayed identical timestamps do not renew the cached sample's age.
+If collection times out, the engine is rate limited, or Docker returns a
+server error, the backend may return the most recent sample for the same
+engine and container as `stale` for up to 30 seconds. Missing containers,
+mismatched Docker IDs, and stopped containers clear that container's cached
+values. Container lifecycle events and Docker event-stream reconnection
+invalidate cached samples. Each engine has an at-most-one in-flight metrics
+request and a bounded cache of at most 128 container entries. The API is
+isolated from topology collection by a 2.5-second deadline.
+
+Metric values are omitted when Docker does not report sufficient data:
+
+- `cpu_percent` is `(total_usage_delta / system_cpu_usage_delta) * online_cpus * 100`.
+  Both deltas must be nonnegative, the system delta must be positive, and the
+  Docker `read`/`preread` timestamps must provide a valid interval. The online
+  CPU count comes from Docker, falling back to the length of Docker's per-CPU
+  usage vector. A sample without a valid prior delta does not produce a CPU
+  estimate.
+- `memory_used_bytes` and `memory_limit_bytes` use Docker's memory `usage` and
+  `limit`. Used memory subtracts `total_inactive_file` (cgroup v1) or
+  `inactive_file` (cgroup v2) only when that cache counter is below usage.
+- `network_rx_bytes` and `network_tx_bytes` are byte counters summed across all
+  reported interfaces. Missing or overflowing interface counters omit that
+  direction. They are totals, not rates.
+
+The Details panel requests metrics only while a running container is selected,
+refreshing five seconds after each completed request. Selection changes, a
+panel close, or a transition away from running aborts the in-flight request and
+timer. A failed refresh can show the last sample as stale until it reaches 30
+seconds of age, then the details show unavailable. A whole-topology outage or
+selected-engine outage also clears the visible sample and pauses collection. A
+metrics error does not clear or delay topology data. Engines that omit the CPU
+or memory counters can still report network counters.
 
 ## Container object
 
@@ -152,8 +252,11 @@ application has no authentication and must remain bound to loopback.
   "id": "f0d5c0e37a8f4c8d9b7a6e5d4c3b2a10987654321fedcba09876543210abcdef",
   "name": "demo-web-1",
   "image": "nginx:1.27-alpine",
+  "compose_project": "demo",
+  "compose_service": "web",
   "status": "Up 3 minutes",
   "state": "running",
+  "health": "healthy",
   "network_mode": "bridge",
   "created": 1764200000,
   "ports": [
@@ -176,6 +279,11 @@ application has no authentication and must remain bound to loopback.
 }
 ```
 
+`compose_project` and `compose_service` are additive nullable metadata derived
+from Docker labels `com.docker.compose.project` and
+`com.docker.compose.service`. Missing or blank labels are returned as `null`;
+non-Compose containers remain in inventory with both fields set to `null`.
+
 ### `state`
 
 `state` is the raw Docker container state string from the list endpoint, for
@@ -185,6 +293,20 @@ Docker state becomes `null`.
 
 `status` remains the existing human-readable Docker status string. Clients must
 use `state` for machine decisions and must not infer state from `status`.
+
+### `health`
+
+`health` is a separate, sanitized Docker health-check state: `starting`,
+`healthy`, `unhealthy`, `no_check` (no configured check), `none` (explicit
+`Test: ["NONE"]`), `configured_missing` (check configured but runtime health
+state omitted), `unknown` (inspection unavailable or outside the bounded
+collection budget), or `stopped`. It never includes the health-check command,
+environment, health output, or raw inspect errors. Stopped lifecycle state
+overrides cached health. `/api/topology` includes `health_inventory_degraded`
+when a running container's state is unknown. The backend inspects at most two
+containers per engine per second, limits each inspect to 600 ms and 64 KiB, and
+caches results for up to 120 seconds with five-second refresh eligibility.
+Sanitized health and lifecycle events invalidate relevant cache entries.
 
 | Docker `state` | Container node | Topology edges |
 | --- | --- | --- |
@@ -312,6 +434,16 @@ as previously exposed. `ipam_configs` is the complete structured view.
       "kind": "membership"
     }
   ],
+  "compose_dependencies": [
+    {
+      "host_id": "beta",
+      "project": "storefront",
+      "source": "/app/compose-inputs/storefront.yaml",
+      "source_service": "backend",
+      "target_service": "database",
+      "condition": "service_healthy"
+    }
+  ],
   "timestamp": "2026-11-27T12:34:56Z"
 }
 ```
@@ -367,6 +499,33 @@ edges only. Filtered graph results retain an edge only when both endpoint nodes
 remain visible. The UI labels namespace edges as configured sharing to make
 the limits of list-only data clear.
 
+### Configured Compose dependencies
+
+Each configured source produces logical service dependency records in
+`compose_dependencies`. A record carries the Docker Engine `host_id`, Compose
+project, source file, dependent `source_service`, prerequisite `target_service`, and optional
+`condition` (`service_started`, `service_healthy`, or
+`service_completed_successfully`). Records are scoped by `(host_id, project,
+source_service, target_service)`. Older payloads may omit `host_id`; the UI
+interprets that as the legacy local engine. Both short list syntax and long mapping
+syntax are supported. Repeated short-form names are deduplicated. A dependency
+marked `required: false` may reference a service absent from the source and is
+omitted from the graph when no endpoint exists. An undefined required target
+is reported in `compose_diagnostics` and produces no partial services or
+dependencies. Only one Compose source may be configured per `(host_id,
+project)`; duplicate sources for the same engine and project produce a
+diagnostic.
+
+These records do not add physical entries to the API `edges` array. The UI
+projects one directed `compose_dependency` graph edge per logical pair on the
+same host. It uses the lowest full-ID visible replica for each endpoint, or
+the corresponding planned-service node when no visible replica exists. It
+never resolves a dependency through a matching service on another host. If an
+endpoint is absent from the visible topology, that pair has no rendered edge. This keeps configured
+ordering distinct from Docker network membership, namespace configuration,
+runtime health, and traffic. The UI shows conditions and source file in service
+and container details.
+
 ## Backwards compatibility
 
 Existing client fields remain available:
@@ -380,3 +539,263 @@ New fields are additive: `container.state`, optional `container.network_mode`, `
 attachment `network_id`, `ipv4_address`, `ipv6_address`, and
 `network.ipam_configs`, and edge `kind`. Consumers that ignore unknown fields
 continue to work.
+
+
+## Named volumes and mounts
+
+`GET /api/topology` also returns `volumes`, `volume_inventory_degraded`, `health_inventory_degraded`, and typed `mount` edges. The backend uses the all-state container, network, and volume list endpoints. It additionally permits exact full lowercase hexadecimal container inspect GETs solely to select health configuration presence and runtime state; all other inspect data is discarded. A volume node is emitted only when the volume list confirms its ID. Docker positively marked anonymous volumes are omitted from the named-volume collection. Mount edges connect a container ID to a volume ID and include `destination` and nullable `read_only`; multiple mount destinations produce separate edges. Bind, tmpfs, and other mounts remain in `container.mounts` for details and never become volume nodes. Host source paths, volume mountpoints, labels, and driver options are omitted.
+
+Container-list mount data is retained for stopped containers as saved configuration. The UI calls a mount current only when the Docker state is running or paused; restarting and other states are presented as configured because list-only data does not prove activity. Docker list responses may not include legacy tmpfs configuration on all Engine versions. Missing or warning-bearing volume inventory sets `volume_inventory_degraded`; the network and container inventory remains available and incomplete mount edges are omitted.
+
+When filters are clear, unmounted named volumes remain visible. With filters active, attached volumes follow the visibility of their containers; unmounted volumes appear only for a text search matching the volume name, and are excluded by network, project, published-port, and profile filters. Mount edges are retained only when both typed endpoints are visible. They are independent of network membership edges. The inventory table remains scoped to containers and networks.
+
+## Reverse-proxy routes
+
+Reverse-proxy discovery is opt-in through `proxy_route_sources` (or the
+`DOCKER_WEB_PROXY_ROUTE_SOURCES` JSON environment override). In the supplied
+Compose deployment, edit `deploy/config/config.yaml`; `config/config.yaml` is
+the standalone/local example. Each source is bound to the default Docker
+engine. Traefik uses only allowlisted Docker labels needed for router/service
+association and permits one Traefik label source per engine; configure a stable
+`proxy_id` (required). `exposed_by_default` (default `true`) must match the Docker provider's
+`providers.docker.exposedByDefault` setting. Configure Docker provider
+constraints to include the same containers represented by its labels. This
+source reads Docker labels only; file/Kubernetes providers and the Traefik
+dashboard are not inspected. It assumes `providers.docker.useBindPortIP=false`,
+since host-bound published addresses are not used as container target evidence.
+Set `traefik.docker.network` when a proxy container joins several networks. TCP
+routes require one backtick-quoted literal argument to `HostSNI()` and router
+`tls=true`; HTTP routes require one backtick-quoted literal argument to
+`Host()`. Multiple NPM domain names remain supported.
+
+Nginx Proxy Manager uses an explicitly mounted, read-only JSON export and an
+explicit Docker `network` name in its source setting. The NPM export is limited
+to 1 MiB and has this version 1 shape:
+
+For example, these entries can be placed in `deploy/config/config.yaml`:
+
+```yaml
+proxy_route_sources:
+  - provider: traefik
+    proxy_id: traefik-main
+    exposed_by_default: false
+  - provider: nginx_proxy_manager
+    proxy_id: npm-main
+    path: /run/docker-web/proxy-exports/npm-export.json
+    network: frontend
+proxy_route_visibility: []
+```
+
+For Compose, set the NPM source path to
+`/run/docker-web/proxy-exports/npm-export.json` in
+`deploy/config/config.yaml`, then add this read-only directory mount under the
+backend service in a Compose override file:
+
+```yaml
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./proxy-exports
+        target: /run/docker-web/proxy-exports
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Create `proxy-exports/` and place `npm-export.json` inside it before starting
+Compose. Mounting the directory allows the producer to atomically replace the
+export file without the container continuing to read a pinned old inode. The
+base deployment does not mount proxy exports or forward proxy-source
+environment overrides.
+
+```json
+{"schema_version":1,"generated_at":"2026-12-11T12:00:00Z","proxy_hosts":[{"id":12,"enabled":true,"domain_names":["app.example.test"],"forward_scheme":"http","forward_host":"172.20.0.4","forward_port":8080}]}
+```
+
+Rows may also include a simple path, which is not returned. Credentials,
+queries, fragments, non-root URL paths, unknown schema fields, unsupported
+versions, and oversized exports are rejected. Exports older than 15 minutes are
+retained as stale; timestamps over five minutes in the future are rejected.
+Source status is reported in `proxy_route_sources` as fresh, empty, stale,
+unavailable, or invalid; a source failure does not fail or erase Docker
+topology. File loading uses a bounded descriptor read and request budget.
+
+Each `proxy_routes` row contains provider and proxy identity, route ID,
+hostnames, a sanitized upstream scheme/host/port, source and freshness,
+enabled state, and resolution (`resolved`, `external`, `unresolved`, or
+`ambiguous`). Matching requires an explicit Docker network, an exact Docker
+interface IP, a running container and a matching TCP container port. Hostnames,
+container names, and similar values are never matching evidence. Shared
+addresses, duplicate route IDs, and multiple matching containers remain
+ambiguous. DNS upstreams remain unresolved because DNS is never queried and a
+hostname could be a Docker network alias. A numeric address inside a known
+Docker subnet without a unique running/port match is unresolved; an address
+outside the configured network's known subnets is external. Unsupported Traefik
+expressions receive a fixed diagnostic and are not interpreted. Routes are
+details only; they do not add Docker graph edges or change published-port data.
+The UI follows project and network filters through the resolved container.
+HTTP and TCP routes that reuse the same proxy and route ID are treated as
+ambiguous, so visibility intent cannot accidentally attach to either one.
+
+`proxy_route_visibility` is an explicit handoff for exposure reporting. Entries
+are keyed by `engine_id`, `provider`, `proxy_id`, and `route_id`, with
+`visibility` set to `lan_only` or `public`. Use the configured Engine ID;
+`default` remains an alias for the first configured Engine. Hostnames never
+imply visibility.
+The same values may be supplied as a JSON array in
+`DOCKER_WEB_PROXY_ROUTE_VISIBILITY`. Route/source payloads contain no provider
+credentials, and existing API authentication protects these fields.
+
+## Service exposure evidence
+
+`GET /api/topology` includes `exposures`, an array of independently classified
+Docker bindings and configured ingress routes. Each row has an `id`, `engine_id`,
+nullable resolved `container_id` and `container_name`, nullable `network_name`,
+`kind` (`binding` or `ingress`), `classification` (`loopback`, `lan`, `public`,
+`unknown`), concise `evidence`, `source`, and `freshness` (`current`, `metadata`,
+`unknown`). Docker host bindings retain the original `ports[]` data; ingress rows
+retain route hostname/upstream and the proxy route remains separately available
+in `proxy_routes[]`.
+
+Every row also has nullable tagged evidence fields. A Docker `binding` row sets
+`binding` and leaves `ingress` null; its typed data is `host_ip`,
+`published_port`, `private_port`, `protocol`, and `lan_cidr` (null when no
+configured LAN subnet matched). An `ingress` row sets `ingress` and leaves
+`binding` null; it includes provider, proxy and route IDs, hostnames, upstream
+scheme/host/port, configured network, diagnostic, source provenance, and route
+freshness. Unresolved ingress rows have a null container identity and remain
+visible as unattached evidence under the Unknown filter; they are not assigned
+to a guessed container.
+
+A current loopback bind is classified `loopback`. A current specific host address
+is `lan` only when it matches a LAN subnet configured for that same Engine.
+Subnets from the Engine's LAN configuration are used directly; the optional
+`DOCKER_WEB_EXPOSURE_LAN_NETWORKS` JSON array remains available for additional
+per-engine CIDRs, for example
+`[{"engine_id":"alpha","cidr":"192.168.1.0/24"}]`. `default` remains an
+alias for the first configured Engine. Unspecified IPv4/IPv6 addresses
+(including IPv4-mapped IPv6 forms) are always `unknown`, even when a configured
+CIDR is broad; a CIDR must use the same address family as the specific binding.
+Other addresses and missing address information are `unknown`.
+
+Ingress is classified `lan` or `public` only when the matching route has explicit
+visibility intent in `proxy_route_visibility`, is enabled, fresh, uniquely
+resolved to an active container, and its configured route source is available.
+Ambiguous routes and duplicate configured proxy identities have no effective
+visibility intent and remain `unknown`. A route from an inactive Traefik label
+owner is retained as stale metadata and cannot inherit a live backend resolution.
+A failed route source is reported in `proxy_route_sources`; known Docker binding
+rows remain available independently. Inactive Docker port rows, when returned
+by Docker, are retained as metadata and classify `unknown`. Docker can omit port
+rows for stopped containers, so their absence is not evidence that no prior
+binding existed.
+
+Exposure categories describe configuration evidence only. The service does not
+probe sockets, firewalls, host routing, cloud ingress, or external reachability.
+A wildcard bind alone does not establish LAN or public access. Multiple binding
+and ingress rows remain separate so one route cannot promote a separate Docker
+binding. When filtering by network, Docker bindings follow their container's
+network membership; ingress evidence follows only its configured proxy network.
+
+## Host network listener evidence
+
+`GET /api/topology` returns `host_listener_sources` and `host_listeners` separately
+from `containers[].ports` and `exposures`. The feature is opt-in. Configure at
+most one observer snapshot per Engine. `engine_id: "default"` is a compatibility
+alias for the first configured Engine; otherwise use an exact configured Engine
+ID. Snapshot `engine_id` values always use the actual Engine ID. The implicit
+local Engine ID is `local`.
+
+```yaml
+host_listener_sources:
+  - engine_id: default
+    path: /run/docker-web/listeners.json
+```
+The default Compose deployment does not require this directory. To opt in,
+create a user-owned Compose override and a directory for observer output:
+
+```yaml
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./host-listeners
+        target: /run/docker-web
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Then configure the source path in `deploy/config/config.yaml` and start
+Compose with both files. Do not mount `/proc` or give the backend extra Docker
+or host privileges. The equivalent
+environment override is `DOCKER_WEB_HOST_LISTENER_SOURCES`, a JSON array.
+
+Snapshots are atomically replaced JSON documents with schema version 1 and the
+shape `{schema_version, engine_id, generated_at, status, listeners}`. `status`
+is `available` or `unavailable`. Each listener record contains
+`container_id`, `container_started_at`, `pid`, `process_started_at`,
+`namespace_id`, `protocol`, `address`, `address_family`, `port`, and
+`socket_state` (`tcp_listen` or `udp_bound`). A producer should set both
+container fields to null when ownership cannot be resolved uniquely and must
+verify process start identity around socket ownership collection. TCP LISTEN
+and UDP bound sockets are distinct states. The backend accepts files up to
+256 KiB and 1024 rows, requires an RFC3339 timestamp no more than 120 seconds
+old or 30 seconds in the future, and reads only regular files through a bounded
+loader. Missing, stale, malformed, oversized, FIFO, or wrong-engine snapshots
+are reported as `unavailable`; one invalid row makes the snapshot unavailable.
+
+Source states are `unavailable`, `unknown`, and `observed`. A source is
+unavailable while its owning Engine is offline. `observed` with an
+empty `host_listeners` array means the observer successfully reported no
+listeners. A valid record with no unique owner, ambiguous ownership, no current
+container, or failed lifecycle corroboration is retained as a detached row and
+sets source state to `unknown`. The API exposes an observer container ID only
+when it belongs to the source Engine, matches a current host-network container,
+and its
+`container_started_at` exactly matches the narrow Docker inspect `State.StartedAt`
+projection. Lifecycle and exposed-port hints use the same bounded per-engine
+inspect cache as health; unavailable lifecycle evidence never attributes a row. Process
+start time must not be later than the snapshot sample time. If it predates the
+container `StartedAt` by more than one second, the row is detached as unknown;
+this allowance covers process clock/tick rounding only. Exact duplicate records
+for the same coherent process and owner collapse to one row. Conflicting duplicate
+bind tuples are detached as unknown. These checks prevent stale records from
+being carried across a quick container replacement.
+
+Every row includes engine, nullable container ID/name, protocol, bind address,
+address family, port, provenance (`observed`, `configured`, or `estimated`),
+attribution (`attributed` or `unknown`), optional socket state, sample time, and
+description. A bind address describes the socket only; it does not imply that
+the address is externally reachable. Unknown attribution is never guessed.
+
+Explicit hints are configured with `host_listener_hints`, for example:
+
+```yaml
+host_listener_hints:
+  - engine_id: default
+    container_name: media-server
+    protocol: tcp
+    address: 127.0.0.1
+    port: 8123
+    description: Operator supplied hint
+```
+
+Each hint requires exactly one selector, either a full lowercase raw container
+ID or an exact stable container name, and is scoped to its stated Engine. Name
+hints remain configured across container replacement. A hint only gains a
+container association when exactly one current host-network container on that
+Engine matches; otherwise its row remains unknown.
+Set `DOCKER_WEB_HOST_LISTENER_HINTS` to supply the same array through the
+environment.
+
+Docker exposed-port metadata may be included as `estimated` rows only when
+`host_listener_estimates_enabled: true` (or
+`DOCKER_WEB_HOST_LISTENER_ESTIMATES_ENABLED=true`). Estimates are disabled by
+default, have a null bind address, and never count as published mappings or
+observed listeners. The UI clears observer rows when the 120-second sample
+window expires, even when topology polling is configured less frequently.
+Project and network filters follow known container attribution; detached rows
+are omitted while a project, network, search, or published-only filter is
+active.

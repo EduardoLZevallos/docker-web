@@ -90,14 +90,6 @@ impl LogStreamState {
     }
 }
 
-/// Return whether a path segment is a full lowercase hexadecimal Docker ID.
-pub fn is_valid_container_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-}
-
 /// Return whether a token has the shape of an RFC3339 timestamp.
 ///
 /// Full calendar validation is unnecessary here: Docker prefixes timestamps
@@ -178,29 +170,6 @@ pub(crate) fn parse_log_chunk(chunk: &str, stream: &str) -> Vec<LogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn is_valid_container_id_full_lowercase_hex_accepts_valid_and_rejects_invalid() {
-        // GIVEN full IDs that differ only in length, case, or alphabet.
-        let valid = "0123456789abcdef".repeat(4);
-        let invalid = [
-            String::new(),
-            "a".repeat(63),
-            "a".repeat(65),
-            "A".repeat(64),
-            format!("{}g", "a".repeat(63)),
-        ];
-
-        // WHEN each candidate is validated.
-        // THEN only the 64-character lowercase hex value is accepted.
-        assert!(is_valid_container_id(&valid));
-        for candidate in invalid {
-            assert!(
-                !is_valid_container_id(&candidate),
-                "expected invalid container id: {candidate:?}"
-            );
-        }
-    }
 
     #[test]
     fn parse_log_chunk_rfc3339_first_token_becomes_timestamp() {
