@@ -356,6 +356,23 @@ async fn container_logs_empty_invalid_unsupported_and_removed_are_explicit() {
                 assert_eq!(body["code"], "invalid_request", "tail={tail}: {body}");
             }
 
+            // WHEN history or follow receives an ambiguous query or an unknown engine
+            for suffix in ["logs", "logs/stream"] {
+                let path = format!("/api/containers/{}/{suffix}", empty.id);
+                let (status, body) = h.get(&format!("{path}?tail=1&tail=2")).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body}");
+                assert_eq!(body["code"], "invalid_request");
+
+                let (status, body) = h.get(&format!("{path}?engine_id=missing")).await;
+                assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {body}");
+                assert_eq!(body["code"], "container_not_found");
+            }
+            let invalid_follow_tail = format!("/api/containers/{}/logs/stream?tail=1001", empty.id);
+            let (status, body) = h.get(&invalid_follow_tail).await;
+            // THEN invalid follow requests fail before the NDJSON stream is committed.
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert_eq!(body["code"], "invalid_request");
+
             // WHEN history is requested for the unsupported logging driver
             let unsupported_path = format!("/api/containers/{}/logs?tail=200", unsupported.id);
             let (status, unsupported_body) = h.get(&unsupported_path).await;
