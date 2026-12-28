@@ -211,4 +211,82 @@ test.describe('live container logs', () => {
     );
     await expect(page.getByTestId('container-logs-follow-toggle')).toBeEnabled();
   });
+
+  test('container_logs_live_burst_retains_recent_lines_and_allows_scroll_navigation', async ({
+    page, docker, e2eEnvironment,
+  }) => {
+    // GIVEN a container with scrollable history and a burst released by a trigger file
+    const burst = [
+      'seq 1 80',
+      'echo history-ready',
+      'while [ ! -f /tmp/log-burst ]; do sleep 0.1; done',
+      'seq 1 1400 | sed "s/^/burst-/"',
+      'awk \'BEGIN { printf "stderr-marker "; for (i=0; i<8177; i++) printf "a"; print "猫" }\' >&2',
+      'echo burst-end',
+      'sleep 3600',
+    ].join('; ');
+    const container = await docker.createContainer('logs-burst', { command: ['sh', '-c', burst] });
+    await waitForContainerOutput(e2eEnvironment, container.id, 'history-ready');
+    await openApp(page);
+    await openContainerLogs(page, container.id);
+
+    // WHEN the viewer is scrolled back and the user jumps to the current output
+    const list = page.getByTestId('container-logs-list');
+    await expect(list).toContainText('history-ready');
+    const scroll = page.getByRole('region', { name: 'Container log output' });
+    await scroll.evaluate((element) => { element.scrollTop = 0; });
+    const jump = page.getByRole('button', { name: 'Jump to latest' });
+    await expect(jump).toBeVisible();
+    await jump.click();
+    await expect(jump).toBeHidden();
+
+    // WHEN the container emits a large burst while following
+    await page.getByTestId('container-logs-follow-toggle').click();
+    await expect(page.getByTestId('container-logs-status')).toContainText('Following');
+    innerDocker(e2eEnvironment, ['exec', container.id, 'touch', '/tmp/log-burst']);
+
+    // THEN older lines are evicted and the long stderr line remains visibly truncated
+    await expect(list).toContainText('burst-end');
+    await expect(list).not.toContainText('history-ready');
+    expect(await list.getByTestId('container-log-line').count()).toBeLessThanOrEqual(1000);
+    await expect(page.getByTestId('container-logs-dropped')).toBeVisible();
+    const stderr = list.getByTestId('container-log-line').filter({ hasText: 'stderr-marker' });
+    await expect(stderr).toHaveAttribute('data-stream', 'stderr');
+    await expect(stderr.getByTestId('container-logs-line-truncated')).toBeVisible();
+  });
+
+  test('container_logs_disconnected_requests_can_retry_and_idle_follow_closes_on_exit', async ({
+    page, docker, e2eEnvironment,
+  }) => {
+    // GIVEN an idle Docker container and a one-time network failure for history and follow
+    const container = await docker.createContainer('logs-retry', {
+      command: ['sh', '-c', 'sleep 3600'],
+    });
+    const historyRoute = `**/api/containers/${container.id}/logs?*`;
+    const streamRoute = `**/api/containers/${container.id}/logs/stream?*`;
+    await page.route(historyRoute, (route) => route.abort(), { times: 1 });
+    await page.route(streamRoute, (route) => route.abort(), { times: 1 });
+    await openApp(page);
+    await openContainerLogs(page, container.id);
+
+    // WHEN the errors are retried, history and a heartbeat are read from the real backend
+    const error = page.getByTestId('container-logs-error');
+    const retry = error.getByRole('button', { name: 'Retry', exact: true });
+    await expect(error).toBeVisible();
+    await retry.click();
+    await expect(page.getByTestId('container-logs-empty')).toBeVisible();
+    const follow = page.getByTestId('container-logs-follow-toggle');
+    await follow.click();
+    await expect(follow).toHaveText('Retry follow');
+    await retry.click();
+    await expect(page.getByTestId('container-logs-status')).toHaveText(
+      'Following. Waiting for new output.', { timeout: 22_000 },
+    );
+
+    // THEN stopping the selected container ends follow while keeping history accessible
+    innerDocker(e2eEnvironment, ['kill', container.id]);
+    await expect(follow).toBeDisabled();
+    await expect(page.getByTestId('container-logs-follow-disabled')).toBeVisible();
+    await expect(page.getByTestId('container-logs-empty')).toBeVisible();
+  });
 });
