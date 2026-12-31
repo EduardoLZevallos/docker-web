@@ -1424,7 +1424,9 @@ impl DockerClient {
             .and_then(serde_json::Value::as_array);
         let mut result = HashMap::new();
         for key in keys {
-            let matches: Vec<_> = env.into_iter().flatten()
+            let matches: Vec<_> = env
+                .into_iter()
+                .flatten()
                 .filter_map(serde_json::Value::as_str)
                 .filter_map(|entry| entry.split_once('='))
                 .filter(|(name, _)| *name == key)
