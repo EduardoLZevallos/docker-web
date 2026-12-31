@@ -624,7 +624,16 @@ topology. File loading uses a bounded descriptor read and request budget.
 Each `proxy_routes` row contains provider and proxy identity, route ID,
 hostnames, a sanitized upstream scheme/host/port, source and freshness,
 enabled state, and resolution (`resolved`, `external`, `unresolved`, or
-`ambiguous`). Matching requires an explicit Docker network, an exact Docker
+`ambiguous`). `engine_id` remains the source Engine. `backend` is nullable and
+contains the target Engine and topology container ID, plus either a full
+network ID for `docker_network_address` evidence or published binding details
+for `published_host_binding`. Existing same-Engine container fields remain
+populated for attachment matches; cross-Engine published matches leave those
+legacy source-Engine fields null. `proxy_route_sources` includes `proxy_id`
+for provider source status. Matching source freshness uses Engine, provider,
+and proxy ID together.
+
+Matching requires an explicit Docker network, an exact Docker
 interface IP, a running container and a matching TCP container port. Hostnames,
 container names, and similar values are never matching evidence. Shared
 addresses, duplicate route IDs, and multiple matching containers remain
@@ -633,8 +642,15 @@ hostname could be a Docker network alias. A numeric address inside a known
 Docker subnet without a unique running/port match is unresolved; an address
 outside the configured network's known subnets is external. Unsupported Traefik
 expressions receive a fixed diagnostic and are not interpreted. Routes are
-details only; they do not add Docker graph edges or change published-port data.
-The UI follows project and network filters through the resolved container.
+details only unless the Graph's opt-in Ingress paths toggle is enabled. That
+overlay shows configured hostname-to-proxy-to-backend paths and does not imply
+traffic or reachability. External numeric upstreams can match a unique
+configured Engine LAN address and published TCP binding. Exact normalized host
+bindings and same-family wildcard bindings are accepted; duplicate Engine
+addresses, multiple owners, and conflicting private ports stay ambiguous.
+Published-port rows remain independent of ingress route classification. The UI
+follows host, project, and network filters through backend identity; network
+filters retain only same-Engine Docker attachment matches.
 HTTP and TCP routes that reuse the same proxy and route ID are treated as
 ambiguous, so visibility intent cannot accidentally attach to either one.
 

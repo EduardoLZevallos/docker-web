@@ -45,11 +45,44 @@ pub struct ProxyRoute {
     pub container_name: Option<String>,
     /// Docker network used for target resolution.
     pub network_name: Option<String>,
+    /// Current backend identity and the evidence used to match it.
+    pub backend: Option<ProxyRouteBackend>,
+    /// Whether this route has a literal provider-supplied IP upstream.
+    #[serde(skip)]
+    pub published_lookup_allowed: bool,
+    #[serde(skip)]
+    matched_network_id: Option<String>,
     /// Fixed, sanitized explanation when a route cannot be interpreted.
     pub diagnostic: Option<String>,
     /// Explicit visibility intent supplied by the operator.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+/// Backend evidence for an ingress route.
+pub struct ProxyRouteBackend {
+    /// Stable Engine containing the backend.
+    pub engine_id: String,
+    /// Full topology container identifier.
+    pub container_id: String,
+    /// Container display name.
+    pub container_name: String,
+    /// Full topology network identifier for an attachment match.
+    pub network_id: Option<String>,
+    /// Kind of evidence used to find the backend.
+    pub match_kind: String,
+    /// Published host binding evidence, absent for attachment matches.
+    pub binding: Option<PublishedBindingEvidence>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+/// Published port binding that matched an external upstream.
+pub struct PublishedBindingEvidence {
+    pub host_ip: String,
+    pub published_port: u16,
+    pub private_port: u16,
+    pub bind_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +103,8 @@ pub struct ProxyRouteSourceStatus {
     pub engine_id: String,
     /// Supported provider key.
     pub provider: String,
+    /// Configured proxy identity, absent for generic loader failures.
+    pub proxy_id: Option<String>,
     /// Sanitized source description.
     pub source: String,
     /// Freshness or failure classification.
@@ -101,6 +136,13 @@ struct NpmProxyHost {
     path: Option<String>,
 }
 
+struct ResolveResult {
+    resolution: String,
+    container: Option<(String, String)>,
+    network_name: Option<String>,
+    network_id: Option<String>,
+}
+
 /// Collect configured provider sources and conservatively resolve targets against one snapshot.
 pub fn collect(
     sources: &[ProxyRouteSource],
@@ -121,6 +163,7 @@ pub fn collect(
                     statuses.push(ProxyRouteSourceStatus {
                         engine_id: engine_id.into(),
                         provider: source.provider.clone(),
+                        proxy_id: Some(proxy_id.into()),
                         source: format!(
                             "Docker labels ({})",
                             source.proxy_id.as_deref().unwrap_or("traefik")
@@ -142,6 +185,7 @@ pub fn collect(
                 );
                 statuses.push(ProxyRouteSourceStatus {
                     provider: source.provider.clone(),
+                    proxy_id: Some(proxy_id.into()),
                     engine_id: engine_id.into(),
                     source: format!("Docker labels ({proxy_id})"),
                     state: if found { "fresh" } else { "empty" }.into(),
@@ -204,8 +248,24 @@ pub fn collect(
             route.resolution = "ambiguous".into();
             route.container_id = None;
             route.container_name = None;
+            route.backend = None;
             route.visibility = None;
             route.diagnostic = Some("Duplicate route identifier across configured sources.".into());
+        }
+        if route.enabled
+            && route.freshness == "fresh"
+            && route.resolution == "resolved"
+            && let (Some(container_id), Some(container_name)) =
+                (route.container_id.as_ref(), route.container_name.as_ref())
+        {
+            route.backend = Some(ProxyRouteBackend {
+                engine_id: route.engine_id.clone(),
+                container_id: container_id.clone(),
+                container_name: container_name.clone(),
+                network_id: route.matched_network_id.clone(),
+                match_kind: "docker_network_address".into(),
+                binding: None,
+            });
         }
     }
     routes.sort_by(|left, right| {
@@ -232,6 +292,7 @@ fn collect_npm(
     let invalid = |state: &str, diagnostic: &str| ProxyRouteSourceStatus {
         engine_id: engine_id.into(),
         provider: "nginx_proxy_manager".into(),
+        proxy_id: Some(proxy_id.into()),
         source: source_label.clone(),
         state: state.into(),
         observed_at: None,
@@ -347,7 +408,7 @@ fn collect_npm(
             .filter(|hostname| seen_hostnames.insert(hostname.clone()))
             .collect::<Vec<_>>();
         hostnames.sort_unstable();
-        let (mut resolution, mut container_id, mut container_name, network_name) = if host.enabled {
+        let mut resolved = if host.enabled {
             resolve(
                 &host.forward_host,
                 host.forward_port,
@@ -356,16 +417,27 @@ fn collect_npm(
                 networks,
             )
         } else {
-            ("unresolved".into(), None, None, network.map(str::to_owned))
+            ResolveResult {
+                resolution: "unresolved".into(),
+                container: None,
+                network_name: network.map(str::to_owned),
+                network_id: None,
+            }
         };
         let duplicate_id = id_counts.get(&id).is_some_and(|count| *count > 1);
+        let published_lookup_allowed = host.forward_host.parse::<IpAddr>().is_ok();
         let visibility_conflict =
             visibility_conflicts(visibility, engine_id, "nginx_proxy_manager", proxy_id, &id);
         if duplicate_id {
-            resolution = "ambiguous".into();
-            container_id = None;
-            container_name = None;
+            resolved.resolution = "ambiguous".into();
+            resolved.container = None;
+            resolved.network_id = None;
         }
+        let resolution = resolved.resolution;
+        let (container_id, container_name) = resolved
+            .container
+            .map_or((None, None), |(id, name)| (Some(id), Some(name)));
+        let network_name = resolved.network_name;
         routes.push(ProxyRoute {
             engine_id: engine_id.into(),
             id: id.clone(),
@@ -384,6 +456,9 @@ fn collect_npm(
             container_id,
             container_name,
             network_name,
+            backend: None,
+            published_lookup_allowed,
+            matched_network_id: resolved.network_id,
             diagnostic: if visibility_conflict {
                 Some("Conflicting configured visibility intent; route classification remains unknown.".into())
             } else { duplicate_id
@@ -408,6 +483,7 @@ fn collect_npm(
     let status = ProxyRouteSourceStatus {
         engine_id: engine_id.into(),
         provider: "nginx_proxy_manager".into(),
+        proxy_id: Some(proxy_id.into()),
         source: source_label,
         state: if valid_rows == 0 && source_has_rows {
             "invalid"
@@ -523,89 +599,119 @@ fn collect_traefik(
             let host = raw_url.and_then(|url| parse_safe_target(url));
             let port = raw_port.and_then(|port| port.parse::<u16>().ok());
             let network = labels.get("traefik.docker.network").cloned();
-            let (mut up_host, scheme, mut up_port, mut resolution, mut matched, matched_network) =
-                if raw_url.is_some()
-                    && (host.is_none() || raw_port.is_some() || raw_scheme.is_some())
-                {
-                    (
+            let (
+                mut up_host,
+                scheme,
+                mut up_port,
+                mut resolution,
+                mut matched,
+                matched_network,
+                mut matched_network_id,
+            ) = if raw_url.is_some()
+                && (host.is_none() || raw_port.is_some() || raw_scheme.is_some())
+            {
+                (
+                    String::new(),
+                    "http".into(),
+                    0,
+                    "unresolved".into(),
+                    None,
+                    network.clone(),
+                    None,
+                )
+            } else {
+                match (host, port) {
+                    (Some((scheme, host, Some(port))), None) => {
+                        let resolved =
+                            resolve(&host, port, network.as_deref(), containers, networks);
+                        (
+                            host,
+                            scheme,
+                            port,
+                            resolved.resolution,
+                            resolved.container,
+                            resolved.network_name,
+                            resolved.network_id,
+                        )
+                    }
+                    (Some((scheme, host, _)), _) => (
+                        host,
+                        scheme,
+                        0,
+                        "unresolved".into(),
+                        None,
+                        network.clone(),
+                        None,
+                    ),
+                    (None, Some(port)) if port > 0 => {
+                        let attached: Vec<_> = container
+                            .networks
+                            .iter()
+                            .filter(|(name, _)| {
+                                network
+                                    .as_deref()
+                                    .is_none_or(|wanted| wanted == name.as_str())
+                            })
+                            .collect();
+                        if attached.len() == 1 {
+                            let (network_name, attachment) = attached[0];
+                            let address = attachment
+                                .ipv4_address
+                                .as_deref()
+                                .or(attachment.ip_address.as_deref())
+                                .or(attachment.ipv6_address.as_deref())
+                                .unwrap_or_default();
+                            let resolved = if address.is_empty() {
+                                ResolveResult {
+                                    resolution: "unresolved".into(),
+                                    container: None,
+                                    network_name: Some(network_name.clone()),
+                                    network_id: None,
+                                }
+                            } else {
+                                resolve(address, port, Some(network_name), containers, networks)
+                            };
+                            (
+                                address.to_owned(),
+                                if protocol == "tcp" {
+                                    "tcp".into()
+                                } else {
+                                    labels.get(&(format!("traefik.{protocol}.services.{service_name}.loadbalancer.server.scheme"))).cloned().filter(|value| matches!(value.as_str(),"http"|"https")).unwrap_or_else(||"http".into())
+                                },
+                                port,
+                                resolved.resolution,
+                                resolved.container,
+                                resolved.network_name,
+                                resolved.network_id,
+                            )
+                        } else {
+                            (
+                                String::new(),
+                                "http".into(),
+                                port,
+                                if attached.is_empty() {
+                                    "unresolved"
+                                } else {
+                                    "ambiguous"
+                                }
+                                .into(),
+                                None,
+                                network.clone(),
+                                None,
+                            )
+                        }
+                    }
+                    _ => (
                         String::new(),
                         "http".into(),
                         0,
                         "unresolved".into(),
                         None,
                         network.clone(),
-                    )
-                } else {
-                    match (host, port) {
-                        (Some((scheme, host, Some(port))), None) => {
-                            let (res, id, name, net) =
-                                resolve(&host, port, network.as_deref(), containers, networks);
-                            (host, scheme, port, res, id.zip(name), net)
-                        }
-                        (Some((scheme, host, _)), _) => {
-                            (host, scheme, 0, "unresolved".into(), None, network.clone())
-                        }
-                        (None, Some(port)) if port > 0 => {
-                            let attached: Vec<_> = container
-                                .networks
-                                .iter()
-                                .filter(|(name, _)| {
-                                    network
-                                        .as_deref()
-                                        .is_none_or(|wanted| wanted == name.as_str())
-                                })
-                                .collect();
-                            if attached.len() == 1 {
-                                let (network_name, attachment) = attached[0];
-                                let address = attachment
-                                    .ipv4_address
-                                    .as_deref()
-                                    .or(attachment.ip_address.as_deref())
-                                    .or(attachment.ipv6_address.as_deref())
-                                    .unwrap_or_default();
-                                let (res, id, name, net) = if address.is_empty() {
-                                    ("unresolved".into(), None, None, Some(network_name.clone()))
-                                } else {
-                                    resolve(address, port, Some(network_name), containers, networks)
-                                };
-                                (
-                                    address.to_owned(),
-                                    if protocol == "tcp" {
-                                        "tcp".into()
-                                    } else {
-                                        labels.get(&(format!("traefik.{protocol}.services.{service_name}.loadbalancer.server.scheme"))).cloned().filter(|value| matches!(value.as_str(),"http"|"https")).unwrap_or_else(||"http".into())
-                                    },
-                                    port,
-                                    res,
-                                    id.zip(name),
-                                    net,
-                                )
-                            } else {
-                                (
-                                    String::new(),
-                                    "http".into(),
-                                    port,
-                                    if attached.is_empty() {
-                                        "unresolved"
-                                    } else {
-                                        "ambiguous"
-                                    }
-                                    .into(),
-                                    None,
-                                    network.clone(),
-                                )
-                            }
-                        }
-                        _ => (
-                            String::new(),
-                            "http".into(),
-                            0,
-                            "unresolved".into(),
-                            None,
-                            network.clone(),
-                        ),
-                    }
-                };
+                        None,
+                    ),
+                }
+            };
             any |= owner_current;
             let id = router.clone();
             let visibility_conflict =
@@ -618,16 +724,19 @@ fn collect_traefik(
             if !enabled || hosts.is_empty() {
                 resolution = "unresolved".into();
                 matched = None;
+                matched_network_id = None;
             }
             if !owner_current {
                 resolution = "unresolved".into();
                 matched = None;
+                matched_network_id = None;
                 up_host.clear();
                 up_port = 0;
             }
             if service_owner_count > 1 {
                 resolution = "ambiguous".into();
                 matched = None;
+                matched_network_id = None;
                 up_host.clear();
                 up_port = 0;
             }
@@ -637,6 +746,9 @@ fn collect_traefik(
             }
             let (container_id, container_name) =
                 matched.map_or((None, None), |(id, name)| (Some(id), Some(name)));
+            let published_lookup_allowed = raw_url.is_some()
+                && matches!(scheme.as_str(), "http" | "https")
+                && up_host.parse::<IpAddr>().is_ok();
             routes.push(ProxyRoute {
                 engine_id: engine_id.into(),
                 id: id.clone(),
@@ -655,6 +767,9 @@ fn collect_traefik(
                 container_id,
                 container_name,
                 network_name: matched_network,
+                backend: None,
+                published_lookup_allowed,
+                matched_network_id,
                 diagnostic: if visibility_conflict {
                     Some("Conflicting configured visibility intent; route classification remains unknown.".into())
                 } else if !owner_current {
@@ -701,23 +816,23 @@ fn resolve(
     network: Option<&str>,
     containers: &[ContainerInfo],
     networks: &[NetworkInfo],
-) -> (String, Option<String>, Option<String>, Option<String>) {
+) -> ResolveResult {
     let matching_networks: Vec<_> = networks
         .iter()
         .filter(|candidate| Some(candidate.name.as_str()) == network)
         .collect();
     if network.is_none() || matching_networks.len() != 1 {
-        return (
-            if matching_networks.len() > 1 {
+        return ResolveResult {
+            resolution: if matching_networks.len() > 1 {
                 "ambiguous"
             } else {
                 "unresolved"
             }
             .into(),
-            None,
-            None,
-            network.map(str::to_owned),
-        );
+            container: None,
+            network_name: network.map(str::to_owned),
+            network_id: None,
+        };
     }
     let selected_network = matching_networks[0];
     if selected_network
@@ -726,20 +841,20 @@ fn resolve(
         .is_none_or(|configs| configs.is_empty())
         && selected_network.subnet.is_none()
     {
-        return (
-            "unresolved".into(),
-            None,
-            None,
-            Some(selected_network.name.clone()),
-        );
+        return ResolveResult {
+            resolution: "unresolved".into(),
+            container: None,
+            network_name: Some(selected_network.name.clone()),
+            network_id: None,
+        };
     }
     let Ok(target_ip) = host.parse::<IpAddr>() else {
-        return (
-            "unresolved".into(),
-            None,
-            None,
-            Some(selected_network.name.clone()),
-        );
+        return ResolveResult {
+            resolution: "unresolved".into(),
+            container: None,
+            network_name: Some(selected_network.name.clone()),
+            network_id: None,
+        };
     };
     let configured_subnets: Vec<_> = selected_network
         .ipam_configs
@@ -751,12 +866,12 @@ fn resolve(
         .filter(|cidr| usable_cidr(cidr, target_ip))
         .collect();
     if configured_subnets.is_empty() {
-        return (
-            "unresolved".into(),
-            None,
-            None,
-            Some(selected_network.name.clone()),
-        );
+        return ResolveResult {
+            resolution: "unresolved".into(),
+            container: None,
+            network_name: Some(selected_network.name.clone()),
+            network_id: None,
+        };
     }
     // First establish unique ownership of the address; a port match cannot
     // disambiguate an address that multiple running containers claim.
@@ -788,51 +903,56 @@ fn resolve(
         })
         .collect();
     if owners.len() > 1 {
-        return (
-            "ambiguous".into(),
-            None,
-            None,
-            Some(selected_network.name.clone()),
-        );
+        return ResolveResult {
+            resolution: "ambiguous".into(),
+            container: None,
+            network_name: Some(selected_network.name.clone()),
+            network_id: Some(selected_network.id.clone()),
+        };
     }
     if owners.is_empty() {
         let known_local = configured_subnets
             .iter()
             .any(|cidr| cidr_contains(cidr, target_ip));
-        return (
-            if known_local {
+        return ResolveResult {
+            resolution: if known_local {
                 "unresolved"
             } else {
                 "external"
             }
             .into(),
-            None,
-            None,
-            Some(selected_network.name.clone()),
-        );
+            container: None,
+            network_name: Some(selected_network.name.clone()),
+            network_id: Some(selected_network.id.clone()),
+        };
     }
     let (container, matched_networks) = &owners[0];
     if matched_networks.len() != 1 {
-        return ("ambiguous".into(), None, None, None);
+        return ResolveResult {
+            resolution: "ambiguous".into(),
+            container: None,
+            network_name: None,
+            network_id: None,
+        };
     }
     if !container
         .ports
         .iter()
         .any(|binding| binding.private == port && binding.protocol.eq_ignore_ascii_case("tcp"))
     {
-        return (
-            "unresolved".into(),
-            None,
-            None,
-            Some(selected_network.name.clone()),
-        );
+        return ResolveResult {
+            resolution: "unresolved".into(),
+            container: None,
+            network_name: Some(selected_network.name.clone()),
+            network_id: Some(selected_network.id.clone()),
+        };
     }
-    (
-        "resolved".into(),
-        Some(container.id.clone()),
-        Some(container.name.clone()),
-        Some(matched_networks[0].clone()),
-    )
+    ResolveResult {
+        resolution: "resolved".into(),
+        container: Some((container.id.clone(), container.name.clone())),
+        network_name: Some(matched_networks[0].clone()),
+        network_id: Some(selected_network.id.clone()),
+    }
 }
 
 fn cidr_contains(cidr: &str, target: IpAddr) -> bool {

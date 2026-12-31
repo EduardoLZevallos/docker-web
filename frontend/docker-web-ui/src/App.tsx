@@ -83,6 +83,7 @@ function App() {
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
+  const [activeIngressRouteKey, setActiveIngressRouteKey] = useState<string | null>(null);
   const [selectionNotice, setSelectionNotice] = useState('');
   const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
   const [isRefreshing, setIsRefreshing] = useState(true);
@@ -130,10 +131,14 @@ function App() {
   }, []);
 
   const showRouteBackend = useCallback((route: ProxyRoute) => {
-    if (!route.container_id) return;
-    const container = topology?.containers.find((item) => item.id === route.container_id);
+    setActiveIngressRouteKey(JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id]));
+    const legacyFallback = route.backend === undefined && route.resolution === 'resolved' && route.freshness === 'fresh';
+    const backendId = route.backend?.container_id ?? (legacyFallback ? route.container_id : null);
+    const backendEngine = route.backend?.engine_id ?? route.engine_id;
+    if (!backendId) return;
+    const container = topology?.containers.find((item) => item.id === backendId);
     setQuery('');
-    setHostId(route.engine_id);
+    setHostId(backendEngine);
     setNetworkId('');
     setProjectKey(container?.compose_project
       ? composeProjectKey(container.host_id ?? null, container.compose_project)
@@ -141,7 +146,7 @@ function App() {
     setPublishedOnly(false);
     setExposureFilter('all');
     setProfileStateFilter('all');
-    setSelection({ kind: 'container', id: route.container_id, hostId: route.engine_id });
+    setSelection({ kind: 'container', id: backendId, hostId: backendEngine });
     setSelectionNotice(`Showing ${container?.name ?? route.container_name ?? 'container'} from the reverse proxy route.`);
   }, [topology]);
 
@@ -729,9 +734,8 @@ function App() {
   const topologySummary = filtersActive
     ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${volumeTotal}${plannedSummary}`
     : `${containerTotal} · ${networkTotal}${volumeTotal}${plannedSummary}`;
-  const routeEngineId = topology?.proxy_route_sources[0]?.engine_id;
   const routeInventoryAvailable = Boolean(
-    !topologyError && routeEngineId && topology?.hosts.some((host) => host.id === routeEngineId && host.online),
+    !topologyError && topology?.proxy_route_sources.some((source) => topology.hosts.some((host) => host.id === source.engine_id && host.online)),
   );
 
   return (
@@ -902,12 +906,14 @@ function App() {
               <button type="button" aria-pressed={topologyView === 'table'} onClick={() => setTopologyView('table')}>Table</button>
             </div>
             {topologyView === 'graph' ? <GraphVisualization
-              topology={display?.topology ?? null}
+              topology={topologyError ? null : display?.topology ?? null}
               theme={theme}
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
               layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${exposureFilter}|${profileStateFilter}`}
+              activeIngressKey={activeIngressRouteKey}
+              onIngressSelect={setActiveIngressRouteKey}
             /> : <TopologyTable
               containers={display?.topology.containers ?? []}
               exposures={display?.topology.exposures ?? []}

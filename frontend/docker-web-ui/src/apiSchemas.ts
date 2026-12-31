@@ -143,12 +143,19 @@ const proxyRouteSchema = v.object({
   container_id: nullableString,
   container_name: nullableString,
   network_name: nullableString,
+  backend: v.optional(v.nullable(v.object({
+    engine_id: v.string(), container_id: v.string(), container_name: v.string(),
+    network_id: nullableString,
+    match_kind: v.picklist(['docker_network_address', 'published_host_binding']),
+    binding: v.nullable(v.object({ host_ip: v.string(), published_port: v.number(), private_port: v.number(), bind_kind: v.picklist(['exact', 'wildcard']) })),
+  }))),
   diagnostic: optionalNullableString,
   visibility: v.optional(v.nullable(proxyVisibilitySchema), null),
 });
 const proxyRouteSourceSchema = v.object({
   engine_id: v.string(),
   provider: v.union([proxyProviderSchema, v.literal('configured')]),
+  proxy_id: v.optional(nullableString),
   source: v.string(),
   state: v.picklist(['disabled', 'empty', 'fresh', 'stale', 'unavailable', 'invalid']),
   observed_at: nullableString,
@@ -189,6 +196,11 @@ const exposureSchema = v.object({
     diagnostic: nullableString,
     route_freshness: v.string(),
     source: v.string(),
+    backend: v.optional(v.nullable(v.object({
+      engine_id: v.string(), container_id: v.string(), container_name: v.string(), network_id: nullableString,
+      match_kind: v.picklist(['docker_network_address', 'published_host_binding']),
+      binding: v.nullable(v.object({ host_ip: v.string(), published_port: v.number(), private_port: v.number(), bind_kind: v.picklist(['exact', 'wildcard']) })),
+    }))),
   })),
 });
 export type Exposure = v.InferOutput<typeof exposureSchema>;

@@ -155,12 +155,19 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
 
     // WHEN the browser opens topology and follows a route whose upstream is matched
     await openAppShell(page);
+    const ingressToggle = page.getByRole('checkbox', { name: 'Ingress paths' });
+    await expect(ingressToggle).not.toBeChecked();
+    const ordinaryGraph = await page.evaluate(() => window.__DOCKER_WEB_GRAPH__?.getSnapshot());
+    expect(ordinaryGraph?.edges.some((edge) => edge.kind.startsWith('ingress-'))).toBe(false);
+    await ingressToggle.check();
+    await expect.poll(async () => page.evaluate(() => window.__DOCKER_WEB_GRAPH__?.getSnapshot().edges.some((edge) => edge.kind === 'ingress-host-proxy'))).toBe(true);
     const routes = page.getByRole('region', { name: 'Reverse proxy routes' });
     await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('outside-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('disabled-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('ambiguous-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('198.51.100.23:443', { exact: false })).toBeVisible();
+    await routes.getByRole('button', { name: 'Show ingress path' }).first().click();
     await routes.getByRole('button', { name: new RegExp(`Show ${backend.name}`) }).first().click();
     await expect(page.getByTestId('details-container-id')).toHaveText(backend.id);
 

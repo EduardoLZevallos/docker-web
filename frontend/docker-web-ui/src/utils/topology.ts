@@ -283,19 +283,22 @@ export function filterTopology(
     networksByHostAndName.set(key, matches);
   }
   const scopedExposures = scopedTopology.exposures.filter((row) => {
-    const rowContainer = row.container_id ? containerById.get(row.container_id) : undefined;
-    if (row.engine_id !== (hostId || row.engine_id)) return false;
-    if (row.container_id && !rowContainer) return false;
+    const backend = row.ingress?.backend;
+    const rowContainerId = backend?.container_id ?? row.container_id;
+    const rowContainer = rowContainerId ? containerById.get(rowContainerId) : undefined;
+    const rowEngineId = backend?.engine_id ?? row.engine_id;
+    if (rowEngineId !== (hostId || rowEngineId)) return false;
+    if (rowContainerId && !rowContainer) return false;
     if (projectKey && (!rowContainer || composeProjectKey(rowContainer.host_id, rowContainer.compose_project ?? '') !== projectKey)) return false;
     if (publishedOnly && (!rowContainer || !hasCurrentPublishedBinding(rowContainer))) return false;
     if (selectedNetwork) {
+      if (row.kind === 'ingress') {
+        if (backend?.match_kind !== 'docker_network_address' || backend.engine_id !== (selectedNetwork.host_id ?? 'local') || backend.network_id !== selectedNetwork.id) return false;
+        return true;
+      }
       if (row.engine_id !== (selectedNetwork.host_id ?? 'local')) return false;
       if (rowContainer) {
         if (!containerIsMemberOfNetwork(scopedTopology, rowContainer.id, selectedNetwork.id)) return false;
-        if (row.kind === 'ingress' && (
-          row.network_name !== selectedNetwork.name ||
-          networksByHostAndName.get(JSON.stringify([row.engine_id, row.network_name]))?.length !== 1
-        )) return false;
       } else {
         const sameEngineNetworks = networksByHostAndName.get(JSON.stringify([row.engine_id, row.network_name])) ?? [];
         if (sameEngineNetworks.length !== 1 || sameEngineNetworks[0].id !== selectedNetwork.id) return false;
@@ -306,16 +309,17 @@ export function filterTopology(
   });
   const visibleRouteContainers = new Map(scopedExposures.flatMap((row) => row.ingress ? [[JSON.stringify([
     row.engine_id, row.ingress.provider, row.ingress.proxy_id, row.ingress.route_id,
-  ]), row.container_id] as const] : []));
+  ]), row.ingress.backend?.container_id ?? (row.ingress.backend === undefined ? row.container_id : null)] as const] : []));
   const visibleRoutes = scopedTopology.proxy_routes.filter((route) =>
     visibleRouteContainers.has(JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id])),
   );
   const exposuresByContainer = new Map<string, Set<string>>();
   for (const exposure of scopedExposures) {
-    if (!exposure.container_id) continue;
-    const classifications = exposuresByContainer.get(exposure.container_id) ?? new Set<string>();
+    const targetId = exposure.ingress?.backend?.container_id ?? exposure.container_id;
+    if (!targetId) continue;
+    const classifications = exposuresByContainer.get(targetId) ?? new Set<string>();
     classifications.add(exposure.classification);
-    exposuresByContainer.set(exposure.container_id, classifications);
+    exposuresByContainer.set(targetId, classifications);
   }
   const plannedServices = scopedTopology.planned_services.filter((service) =>
     (!projectKey || composeProjectKey(service.host_id, service.project) === projectKey) &&
@@ -487,7 +491,8 @@ export function filterTopology(
         const containerId = visibleRouteContainers.get(JSON.stringify([
           route.engine_id, route.provider, route.proxy_id, route.id,
         ]));
-        return !containerId || matchedContainerIds.has(containerId);
+        const requiresResolvedBackend = Boolean(hostId || projectKey || publishedOnly || networkId || exposureFilter !== 'all');
+        return containerId ? matchedContainerIds.has(containerId) : !requiresResolvedBackend;
       }),
     },
     active,
