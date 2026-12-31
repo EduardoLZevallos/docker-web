@@ -101,7 +101,12 @@ export default function ProjectLogs({ engineId, project, availableServices, onCl
     return { rows: rows.slice(start), dropped: start > 0 || history.truncated };
   }, [history, search, serviceFilter, sourceFilter, stream]);
 
-  const stopFollow = () => { followRef.current?.abort(); followRef.current = null; setFollowing(false); };
+  const stopFollow = () => {
+    followRef.current?.abort();
+    followRef.current = null;
+    setFollowing(false);
+    setFollowMessage('');
+  };
   const startFollow = async () => {
     stopFollow();
     const controller = new AbortController();
@@ -112,7 +117,13 @@ export default function ProjectLogs({ engineId, project, availableServices, onCl
     let terminal = false;
     try {
       await streamProjectLogs(engineId, project, { services: requestedService ? [requestedService] : [], signal: controller.signal, onEvent: (event: ProjectFollowEvent) => {
-        if (event.type === 'start') setLiveSources((current) => [...current.filter((source) => !event.sources.some((item) => item.container_id === source.container_id)), ...event.sources.map((source) => ({ ...source, state: 'ok' as const }))]);
+        if (event.type === 'start') {
+          setFollowMessage('');
+          setLiveSources((current) => [
+            ...current.filter((source) => !event.sources.some((item) => item.container_id === source.container_id)),
+            ...event.sources.map((source) => ({ ...source, state: 'ok' as const })),
+          ]);
+        }
         else if (event.type === 'source_status') setLiveStatuses((current) => ({ ...current, [event.container_id]: event.state }));
         else if (event.type === 'line') appendLiveRow({ ...event, session: nextSession });
         else if (event.type === 'end') { terminal = true; setFollowMessage(`Follow ended: ${event.reason.replaceAll('_', ' ')}.`); }
@@ -168,7 +179,7 @@ export default function ProjectLogs({ engineId, project, availableServices, onCl
       <div><h2>Project logs</h2><p>{project} · Engine {engineId}</p></div>
       <div className="project-logs-actions">
         <button type="button" onClick={() => void refresh()} disabled={loading}>Refresh history</button>
-        <button type="button" onClick={() => following ? stopFollow() : void startFollow()}>{following ? 'Stop follow' : 'Restart follow'}</button>
+        <button type="button" onClick={() => following ? stopFollow() : void startFollow()}>{following ? 'Stop follow' : session === 0 ? 'Start follow' : 'Restart follow'}</button>
         <button type="button" onClick={onClose}>Close</button>
       </div>
     </header>

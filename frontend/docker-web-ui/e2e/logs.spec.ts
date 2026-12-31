@@ -50,7 +50,7 @@ test.describe('live container logs', () => {
     // GIVEN a running Compose service that emits a source-specific live marker.
     const project = `project-follow-${Date.now()}`;
     const otherProject = `project-other-${Date.now()}`;
-    await docker.createContainer('project-follow-api', { composeProject: project, composeService: 'api', command: ['sh', '-c', 'while true; do echo project-live-marker; sleep 0.2; done'] });
+    const source = await docker.createContainer('project-follow-api', { composeProject: project, composeService: 'api', command: ['sh', '-c', 'while true; do echo project-live-marker; sleep 0.2; done'] });
     await docker.createContainer('project-follow-other', { composeProject: otherProject, composeService: 'worker', command: ['sh', '-c', 'echo other-scope-marker; sleep 3600'] });
 
     // WHEN project logs are opened and follow is restarted for that scope.
@@ -58,16 +58,21 @@ test.describe('live container logs', () => {
     await page.getByTestId('project-filter').selectOption({ label: project });
     await page.getByRole('button', { name: new RegExp(`Project logs for ${project}`) }).click();
     const viewer = page.getByTestId('project-logs');
-    await viewer.getByRole('button', { name: 'Restart follow' }).click();
-    await expect(viewer).toContainText('project-live-marker');
+    await viewer.getByRole('button', { name: 'Start follow' }).click();
+    const firstFollow = viewer.getByRole('region', { name: 'Live follow session 1' });
+    await expect(firstFollow).toContainText('project-live-marker');
 
     // THEN live rows retain their Engine/project source labels, session boundary, and selected scope.
-    await expect(viewer).toContainText('Live follow session 1');
-    await expect(viewer).toContainText('api · project-follow-api');
+    await expect(firstFollow).toContainText(`api · ${source.name}`);
     await page.getByTestId('project-filter').selectOption({ label: otherProject });
     await expect(viewer).toContainText(`Engine local`);
     await expect(viewer).toContainText(project);
     await expect(viewer).not.toContainText('other-scope-marker');
+    await viewer.getByRole('button', { name: 'Stop follow' }).click();
+    await viewer.getByRole('button', { name: 'Restart follow' }).click();
+    const secondFollow = viewer.getByRole('region', { name: 'Live follow session 2' });
+    await expect(secondFollow).toContainText('project-live-marker');
+    await expect(firstFollow).toContainText('project-live-marker');
   });
 
   test('container_logs_view_shows_recent_output_and_timestamps', async ({

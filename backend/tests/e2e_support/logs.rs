@@ -402,28 +402,21 @@ async fn project_logs_follow_running_source_streams_scoped_lines() {
                 h.base_url, source.id
             );
             let mut container_streams = Vec::new();
-            let release_deadline = Instant::now() + SLOT_RELEASE_WAIT;
-            loop {
-                let response = client.get(&container_url).send().await.expect("open container follower after project cleanup");
-                if response.status() == StatusCode::OK {
-                    container_streams.push(response);
-                    break;
-                }
-                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-                assert!(Instant::now() < release_deadline, "project follow did not release its shared slot");
-                sleep(Duration::from_millis(100)).await;
-            }
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let response = client.get(&container_url).send().await.expect("open container follower");
                 assert_eq!(response.status(), StatusCode::OK);
                 container_streams.push(response);
             }
-            let project_stream = client
-                .get(url.clone())
-                .send()
-                .await
-                .expect("open fourth shared follower slot");
-            assert_eq!(project_stream.status(), StatusCode::OK);
+            let release_deadline = Instant::now() + SLOT_RELEASE_WAIT;
+            let project_stream = loop {
+                let response = client.get(&url).send().await.expect("open the fourth shared follower slot");
+                if response.status() == StatusCode::OK {
+                    break response;
+                }
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(Instant::now() < release_deadline, "the initial project follower did not release its slot");
+                sleep(Duration::from_millis(100)).await;
+            };
             let excess = client
                 .get(&container_url)
                 .send()
@@ -431,7 +424,6 @@ async fn project_logs_follow_running_source_streams_scoped_lines() {
                 .expect("request excess shared follower");
             assert_eq!(excess.status(), StatusCode::TOO_MANY_REQUESTS);
             drop(project_stream);
-            drop(container_streams);
             let deadline = Instant::now() + SLOT_RELEASE_WAIT;
             loop {
                 let replacement = client
@@ -449,6 +441,7 @@ async fn project_logs_follow_running_source_streams_scoped_lines() {
                 );
                 sleep(Duration::from_millis(100)).await;
             }
+            drop(container_streams);
         })
     })
     .await;
