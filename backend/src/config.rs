@@ -161,6 +161,9 @@ pub struct ProxyRouteSource {
     pub provider: String,
     #[serde(default)]
     pub path: Option<String>,
+    /// Read-only directory containing rendered NPM proxy-host files.
+    #[serde(default)]
+    pub config_dir: Option<String>,
     /// Docker network used for conservative NPM target matching.
     #[serde(default)]
     pub network: Option<String>,
@@ -671,8 +674,17 @@ impl Config {
                     .path
                     .as_deref()
                     .is_some_and(|path| path.len() > 512 || !Path::new(path).is_absolute())
-                || (source.provider == "nginx_proxy_manager" && source.path.is_none())
-                || (source.provider == "traefik" && source.path.is_some())
+                || (source.provider == "nginx_proxy_manager"
+                    && (source.path.is_some() == source.config_dir.is_some()))
+                || (source.provider == "nginx_proxy_manager"
+                    && source.config_dir.is_some()
+                    && (source.proxy_id.is_none() || source.network.is_none()))
+                || source
+                    .config_dir
+                    .as_deref()
+                    .is_some_and(|path| path.len() > 512 || !Path::new(path).is_absolute())
+                || (source.provider == "traefik"
+                    && (source.path.is_some() || source.config_dir.is_some()))
                 || (source.provider == "traefik" && source.network.is_some())
                 || (source.provider == "traefik" && source.proxy_id.is_none())
                 || source
@@ -687,6 +699,25 @@ impl Config {
             return Err(ConfigError::ValidationError(
                 "Proxy route sources require a supported provider and a safe source path".into(),
             ));
+        }
+        let npm_sources = config
+            .proxy_route_sources
+            .iter()
+            .filter(|source| source.provider == "nginx_proxy_manager")
+            .collect::<Vec<_>>();
+        let mut identity_sources = std::collections::HashMap::<&str, (usize, bool)>::new();
+        for source in &npm_sources {
+            let entry = identity_sources
+                .entry(source.proxy_id.as_deref().unwrap_or("nginx-proxy-manager"))
+                .or_default();
+            entry.0 += 1;
+            entry.1 |= source.config_dir.is_some();
+        }
+        if identity_sources
+            .values()
+            .any(|(count, has_directory)| *count > 1 && *has_directory)
+        {
+            return Err(ConfigError::ValidationError("Nginx Proxy Manager proxy identities must be unique when a directory source is configured".into()));
         }
         if config
             .proxy_route_sources
