@@ -128,7 +128,7 @@ async fn given_real_proxy_sources_when_topology_is_read_then_routes_are_sanitize
             assert_eq!(traefik["backend"]["match_kind"], "docker_network_address");
             assert_eq!(traefik["backend"]["container_id"], target_id);
             assert!(traefik["backend"]["network_id"].as_str().is_some());
-            assert!(topology["proxy_route_sources"].as_array().unwrap().iter().any(|source| source["provider"] == "traefik" && source["proxy_id"] == "traefik-fixture"));
+            assert!(topology["proxy_route_sources"].as_array().unwrap().iter().any(|source| source["provider"] == "traefik" && source["proxy_id"] == "fixture-traefik"));
             let tcp = routes.iter().find(|route| route["id"] == "secure").unwrap();
             assert_eq!(tcp["resolution"], "resolved");
             assert_eq!(tcp["upstream"]["scheme"], "tcp");
