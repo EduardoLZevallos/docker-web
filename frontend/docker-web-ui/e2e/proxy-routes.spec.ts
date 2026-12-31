@@ -167,7 +167,6 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
     await expect(routes.getByText('disabled-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('ambiguous-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('198.51.100.23:443', { exact: false })).toBeVisible();
-    await routes.getByRole('button', { name: 'Show ingress path' }).first().click();
     await routes.getByRole('button', { name: new RegExp(`Show ${backend.name}`) }).first().click();
     await expect(page.getByTestId('details-container-id')).toHaveText(backend.id);
 
@@ -183,6 +182,15 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
     await networkFilter.selectOption({ label: 'bridge' });
     await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('outside-routes.example.test', { exact: true })).toHaveCount(0);
+    const selectedNetwork = await networkFilter.inputValue();
+    const routePath = routes.getByRole('row').filter({ hasText: 'traefik-routes.example.test' })
+      .getByRole('button', { name: 'Show ingress path' });
+    await ingressToggle.uncheck();
+    await routePath.focus();
+    await routePath.press('Enter');
+    await expect(ingressToggle).toBeChecked();
+    await expect(routePath).toHaveAttribute('aria-pressed', 'true');
+    await expect(networkFilter).toHaveValue(selectedNetwork);
 
     await replaceExport(JSON.stringify({ ...npmExport, generated_at: '2000-01-01T00:00:00Z' }));
     const stale = await loadTopology();

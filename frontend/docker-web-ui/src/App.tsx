@@ -84,6 +84,7 @@ function App() {
   const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
   const [activeIngressRouteKey, setActiveIngressRouteKey] = useState<string | null>(null);
+  const [ingressPaths, setIngressPaths] = useState(false);
   const [selectionNotice, setSelectionNotice] = useState('');
   const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
   const [isRefreshing, setIsRefreshing] = useState(true);
@@ -130,8 +131,13 @@ function App() {
     setSelection({ kind: 'container', id: alert.resource_id, hostId: alert.engine_id });
   }, []);
 
-  const showRouteBackend = useCallback((route: ProxyRoute) => {
+  const showIngressPath = useCallback((route: ProxyRoute) => {
     setActiveIngressRouteKey(JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id]));
+    setTopologyView('graph');
+    setIngressPaths(true);
+  }, []);
+
+  const showRouteBackend = useCallback((route: ProxyRoute) => {
     const legacyFallback = route.backend === undefined && route.resolution === 'resolved' && route.freshness === 'fresh';
     const backendId = route.backend?.container_id ?? (legacyFallback ? route.container_id : null);
     const backendEngine = route.backend?.engine_id ?? route.engine_id;
@@ -165,6 +171,8 @@ function App() {
     setConfig(null);
     setTopology(null);
     setSelection(null);
+    setActiveIngressRouteKey(null);
+    setIngressPaths(false);
     setSelectionNotice('');
     setLastSuccess(null);
     setAlertsSnapshot(null);
@@ -777,6 +785,8 @@ function App() {
               networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
               networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
               inventoryAvailable={routeInventoryAvailable}
+              activeIngressKey={ingressPaths ? activeIngressRouteKey : null}
+              onShowPath={showIngressPath}
               onSelect={showRouteBackend}
             />
           )}
@@ -912,6 +922,8 @@ function App() {
               onSelect={handleSelect}
               emptyState={graphEmptyState}
               layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${exposureFilter}|${profileStateFilter}`}
+              ingressPaths={ingressPaths}
+              onToggleIngress={setIngressPaths}
               activeIngressKey={activeIngressRouteKey}
               onIngressSelect={setActiveIngressRouteKey}
             /> : <TopologyTable

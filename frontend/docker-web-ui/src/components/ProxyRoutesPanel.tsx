@@ -12,6 +12,8 @@ interface Props {
   networkName: string;
   networkHostId: string | null;
   inventoryAvailable: boolean;
+  activeIngressKey: string | null;
+  onShowPath: (route: ProxyRoute) => void;
   onSelect: (route: ProxyRoute) => void;
 }
 
@@ -41,7 +43,7 @@ function formatUpstream({ scheme, host, port }: ProxyRoute['upstream']): string 
   return `${scheme}://${address}${port ? `:${port}` : ''}`;
 }
 
-export default function ProxyRoutesPanel({ routes, sources, containers, hostId, projectKey, networkName, networkHostId, inventoryAvailable, onSelect }: Props) {
+export default function ProxyRoutesPanel({ routes, sources, containers, hostId, projectKey, networkName, networkHostId, inventoryAvailable, activeIngressKey, onShowPath, onSelect }: Props) {
   const [hostnameSearch, setHostnameSearch] = useState('');
   const inventory = useMemo(() => new Map(containers.map((container) => [container.id, container])), [containers]);
   const filtered = Boolean(hostId || projectKey || networkName);
@@ -91,7 +93,10 @@ export default function ProxyRoutesPanel({ routes, sources, containers, hostId, 
                 const backendId = route.backend?.container_id ?? (route.backend === undefined && route.resolution === 'resolved' && route.freshness === 'fresh' ? route.container_id : null);
                 const container = backendId ? inventory.get(backendId) : undefined;
                 const selectable = inventoryAvailable && route.enabled && route.freshness === 'fresh' && route.resolution === 'resolved' && container && container.state === 'running';
-                const routeKey = JSON.stringify([route.provider, route.proxy_id, route.id]);
+                const routeKey = JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id]);
+                const pathAvailable = inventoryAvailable && route.enabled && route.freshness === 'fresh'
+                  && route.hostnames.length > 0 && sources.some((source) => source.engine_id === route.engine_id
+                    && source.provider === route.provider && source.proxy_id === route.proxy_id && source.state === 'fresh');
                 const rowKey = `${routeKey}:${index}`;
                 return (
                   <tr key={rowKey}>
@@ -100,7 +105,7 @@ export default function ProxyRoutesPanel({ routes, sources, containers, hostId, 
                         <div key={hostname}>{hostname}</div>
                       )) : 'Hostname unavailable'}
                       {route.diagnostic && <p className="proxy-route-note">{route.diagnostic}</p>}
-                      <button type="button" onClick={() => onSelect(route)}>Show ingress path</button>
+                      {pathAvailable && <button type="button" aria-pressed={activeIngressKey === routeKey} onClick={() => onShowPath(route)}>Show ingress path</button>}
                     </td>
                     <td>
                       {providerLabels[route.provider]} · {route.proxy_id}

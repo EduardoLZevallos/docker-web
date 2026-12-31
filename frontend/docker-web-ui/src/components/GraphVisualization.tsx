@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import cytoscape from 'cytoscape';
 import type { NodeSelection, NodeKind, ThemeName, Topology } from '../types';
 import { composeServiceInstances } from '../utils/topology';
@@ -47,6 +47,8 @@ interface GraphVisualizationProps {
   onSelect: (selection: NodeSelection | null) => void;
   emptyState: EmptyState;
   layoutKey: string;
+  ingressPaths: boolean;
+  onToggleIngress: (enabled: boolean) => void;
   activeIngressKey: string | null;
   onIngressSelect: (routeKey: string) => void;
 }
@@ -441,7 +443,7 @@ function buildGraphElements(
 
   if (ingressPaths) {
     for (const route of topology.proxy_routes) {
-      const source = topology.proxy_route_sources.find((item) => item.engine_id === route.engine_id && item.provider === route.provider && (item.proxy_id === route.proxy_id || item.proxy_id === undefined));
+      const source = topology.proxy_route_sources.find((item) => item.engine_id === route.engine_id && item.provider === route.provider && item.proxy_id === route.proxy_id);
       const sourceEngine = topology.hosts.find((host) => host.id === route.engine_id);
       if (!route.enabled || route.freshness !== 'fresh' || source?.state !== 'fresh' || sourceEngine?.online !== true || route.hostnames.length === 0) continue;
       const routeKey = JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id]);
@@ -880,10 +882,11 @@ function GraphVisualization({
   onSelect,
   emptyState,
   layoutKey,
+  ingressPaths,
+  onToggleIngress,
   activeIngressKey,
   onIngressSelect,
 }: GraphVisualizationProps) {
-  const [ingressPaths, setIngressPaths] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const cyRef = useRef<cytoscape.Core | null>(null);
   const onSelectRef = useRef(onSelect);
@@ -1082,7 +1085,6 @@ function GraphVisualization({
     cy.elements().removeClass('path-active');
     if (activeIngressKey) cy.elements().filter((element) => element.data('routeKey') === activeIngressKey).addClass('path-active');
   }, [activeIngressKey, topology, ingressPaths]);
-  useEffect(() => { if (activeIngressKey) setIngressPaths(true); }, [activeIngressKey]);
 
   const handleFitGraph = () => {
     const cy = cyRef.current;
@@ -1192,7 +1194,7 @@ function GraphVisualization({
             </div>
           )}
           <div className="graph-view-controls" role="group" aria-label="Graph view">
-            {topology?.proxy_routes.length ? <label className="graph-ingress-toggle"><input type="checkbox" checked={ingressPaths} onChange={(event) => setIngressPaths(event.currentTarget.checked)} /> Ingress paths</label> : null}
+            {topology?.proxy_routes.length ? <label className="graph-ingress-toggle"><input type="checkbox" checked={ingressPaths} onChange={(event) => onToggleIngress(event.currentTarget.checked)} /> Ingress paths</label> : null}
             <button
               type="button"
               className="graph-view-button graph-zoom-button"
