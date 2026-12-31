@@ -916,13 +916,13 @@ function App() {
               <button type="button" aria-pressed={topologyView === 'table'} onClick={() => setTopologyView('table')}>Table</button>
             </div>
             {topologyView === 'graph' ? <GraphVisualization
-              topology={topologyError ? null : display?.topology ?? null}
+              topology={display?.topology ?? null}
               theme={theme}
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
               layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${exposureFilter}|${profileStateFilter}`}
-              ingressPaths={ingressPaths}
+              ingressPaths={ingressPaths && !topologyError}
               onToggleIngress={setIngressPaths}
               activeIngressKey={activeIngressRouteKey}
               onIngressSelect={setActiveIngressRouteKey}

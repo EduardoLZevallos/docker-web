@@ -192,6 +192,23 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
     await expect(routePath).toHaveAttribute('aria-pressed', 'true');
     await expect(networkFilter).toHaveValue(selectedNetwork);
 
+    const topologyPath = '**/api/topology';
+    await page.route(topologyPath, (request) => request.fulfill({ status: 503, json: { error: 'Docker unavailable' } }));
+    try {
+      await page.getByTestId('refresh-button').click();
+      await expect(page.getByTestId('topology-error')).toBeVisible();
+      await expect.poll(() => page.evaluate((id) => {
+        const graph = window.__DOCKER_WEB_GRAPH__?.getSnapshot();
+        return graph?.nodes.some((node) => node.rawId === id)
+          && !graph.edges.some((edge) => edge.kind.startsWith('ingress-'));
+      }, backend.id)).toBe(true);
+    } finally {
+      await page.unroute(topologyPath);
+    }
+    await page.getByTestId('refresh-button').click();
+    await expect(page.getByTestId('topology-error')).toHaveCount(0);
+    await expect(ingressToggle).toBeChecked();
+
     await replaceExport(JSON.stringify({ ...npmExport, generated_at: '2000-01-01T00:00:00Z' }));
     const stale = await loadTopology();
     expect(stale.proxy_route_sources).toEqual(expect.arrayContaining([
