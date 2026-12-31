@@ -38,6 +38,7 @@ pub mod listeners;
 pub mod logs;
 pub mod metrics;
 pub mod multi_host;
+pub mod project_log_history;
 pub mod proxy_routes;
 pub mod resilience;
 pub mod shutdown;

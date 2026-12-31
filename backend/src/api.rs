@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -1009,6 +1009,7 @@ struct ProjectSourceRead {
     source: ProjectContainer,
     state: &'static str,
     entries: Vec<ProjectLogEntry>,
+    truncated: bool,
 }
 
 async fn read_project_history_source(
@@ -1017,60 +1018,66 @@ async fn read_project_history_source(
     source: ProjectContainer,
     limit: usize,
 ) -> ProjectSourceRead {
+    let mut entries = VecDeque::<(ProjectLogEntry, usize)>::new();
+    let mut bytes = 0usize;
+    let mut truncated = false;
     let collected = tokio::time::timeout(PROJECT_HISTORY_SOURCE_DEADLINE, async {
-        let mut logs = docker
+        let logs = docker
             .project_container_logs(&engine_id, &source.raw_id, &limit.min(200).to_string())
             .await?;
-        let mut entries = Vec::new();
-        let mut bytes = 0usize;
-        let mut truncated = false;
-        while let Some(item) = logs.next().await {
+        let mut logs = logs.enumerate();
+        while let Some((sequence, item)) = logs.next().await {
             let entry = item?;
             let size = entry
                 .line
                 .len()
                 .saturating_add(entry.stream.len())
                 .saturating_add(64);
-            if entries.len() >= limit || bytes.saturating_add(size) > PROJECT_HISTORY_SOURCE_BYTES {
+            if size > PROJECT_HISTORY_SOURCE_BYTES {
                 truncated = true;
                 continue;
             }
+            while entries.len() >= limit || bytes + size > PROJECT_HISTORY_SOURCE_BYTES {
+                let Some((_, discarded_bytes)) = entries.pop_front() else {
+                    break;
+                };
+                bytes -= discarded_bytes;
+                truncated = true;
+            }
             bytes += size;
-            entries.push(ProjectLogEntry {
-                container_id: source.topology_id.clone(),
-                sequence: entries.len(),
-                timestamp: entry.timestamp.filter(|value| {
-                    time::OffsetDateTime::parse(
-                        value,
-                        &time::format_description::well_known::Rfc3339,
-                    )
-                    .is_ok()
-                }),
-                stream: entry.stream,
-                line: entry.line,
-                truncated: entry.truncated,
-            });
+            entries.push_back((
+                ProjectLogEntry {
+                    container_id: source.topology_id.clone(),
+                    sequence,
+                    timestamp: entry.timestamp.filter(|value| {
+                        time::OffsetDateTime::parse(
+                            value,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .is_ok()
+                    }),
+                    stream: entry.stream,
+                    line: entry.line,
+                    truncated: entry.truncated,
+                },
+                size,
+            ));
             truncated |= entry.truncated;
         }
-        Ok::<_, DockerError>((entries, truncated))
+        Ok::<_, DockerError>(())
     })
     .await;
-    match collected {
-        Ok(Ok((entries, truncated))) => ProjectSourceRead {
-            source,
-            state: if truncated { "truncated" } else { "ok" },
-            entries,
-        },
-        Ok(Err(error)) => ProjectSourceRead {
-            source,
-            state: project_history_state(&error),
-            entries: Vec::new(),
-        },
-        Err(_) => ProjectSourceRead {
-            source,
-            state: "timeout",
-            entries: Vec::new(),
-        },
+    let state = match collected {
+        Ok(Ok(())) if truncated => "truncated",
+        Ok(Ok(())) => "ok",
+        Ok(Err(error)) => project_history_state(&error),
+        Err(_) => "timeout",
+    };
+    ProjectSourceRead {
+        source,
+        state,
+        entries: entries.into_iter().map(|(entry, _)| entry).collect(),
+        truncated,
     }
 }
 
@@ -1747,6 +1754,7 @@ pub async fn get_project_logs(
         }
     }
     statuses.sort_by(|left, right| left.container_id.cmp(&right.container_id));
+    let truncated = collected.iter().any(|source| source.truncated);
     let all_entries = collected
         .into_iter()
         .flat_map(|read| read.entries)
@@ -1762,7 +1770,6 @@ pub async fn get_project_logs(
             .push(entry);
     }
     dated.sort_by(project_entry_cmp);
-    let truncated = statuses.iter().any(|source| source.state == "truncated");
     let complete = statuses.iter().all(|source| source.state == "ok");
     let undated_total = undated_groups.values().map(Vec::len).sum::<usize>();
     let mut response = ProjectLogsHistoryResponse {
