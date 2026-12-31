@@ -3,12 +3,16 @@ export const MAX_NDJSON_LINE_LENGTH = 128 * 1024;
 export class ApiError extends Error {
   readonly status?: number;
   readonly code?: string;
+  readonly selected?: number;
+  readonly max?: number;
 
-  constructor(message: string, status?: number, code?: string) {
+  constructor(message: string, status?: number, code?: string, selected?: number, max?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.selected = selected;
+    this.max = max;
   }
 }
 

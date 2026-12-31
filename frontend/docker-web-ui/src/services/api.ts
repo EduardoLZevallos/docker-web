@@ -4,6 +4,7 @@ import {
   authStatusSchema,
   containerMetricsSchema,
   logsHistorySchema,
+  projectLogsHistorySchema,
   logStreamEventSchema,
   runtimeConfigSchema,
   topologySchema,
@@ -15,6 +16,7 @@ import type {
   ContainerMetrics,
   LogStreamEvent,
   LogsHistory,
+  ProjectLogsHistory,
   RuntimeConfig,
   Topology,
 } from '../types';
@@ -122,7 +124,9 @@ async function createResponseError(response: Response, path: string): Promise<Ap
     : typeof body.error === 'string' && body.error.trim().length > 0
       ? body.error
       : fallback;
-  return new ApiError(serverMessage, response.status, code);
+  const selected = typeof body.selected === 'number' ? body.selected : undefined;
+  const max = typeof body.max === 'number' ? body.max : undefined;
+  return new ApiError(serverMessage, response.status, code, selected, max);
 }
 
 async function fetchJson(
@@ -216,6 +220,22 @@ export async function fetchContainerLogs(
     logsHistorySchema,
     await fetchJson(path, signal, LOGS_TIMEOUT_MS),
     'logs',
+  );
+}
+
+export async function fetchProjectLogsHistory(
+  engineId: string,
+  project: string,
+  services: string[],
+  signal?: AbortSignal,
+): Promise<ProjectLogsHistory> {
+  const query = new URLSearchParams({ engine_id: engineId, project, limit: '200' });
+  if (services.length > 0) query.set('services', services.join(','));
+  const path = `/api/project-logs?${query}`;
+  return parseResponse(
+    projectLogsHistorySchema,
+    await fetchJson(path, signal, LOGS_TIMEOUT_MS),
+    'project logs',
   );
 }
 

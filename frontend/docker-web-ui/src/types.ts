@@ -13,6 +13,7 @@ export type {
   LogEntry,
   LogsHistory,
   LogStreamEvent,
+  ProjectLogsHistory,
   Network,
   PlannedService,
   ProxyRoute,

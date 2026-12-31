@@ -25,6 +25,27 @@ async function openContainerLogs(
 }
 
 test.describe('live container logs', () => {
+  test('project_logs_history_merges_sources_and_supports_local_search', async ({ page, docker }) => {
+    // GIVEN two real containers carrying the same Compose project and different services.
+    const project = `project-logs-${Date.now()}`;
+    await docker.createContainer('project-logs-api', { composeProject: project, composeService: 'api', command: ['sh', '-c', 'echo project-api-marker; sleep 3600'] });
+    await docker.createContainer('project-logs-db', { composeProject: project, composeService: 'db', command: ['sh', '-c', 'echo project-db-marker; sleep 3600'] });
+
+    // WHEN the Compose project is selected and its project history is opened.
+    await openApp(page);
+    await page.getByTestId('project-filter').selectOption({ label: project });
+    await page.getByRole('button', { name: new RegExp(`Project logs for ${project}`) }).click();
+    const viewer = page.getByTestId('project-logs');
+    await expect(viewer).toContainText('project-api-marker');
+    await expect(viewer).toContainText('project-db-marker');
+
+    // THEN source outcomes and local literal search work without changing the scoped viewer.
+    await viewer.getByLabel('Search').fill('project-db-marker');
+    await expect(viewer).toContainText('project-db-marker');
+    await expect(viewer).not.toContainText('project-api-marker');
+    await expect(viewer.getByText(/History · no live session/)).toBeVisible();
+  });
+
   test('container_logs_view_shows_recent_output_and_timestamps', async ({
     page,
     docker,

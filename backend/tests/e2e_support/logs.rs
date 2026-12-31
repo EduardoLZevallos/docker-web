@@ -244,6 +244,76 @@ async fn container_logs_history_and_follow_show_recent_and_live_output() {
 }
 
 #[tokio::test]
+async fn project_logs_history_selected_engine_and_service_labels_return_recent_tails() {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            // GIVEN two stopped real Compose containers with distinct services and log markers.
+            fixtures::ensure_image(h).await;
+            let project = h.unique_name("history-project");
+            let api = fixtures::create_compose_history_container(
+                h,
+                &h.unique_name("history-api"),
+                &["sh", "-c", "echo api-history-marker"],
+                &project,
+                "api",
+                "project-logs",
+            )
+            .await;
+            let db = fixtures::create_compose_history_container(
+                h,
+                &h.unique_name("history-db"),
+                &["sh", "-c", "echo db-history-marker"],
+                &project,
+                "db",
+                "project-logs",
+            )
+            .await;
+            fixtures::start_container(h, &api.id).await;
+            fixtures::wait_state(h, &api.id, "exited", Duration::from_secs(10)).await;
+            fixtures::start_container(h, &db.id).await;
+            fixtures::wait_state(h, &db.id, "exited", Duration::from_secs(10)).await;
+
+            // WHEN history is requested for the exact Engine/project and then narrowed to one service.
+            let path = format!("/api/project-logs?engine_id=local&project={project}&limit=20");
+            let (status, body) = h.get(&path).await;
+            let (filtered_status, filtered) = h.get(&format!("{path}&services=api")).await;
+
+            // THEN both stopped sources appear in the merge and service narrowing excludes the other source.
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["project"], project);
+            assert_eq!(body["complete"], true);
+            assert!(body["entries"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["line"] == "api-history-marker")
+            }));
+            assert!(body["entries"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["line"] == "db-history-marker")
+            }));
+            assert_eq!(filtered_status, StatusCode::OK, "{filtered}");
+            assert_eq!(filtered["sources"].as_array().map(Vec::len), Some(1));
+            assert_eq!(filtered["sources"][0]["service"], "api");
+            assert!(filtered["entries"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .all(|entry| entry["line"] != "db-history-marker")
+            }));
+            let (_, headers, _) = h.get_with_headers(&path).await;
+            assert_eq!(header_value(&headers, header::CACHE_CONTROL), "no-store");
+
+            // AND unknown and duplicate keys are rejected before reading Docker logs.
+            let (unknown_status, unknown) = h.get(&format!("{path}&extra=x")).await;
+            let (duplicate_status, duplicate) = h.get(&format!("{path}&limit=20")).await;
+            assert_eq!(unknown_status, StatusCode::BAD_REQUEST, "{unknown}");
+            assert_eq!(duplicate_status, StatusCode::BAD_REQUEST, "{duplicate}");
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn container_logs_empty_invalid_unsupported_and_removed_are_explicit() {
     E2eHarness::run(|h| {
         Box::pin(async move {

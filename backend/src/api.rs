@@ -21,11 +21,14 @@ use crate::alerts::AlertStore;
 use crate::auth::{self, Sessions};
 use crate::config::Config;
 use crate::docker::{
-    ContainerInfo, DockerClient, DockerError, EngineStatus, NetworkInfo, TopologyEvent, VolumeInfo,
-    valid_container_id,
+    ContainerInfo, DockerClient, DockerError, EngineStatus, NetworkInfo, ProjectContainer,
+    TopologyEvent, VolumeInfo, valid_container_id,
 };
 
-use crate::logs::{LogEntry, LogStreamEvent, LogStreamState, LogsHistoryResponse};
+use crate::logs::{
+    LogEntry, LogStreamEvent, LogStreamState, LogsHistoryResponse, ProjectLogEntry,
+    ProjectLogSource, ProjectLogSourceStatus, ProjectLogsHistoryResponse,
+};
 
 /// Default number of log lines returned by both log endpoints.
 const DEFAULT_TAIL: u32 = 200;
@@ -37,6 +40,13 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const STREAM_DURATION_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// Buffer of encoded NDJSON events between the producer task and Actix.
 const EVENT_CHANNEL_CAPACITY: usize = 64;
+const PROJECT_HISTORY_MAX_REQUESTS: usize = 2;
+const PROJECT_HISTORY_SOURCE_LIMIT: usize = 16;
+const PROJECT_HISTORY_DEADLINE: Duration = Duration::from_secs(8);
+const PROJECT_HISTORY_SOURCE_DEADLINE: Duration = Duration::from_secs(3);
+const PROJECT_HISTORY_SOURCE_BYTES: usize = 512 * 1024;
+const PROJECT_HISTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+static PROJECT_HISTORY_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
 fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
     let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
@@ -906,6 +916,223 @@ fn parse_tail(value: Option<&str>, minimum: u32) -> Result<u32, String> {
     Ok(tail)
 }
 
+struct ProjectHistoryQuery {
+    engine_id: String,
+    project: String,
+    services: Option<Vec<String>>,
+    limit: usize,
+}
+
+fn valid_project_identifier(value: &str, service: bool) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes.iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_') || (service && *byte == b'.')
+    })
+}
+
+fn parse_project_history_query(request: &HttpRequest) -> Result<ProjectHistoryQuery, &'static str> {
+    parse_project_history_query_string(request.query_string())
+}
+
+fn parse_project_history_query_string(raw: &str) -> Result<ProjectHistoryQuery, &'static str> {
+    if raw.len() > 4096 {
+        return Err("query string exceeds 4 KiB");
+    }
+    let mut values = HashMap::<String, String>::new();
+    for (key, value) in url::form_urlencoded::parse(raw.as_bytes()) {
+        if !matches!(key.as_ref(), "engine_id" | "project" | "services" | "limit") {
+            return Err("unknown query parameter");
+        }
+        if values
+            .insert(key.into_owned(), value.into_owned())
+            .is_some()
+        {
+            return Err("duplicate query parameter");
+        }
+    }
+    let engine_id = values.remove("engine_id").ok_or("engine_id is required")?;
+    let project = values.remove("project").ok_or("project is required")?;
+    if !valid_project_identifier(&engine_id, false) || !valid_project_identifier(&project, false) {
+        return Err("engine_id and project must be valid identifiers");
+    }
+    let services = values
+        .remove("services")
+        .map(|value| {
+            let items = value.split(',').map(str::to_owned).collect::<Vec<_>>();
+            if items.is_empty()
+                || items.len() > 16
+                || items
+                    .iter()
+                    .any(|item| !valid_project_identifier(item, true))
+            {
+                return Err("services must contain 1 to 16 valid names");
+            }
+            let unique = items.iter().collect::<HashSet<_>>();
+            if unique.len() != items.len() {
+                return Err("services must not contain duplicates");
+            }
+            Ok(items)
+        })
+        .transpose()?;
+    let limit = match values.remove("limit") {
+        Some(value) => value
+            .parse::<usize>()
+            .ok()
+            .filter(|value| (1..=1000).contains(value))
+            .ok_or("limit must be between 1 and 1000")?,
+        None => 200,
+    };
+    Ok(ProjectHistoryQuery {
+        engine_id,
+        project,
+        services,
+        limit,
+    })
+}
+
+fn project_history_error(status: StatusCode, code: &str, message: &str) -> HttpResponse {
+    json_error_response(status, message, code, message)
+}
+
+fn project_history_state(error: &DockerError) -> &'static str {
+    match error {
+        DockerError::LogsUnsupported => "unsupported",
+        DockerError::RateLimited => "rate_limited",
+        _ => "unavailable",
+    }
+}
+
+struct ProjectSourceRead {
+    source: ProjectContainer,
+    state: &'static str,
+    entries: Vec<ProjectLogEntry>,
+}
+
+async fn read_project_history_source(
+    docker: DockerClient,
+    engine_id: String,
+    source: ProjectContainer,
+    limit: usize,
+) -> ProjectSourceRead {
+    let collected = tokio::time::timeout(PROJECT_HISTORY_SOURCE_DEADLINE, async {
+        let mut logs = docker
+            .project_container_logs(&engine_id, &source.raw_id, &limit.min(200).to_string())
+            .await?;
+        let mut entries = Vec::new();
+        let mut bytes = 0usize;
+        let mut truncated = false;
+        while let Some(item) = logs.next().await {
+            let entry = item?;
+            let size = entry
+                .line
+                .len()
+                .saturating_add(entry.stream.len())
+                .saturating_add(64);
+            if entries.len() >= limit || bytes.saturating_add(size) > PROJECT_HISTORY_SOURCE_BYTES {
+                truncated = true;
+                continue;
+            }
+            bytes += size;
+            entries.push(ProjectLogEntry {
+                container_id: source.topology_id.clone(),
+                sequence: entries.len(),
+                timestamp: entry.timestamp.filter(|value| {
+                    time::OffsetDateTime::parse(
+                        value,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .is_ok()
+                }),
+                stream: entry.stream,
+                line: entry.line,
+                truncated: entry.truncated,
+            });
+            truncated |= entry.truncated;
+        }
+        Ok::<_, DockerError>((entries, truncated))
+    })
+    .await;
+    match collected {
+        Ok(Ok((entries, truncated))) => ProjectSourceRead {
+            source,
+            state: if truncated { "truncated" } else { "ok" },
+            entries,
+        },
+        Ok(Err(error)) => ProjectSourceRead {
+            source,
+            state: project_history_state(&error),
+            entries: Vec::new(),
+        },
+        Err(_) => ProjectSourceRead {
+            source,
+            state: "timeout",
+            entries: Vec::new(),
+        },
+    }
+}
+
+fn project_entry_instant(entry: &ProjectLogEntry) -> Option<OffsetDateTime> {
+    entry.timestamp.as_deref().and_then(|value| {
+        OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+    })
+}
+
+fn project_entry_cmp(left: &ProjectLogEntry, right: &ProjectLogEntry) -> std::cmp::Ordering {
+    project_entry_instant(left)
+        .cmp(&project_entry_instant(right))
+        .then_with(|| left.container_id.cmp(&right.container_id))
+        .then_with(|| left.sequence.cmp(&right.sequence))
+}
+
+fn round_robin_undated(
+    mut groups: HashMap<String, Vec<ProjectLogEntry>>,
+    cap: usize,
+    mut bytes_left: usize,
+) -> Vec<ProjectLogEntry> {
+    for entries in groups.values_mut() {
+        entries.sort_by_key(|entry| entry.sequence);
+    }
+    let mut ids = groups.keys().cloned().collect::<Vec<_>>();
+    ids.sort();
+    let mut selected = HashMap::<String, Vec<ProjectLogEntry>>::new();
+    let mut remaining = cap;
+    while remaining > 0 {
+        let mut advanced = false;
+        for id in &ids {
+            if remaining == 0 {
+                break;
+            }
+            if let Some(entry) = groups.get_mut(id).and_then(Vec::pop) {
+                let cost = serde_json::to_vec(&entry)
+                    .map_or(bytes_left.saturating_add(1), |bytes| {
+                        bytes.len().saturating_add(1)
+                    });
+                if cost > bytes_left {
+                    continue;
+                }
+                bytes_left -= cost;
+                selected.entry(id.clone()).or_default().push(entry);
+                remaining -= 1;
+                advanced = true;
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    let mut result = Vec::new();
+    for id in ids {
+        if let Some(mut entries) = selected.remove(&id) {
+            entries.sort_by_key(|entry| entry.sequence);
+            result.extend(entries);
+        }
+    }
+    result
+}
+
 /// Encode one NDJSON event, appending the required newline frame.
 async fn send_stream_event(sender: &mpsc::Sender<Bytes>, event: LogStreamEvent) {
     match serde_json::to_string(&event) {
@@ -1407,6 +1634,179 @@ pub async fn get_container_logs(
         .json(response))
 }
 
+/// Return a bounded, source-aware merge of recent logs from one Compose project.
+pub async fn get_project_logs(
+    docker_client: web::Data<DockerClient>,
+    request: HttpRequest,
+) -> ActixResult<HttpResponse> {
+    let query = match parse_project_history_query(&request) {
+        Ok(query) => query,
+        Err(message) => return Ok(invalid_request_response(message)),
+    };
+    if !docker_client.has_engine(&query.engine_id) {
+        return Ok(project_history_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Unknown Engine",
+        ));
+    }
+    let permits = PROJECT_HISTORY_PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(PROJECT_HISTORY_MAX_REQUESTS)));
+    let _permit = match permits.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return Ok(project_history_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_log_requests",
+                "Too many project log requests are active",
+            ));
+        }
+    };
+    let request_started = Instant::now();
+    let inventory = tokio::time::timeout(
+        PROJECT_HISTORY_SOURCE_DEADLINE,
+        docker_client.project_containers(
+            &query.engine_id,
+            &query.project,
+            query.services.as_deref(),
+        ),
+    )
+    .await;
+    let selected = match inventory {
+        Ok(Ok(selected)) => selected,
+        Ok(Err(_)) => {
+            return Ok(project_history_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "docker_unavailable",
+                "Docker inventory is unavailable",
+            ));
+        }
+        Err(_) => {
+            return Ok(project_history_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "docker_unavailable",
+                "Docker inventory timed out",
+            ));
+        }
+    };
+    if selected.is_empty() {
+        return Ok(project_history_error(
+            StatusCode::NOT_FOUND,
+            "project_scope_not_found",
+            "No matching Compose project or requested service was found on this Engine",
+        ));
+    }
+    if selected.len() > PROJECT_HISTORY_SOURCE_LIMIT {
+        return Ok(HttpResponse::UnprocessableEntity()
+            .insert_header((CACHE_CONTROL, "no-store"))
+            .json(serde_json::json!({"error":"Project source limit","code":"project_source_limit","message":"Narrow the project logs by selecting fewer services","selected":selected.len(),"max":PROJECT_HISTORY_SOURCE_LIMIT,"timestamp":timestamp_now()})));
+    }
+    let sources = selected
+        .iter()
+        .map(|source| ProjectLogSource {
+            container_id: source.topology_id.clone(),
+            container_name: source.name.clone(),
+            service: source.service.clone(),
+            state: source.state.clone(),
+        })
+        .collect::<Vec<_>>();
+    let limit = query.limit;
+    let reads = futures_util::stream::iter(selected.into_iter().map(|source| {
+        let docker = docker_client.get_ref().clone();
+        let engine_id = query.engine_id.clone();
+        async move { read_project_history_source(docker, engine_id, source, limit).await }
+    }))
+    .buffer_unordered(2);
+    let deadline = request_started + PROJECT_HISTORY_DEADLINE;
+    futures_util::pin_mut!(reads);
+    let mut collected = Vec::new();
+    while let Ok(Some(read)) = tokio::time::timeout_at(deadline, reads.next()).await {
+        collected.push(read);
+    }
+    let finished_ids = collected
+        .iter()
+        .map(|read| read.source.topology_id.as_str())
+        .collect::<HashSet<_>>();
+    let mut statuses = collected
+        .iter()
+        .map(|read| ProjectLogSourceStatus {
+            container_id: read.source.topology_id.clone(),
+            container_name: read.source.name.clone(),
+            service: read.source.service.clone(),
+            state: read.state,
+        })
+        .collect::<Vec<_>>();
+    for source in &sources {
+        if !finished_ids.contains(source.container_id.as_str()) {
+            statuses.push(ProjectLogSourceStatus {
+                container_id: source.container_id.clone(),
+                container_name: source.container_name.clone(),
+                service: source.service.clone(),
+                state: "timeout",
+            });
+        }
+    }
+    statuses.sort_by(|left, right| left.container_id.cmp(&right.container_id));
+    let all_entries = collected
+        .into_iter()
+        .flat_map(|read| read.entries)
+        .collect::<Vec<_>>();
+    let (mut dated, undated): (Vec<_>, Vec<_>) = all_entries
+        .into_iter()
+        .partition(|entry| project_entry_instant(entry).is_some());
+    let mut undated_groups = HashMap::<String, Vec<ProjectLogEntry>>::new();
+    for entry in undated {
+        undated_groups
+            .entry(entry.container_id.clone())
+            .or_default()
+            .push(entry);
+    }
+    dated.sort_by(project_entry_cmp);
+    let truncated = statuses.iter().any(|source| source.state == "truncated");
+    let complete = statuses.iter().all(|source| source.state == "ok");
+    let undated_total = undated_groups.values().map(Vec::len).sum::<usize>();
+    let mut response = ProjectLogsHistoryResponse {
+        engine_id: query.engine_id.clone(),
+        project: query.project,
+        fetched_at: timestamp_now(),
+        complete,
+        truncated,
+        sources: statuses,
+        entries: Vec::new(),
+        undated_entries: Vec::new(),
+    };
+    let envelope_bytes =
+        serde_json::to_vec(&response).map_or(PROJECT_HISTORY_RESPONSE_BYTES, |body| body.len());
+    let mut bytes_left = PROJECT_HISTORY_RESPONSE_BYTES.saturating_sub(envelope_bytes);
+    let mut count_left = query.limit;
+    let mut entries = Vec::new();
+    for entry in dated.into_iter().rev() {
+        if count_left == 0 {
+            response.truncated = true;
+            break;
+        }
+        let cost = serde_json::to_vec(&entry).map_or(bytes_left.saturating_add(1), |body| {
+            body.len().saturating_add(1)
+        });
+        if cost > bytes_left {
+            response.truncated = true;
+            break;
+        }
+        bytes_left -= cost;
+        count_left -= 1;
+        entries.push(entry);
+    }
+    entries.reverse();
+    response.entries = entries;
+    response.undated_entries = round_robin_undated(undated_groups, count_left.min(100), bytes_left);
+    if response.undated_entries.len() < undated_total {
+        response.truncated = true;
+    }
+    Ok(HttpResponse::Ok()
+        .insert_header((CACHE_CONTROL, "no-store"))
+        .json(response))
+}
+
 /// Follow a container's logs as a long-lived NDJSON stream.
 ///
 /// A finite `tail=0&follow=false` probe runs before streaming headers are sent
@@ -1524,6 +1924,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         )
         .route("/containers", web::get().to(get_containers))
         .route("/containers/{id}/logs", web::get().to(get_container_logs))
+        .route("/project-logs", web::get().to(get_project_logs))
         .route(
             "/containers/{id}/logs/stream",
             web::get().to(follow_container_logs),
@@ -1601,6 +2002,83 @@ mod tests {
             .into_iter()
             .map(|edge| (edge.source, edge.target))
             .collect()
+    }
+
+    #[test]
+    fn project_history_undated_selection_is_fair_and_keeps_each_source_order() {
+        // GIVEN two sources with three undated lines each, newest sequence first in each source.
+        let mut groups = HashMap::new();
+        for id in ["a", "b"] {
+            groups.insert(
+                id.to_owned(),
+                (0..3)
+                    .map(|sequence| ProjectLogEntry {
+                        container_id: id.to_owned(),
+                        sequence,
+                        timestamp: None,
+                        stream: "stdout".to_owned(),
+                        line: format!("{id}-{sequence}"),
+                        truncated: false,
+                    })
+                    .collect(),
+            );
+        }
+
+        // WHEN retention allows four records.
+        let selected = round_robin_undated(groups, 4, 100_000);
+
+        // THEN sources share the budget round-robin, each retaining its newest records in local order.
+        assert_eq!(
+            selected
+                .iter()
+                .map(|entry| (entry.container_id.as_str(), entry.sequence))
+                .collect::<Vec<_>>(),
+            vec![("a", 1), ("a", 2), ("b", 1), ("b", 2)]
+        );
+    }
+
+    #[test]
+    fn project_history_comparator_compares_offset_instants_and_breaks_ties_by_source() {
+        // GIVEN timestamps with different textual offsets that represent the same instant.
+        let make = |id: &str, timestamp: &str, sequence| ProjectLogEntry {
+            container_id: id.to_owned(),
+            sequence,
+            timestamp: Some(timestamp.to_owned()),
+            stream: "stdout".to_owned(),
+            line: String::new(),
+            truncated: false,
+        };
+        let utc = make("b", "2026-12-31T12:00:00Z", 0);
+        let offset = make("a", "2026-12-31T14:00:00+02:00", 4);
+
+        // WHEN the merge comparator compares them.
+        // THEN numeric instants tie and the scoped source ID decides the order.
+        assert_eq!(project_entry_cmp(&offset, &utc), std::cmp::Ordering::Less);
+    }
+
+    #[test]
+    fn project_history_query_validation_rejects_unknown_duplicates_and_invalid_services() {
+        // GIVEN valid required scope fields.
+        let valid = "engine_id=nas&project=media";
+
+        // WHEN the query has duplicate or unknown keys, invalid list tokens, or oversized raw text.
+        // THEN strict parsing rejects each malformed form and accepts valid encoded names.
+        assert!(parse_project_history_query_string(&format!("{valid}&limit=10&limit=20")).is_err());
+        assert!(parse_project_history_query_string(&format!("{valid}&unexpected=x")).is_err());
+        assert!(parse_project_history_query_string(&format!("{valid}&services=api,,db")).is_err());
+        assert!(parse_project_history_query_string(&format!("{valid}&services=api,api")).is_err());
+        assert!(parse_project_history_query_string(&format!("{valid}&services=.api")).is_err());
+        assert!(
+            parse_project_history_query_string(&format!("{valid}&{}", "x".repeat(4096))).is_err()
+        );
+        let parsed =
+            parse_project_history_query_string(&format!("{valid}&services=api.v1,db&limit=1000"))
+                .expect("valid project log query");
+        assert_eq!(
+            parsed.services,
+            Some(vec!["api.v1".to_owned(), "db".to_owned()])
+        );
+        assert_eq!(parsed.limit, 1000);
     }
 
     #[test]

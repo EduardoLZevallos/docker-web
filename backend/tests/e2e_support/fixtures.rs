@@ -108,6 +108,31 @@ pub async fn create_container(
     .await
 }
 
+/// Create a real container carrying Compose project and service labels for log tests.
+pub async fn create_compose_history_container(
+    h: &E2eHarness,
+    name: &str,
+    command: &[&str],
+    project: &str,
+    service: &str,
+    category: &str,
+) -> FixtureContainer {
+    let mut labels = fixture_labels(h, category);
+    labels.insert("com.docker.compose.project".to_owned(), project.to_owned());
+    labels.insert("com.docker.compose.service".to_owned(), service.to_owned());
+    create_container_with_labels(
+        h,
+        name,
+        command,
+        HostConfig::default(),
+        None,
+        None,
+        labels,
+        None,
+    )
+    .await
+}
+
 /// Create a running container on a fixture network with one additional label.
 pub async fn create_labeled_network_container(
     h: &E2eHarness,

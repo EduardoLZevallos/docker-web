@@ -320,6 +320,33 @@ export const logsHistorySchema = v.object({
   fetched_at: v.string(),
 });
 
+export const projectLogSourceSchema = v.object({
+  container_id: v.string(),
+  container_name: v.string(),
+  service: v.string(),
+  state: v.picklist(['ok', 'truncated', 'unavailable', 'unsupported', 'timeout', 'rate_limited']),
+});
+
+export const projectLogEntrySchema = v.object({
+  container_id: v.string(),
+  sequence: v.number(),
+  timestamp: nullableString,
+  stream: v.picklist(['stdout', 'stderr', 'stdin', 'console']),
+  line: v.string(),
+  truncated: v.boolean(),
+});
+
+export const projectLogsHistorySchema = v.object({
+  engine_id: v.string(),
+  project: v.string(),
+  fetched_at: v.string(),
+  complete: v.boolean(),
+  truncated: v.boolean(),
+  sources: v.array(projectLogSourceSchema),
+  entries: v.array(projectLogEntrySchema),
+  undated_entries: v.array(projectLogEntrySchema),
+});
+
 const logStreamLineEventSchema = v.object({
   type: v.literal('line'),
   timestamp: nullableString,
@@ -367,6 +394,7 @@ export type ComposeDiagnostic = Topology['compose_diagnostics'][number];
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 export type LogEntry = v.InferOutput<typeof logEntrySchema>;
 export type LogsHistory = v.InferOutput<typeof logsHistorySchema>;
+export type ProjectLogsHistory = v.InferOutput<typeof projectLogsHistorySchema>;
 export type LogStreamEvent = v.InferOutput<typeof logStreamEventSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {

@@ -372,3 +372,5 @@
   }
 
 }
+.project-logs-launch { margin: -4px 0 12px; }
+.project-logs-launch button { border: 1px solid var(--border); border-radius: 7px; background: var(--panel-muted); color: var(--text); font: inherit; padding: 7px 11px; cursor: pointer; }
