@@ -15,7 +15,6 @@ use std::{
     time::Duration,
 };
 
-const MAX_PER_CONTAINER: usize = 16;
 const MAX_PER_TOPOLOGY: usize = 2_000;
 const MAX_OPTIONAL_READS: usize = 8;
 const MAX_MOUNTED_JSON_BYTES: u64 = 65_536;
@@ -53,28 +52,20 @@ pub(crate) fn collect(
     Vec<ApplicationReference>,
     Vec<ApplicationReferenceDiagnostic>,
 ) {
-    let mut network_index: std::collections::HashMap<(String, String), Vec<&NetworkInfo>> =
-        std::collections::HashMap::new();
-    let mut target_index: std::collections::HashMap<(String, String), Vec<&ContainerInfo>> =
-        std::collections::HashMap::new();
-    for network in networks {
-        network_index
-            .entry((
-                network.host_id.as_deref().unwrap_or("local").to_owned(),
-                network.name.clone(),
-            ))
-            .or_default()
-            .push(network);
+    let mut ordered: Vec<_> = containers
+        .iter()
+        .filter(|source| {
+            !source.application_references.is_empty()
+                || !source.application_reference_errors.is_empty()
+                || source.application_reference_limit
+        })
+        .collect();
+    if ordered.is_empty() {
+        return (Vec::new(), Vec::new());
     }
-    for container in containers {
-        target_index
-            .entry((
-                container.host_id.as_deref().unwrap_or("local").to_owned(),
-                container.name.clone(),
-            ))
-            .or_default()
-            .push(container);
-    }
+    let network_index = network_index(networks);
+    let target_index = target_index(containers);
+    let addresses = address_index(containers);
     let online: HashSet<_> = engines
         .iter()
         .filter(|e| e.online)
@@ -82,15 +73,11 @@ pub(crate) fn collect(
         .collect();
     let mut diagnostics = Vec::new();
     let mut refs = Vec::new();
-    let mut ordered: Vec<_> = containers.iter().collect();
     ordered.sort_by_key(|c| (c.host_id.as_deref().unwrap_or(""), c.id.as_str()));
     for source in ordered {
         let engine = source.host_id.as_deref().unwrap_or("local");
         if !online.contains(engine) {
-            if (!source.application_references.is_empty()
-                || !source.application_reference_errors.is_empty())
-                && diagnostics.len() < MAX_PER_TOPOLOGY
-            {
+            if diagnostics.len() < MAX_PER_TOPOLOGY {
                 diagnostics.push(diag(engine, Some(&source.id), None, "source_unavailable"));
             }
             continue;
@@ -111,53 +98,25 @@ pub(crate) fn collect(
         if source.application_reference_limit && diagnostics.len() < MAX_PER_TOPOLOGY {
             diagnostics.push(diag(engine, Some(&source.id), None, "reference_limit"));
         }
-        let mut accepted = 0;
         for (id, d) in &source.application_references {
-            if accepted >= MAX_PER_CONTAINER || refs.len() >= MAX_PER_TOPOLOGY {
+            if refs.len() >= MAX_PER_TOPOLOGY {
                 if diagnostics.len() < MAX_PER_TOPOLOGY {
                     diagnostics.push(diag(engine, Some(&source.id), Some(id), "reference_limit"));
                 }
                 break;
             }
-            if d.port == 0
-                || !valid_host(&d.host)
-                || d.network.as_ref().is_some_and(|n| n.is_empty())
-                || d.target_container.as_ref().is_some_and(|n| n.is_empty())
-            {
-                diagnostics.push(diag(
-                    engine,
-                    Some(&source.id),
-                    Some(id),
-                    "invalid_reference",
-                ));
-                continue;
-            }
-            if d.host.parse::<IpAddr>().is_ok() && d.target_container.is_some()
-                || d.host.parse::<IpAddr>().is_err() && d.network.is_none()
-            {
-                diagnostics.push(diag(
-                    engine,
-                    Some(&source.id),
-                    Some(id),
-                    "invalid_reference",
-                ));
-                continue;
-            }
-            accepted += 1;
             let mut record = base(engine, &source.id, id, d.host.clone(), d.port);
-            if d.host.parse::<IpAddr>().is_ok() {
+            if let Ok(address) = d.host.parse::<IpAddr>() {
                 if let Some(network_name) = d.network.as_deref() {
                     resolve_network(
                         &mut record,
                         source,
-                        containers,
+                        &addresses,
                         &network_index,
                         engine,
                         network_name,
-                        &d.host,
+                        address,
                     );
-                } else if d.target_container.is_some() {
-                    unresolved(&mut record, "network_unavailable");
                 } else {
                     resolve_published(&mut record, published, source);
                 }
@@ -208,22 +167,6 @@ fn diag(
         code,
     }
 }
-fn valid_host(s: &str) -> bool {
-    if s.len() > 253 || s.is_empty() {
-        return false;
-    }
-    if s.parse::<IpAddr>().is_ok() {
-        return true;
-    }
-    s.is_ascii()
-        && s.split('.').all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && l.as_bytes()[0].is_ascii_alphanumeric()
-                && l.as_bytes()[l.len() - 1].is_ascii_alphanumeric()
-        })
-}
 fn base(e: &str, c: &str, id: &str, h: String, p: u16) -> ApplicationReference {
     ApplicationReference {
         source_engine_id: e.into(),
@@ -246,11 +189,11 @@ fn unresolved(r: &mut ApplicationReference, reason: &'static str) {
 fn resolve_network(
     r: &mut ApplicationReference,
     source: &ContainerInfo,
-    containers: &[ContainerInfo],
+    addresses: &AddressIndex<'_>,
     network_index: &std::collections::HashMap<(String, String), Vec<&NetworkInfo>>,
     engine: &str,
     name: &str,
-    host: &str,
+    address: IpAddr,
 ) {
     let matches = network_index
         .get(&(engine.to_owned(), name.to_owned()))
@@ -279,32 +222,10 @@ fn resolve_network(
         unresolved(r, "network_unavailable");
         return;
     }
-    let ip = match host.parse::<IpAddr>() {
-        Ok(i) => i,
-        Err(_) => return,
-    };
-    let mut owners = Vec::new();
-    for c in containers.iter().filter(|c| {
-        c.host_id.as_deref().unwrap_or("local") == engine
-            && matches!(c.state.as_deref(), Some("running" | "paused"))
-            && !non_bridge_mode(c.network_mode.as_deref())
-    }) {
-        if let Some(a) = c
-            .networks
-            .values()
-            .find(|a| a.network_id.as_deref() == Some(net.id.as_str()))
-            && [
-                a.ip_address.as_deref(),
-                a.ipv4_address.as_deref(),
-                a.ipv6_address.as_deref(),
-            ]
-            .iter()
-            .flatten()
-            .any(|v| v.split('/').next().and_then(|x| x.parse::<IpAddr>().ok()) == Some(ip))
-        {
-            owners.push(c);
-        }
-    }
+    let owners = addresses
+        .get(&(engine, net.id.as_str(), address))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     if owners.is_empty() {
         unresolved(r, "target_unavailable");
         return;
@@ -571,6 +492,7 @@ pub(crate) async fn collect_inferred(
     }
     let networks_by_name = network_index(networks);
     let targets_by_name = target_index(containers);
+    let addresses = address_index(containers);
     for (source, container) in selected {
         if records.len() >= MAX_PER_TOPOLOGY {
             if diagnostics.len() < MAX_PER_TOPOLOGY {
@@ -670,16 +592,16 @@ pub(crate) async fn collect_inferred(
         } else {
             "mounted_json"
         };
-        if host.parse::<IpAddr>().is_ok() {
+        if let Ok(address) = host.parse::<IpAddr>() {
             if let Some(network) = source.network.as_deref() {
                 resolve_network(
                     &mut record,
                     container,
-                    containers,
+                    &addresses,
                     &networks_by_name,
                     &source.engine_id,
                     network,
-                    &host,
+                    address,
                 );
             } else {
                 resolve_published(&mut record, published, container);
@@ -781,6 +703,39 @@ fn target_index(containers: &[ContainerInfo]) -> HashMap<(String, String), Vec<&
             ))
             .or_insert_with(Vec::new)
             .push(container);
+    }
+    index
+}
+
+type AddressIndex<'a> = HashMap<(&'a str, &'a str, IpAddr), Vec<&'a ContainerInfo>>;
+
+fn address_index(containers: &[ContainerInfo]) -> AddressIndex<'_> {
+    let mut index = AddressIndex::new();
+    for container in containers.iter().filter(|container| {
+        matches!(container.state.as_deref(), Some("running" | "paused"))
+            && !non_bridge_mode(container.network_mode.as_deref())
+    }) {
+        let engine = container.host_id.as_deref().unwrap_or("local");
+        for attachment in container.networks.values() {
+            let Some(network) = attachment.network_id.as_deref() else {
+                continue;
+            };
+            let addresses = [
+                attachment.ip_address.as_deref(),
+                attachment.ipv4_address.as_deref(),
+                attachment.ipv6_address.as_deref(),
+            ];
+            for address in addresses
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.split('/').next()?.parse::<IpAddr>().ok())
+            {
+                let owners = index.entry((engine, network, address)).or_default();
+                if owners.last().is_none_or(|owner| owner.id != container.id) {
+                    owners.push(container);
+                }
+            }
+        }
     }
     index
 }
