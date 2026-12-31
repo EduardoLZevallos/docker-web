@@ -483,6 +483,7 @@ export function filterTopology(
       networks,
       volumes,
       edges,
+      application_references: scopedTopology.application_references.filter((reference) => matchedContainerIds.has(reference.source_container_id)),
       planned_services: plannedServices,
       exposures: [
         ...scopedExposures.filter((row) => row.container_id !== null && matchedContainerIds.has(row.container_id)),

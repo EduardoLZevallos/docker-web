@@ -51,6 +51,7 @@ interface GraphVisualizationProps {
   onToggleIngress: (enabled: boolean) => void;
   activeIngressKey: string | null;
   onIngressSelect: (routeKey: string) => void;
+  referencesStale?: boolean;
 }
 
 interface GraphNodeData {
@@ -342,6 +343,7 @@ function buildGraphElements(
   labels: Map<string, string>,
   ingressPaths: boolean,
   applicationReferences: boolean,
+  referencesStale: boolean,
 ): GraphElementDefinition[] {
   const elements: GraphElementDefinition[] = [];
   const containerIds = new Map<string, string>();
@@ -442,7 +444,7 @@ function buildGraphElements(
     });
   }
 
-  if (applicationReferences) for (const reference of topology.application_references) {
+  if (applicationReferences && !referencesStale) for (const reference of topology.application_references) {
     if (reference.resolution !== 'resolved' || !reference.target_container_id) continue;
     const source = containerIds.get(reference.source_container_id);
     const target = containerIds.get(reference.target_container_id);
@@ -484,8 +486,9 @@ function applyGraphElements(
   labels: Map<string, string>,
   ingressPaths: boolean,
   applicationReferences: boolean,
+  referencesStale: boolean,
 ): boolean {
-  const definitions = buildGraphElements(topology, groups, labels, ingressPaths, applicationReferences);
+  const definitions = buildGraphElements(topology, groups, labels, ingressPaths, applicationReferences, referencesStale);
   const nextIds = new Set(definitions.map((definition) => definition.data.id));
   const stale = cy.elements().filter((element) => !nextIds.has(element.id()));
   let structuralChange = stale.length > 0;
@@ -910,6 +913,7 @@ function GraphVisualization({
   onToggleIngress,
   activeIngressKey,
   onIngressSelect,
+  referencesStale = false,
 }: GraphVisualizationProps) {
   const [showApplicationReferences, setShowApplicationReferences] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1080,7 +1084,7 @@ function GraphVisualization({
     layoutGroupsRef.current = groups;
     let structuralChange = false;
     cy.batch(() => {
-      structuralChange = applyGraphElements(cy, topology, groups, labels, ingressPaths, showApplicationReferences);
+      structuralChange = applyGraphElements(cy, topology, groups, labels, ingressPaths, showApplicationReferences, referencesStale);
     });
     bridgeReadyRef.current = true;
     if (cy.nodes().length === 0) {
@@ -1097,7 +1101,7 @@ function GraphVisualization({
       updateViewport(cy);
     }
     previousLayoutKeyRef.current = layoutKey;
-  }, [topology, layoutKey, selection, updateViewport, memberships, groups, labels, ingressPaths, showApplicationReferences]);
+  }, [topology, layoutKey, selection, updateViewport, memberships, groups, labels, ingressPaths, showApplicationReferences, referencesStale]);
 
   useEffect(() => {
     const cy = cyRef.current;

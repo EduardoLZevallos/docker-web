@@ -41,6 +41,28 @@ pub(crate) fn collect(
     Vec<ApplicationReference>,
     Vec<ApplicationReferenceDiagnostic>,
 ) {
+    let mut network_index: std::collections::HashMap<(String, String), Vec<&NetworkInfo>> =
+        std::collections::HashMap::new();
+    let mut target_index: std::collections::HashMap<(String, String), Vec<&ContainerInfo>> =
+        std::collections::HashMap::new();
+    for network in networks {
+        network_index
+            .entry((
+                network.host_id.as_deref().unwrap_or("local").to_owned(),
+                network.name.clone(),
+            ))
+            .or_default()
+            .push(network);
+    }
+    for container in containers {
+        target_index
+            .entry((
+                container.host_id.as_deref().unwrap_or("local").to_owned(),
+                container.name.clone(),
+            ))
+            .or_default()
+            .push(container);
+    }
     let online: HashSet<_> = engines
         .iter()
         .filter(|e| e.online)
@@ -53,6 +75,12 @@ pub(crate) fn collect(
     for source in ordered {
         let engine = source.host_id.as_deref().unwrap_or("local");
         if !online.contains(engine) {
+            if (!source.application_references.is_empty()
+                || !source.application_reference_errors.is_empty())
+                && diagnostics.len() < MAX_PER_TOPOLOGY
+            {
+                diagnostics.push(diag(engine, Some(&source.id), None, "source_unavailable"));
+            }
             continue;
         }
         if source.state.as_deref() != Some("running") {
@@ -111,7 +139,7 @@ pub(crate) fn collect(
                         &mut record,
                         source,
                         containers,
-                        networks,
+                        &network_index,
                         engine,
                         network_name,
                         &d.host,
@@ -127,8 +155,8 @@ pub(crate) fn collect(
                 resolve_declared(
                     &mut record,
                     source,
-                    containers,
-                    networks,
+                    &network_index,
+                    &target_index,
                     engine,
                     network_name,
                     target_name,
@@ -207,22 +235,22 @@ fn resolve_network(
     r: &mut ApplicationReference,
     source: &ContainerInfo,
     containers: &[ContainerInfo],
-    networks: &[NetworkInfo],
+    network_index: &std::collections::HashMap<(String, String), Vec<&NetworkInfo>>,
     engine: &str,
     name: &str,
     host: &str,
 ) {
-    let matches: Vec<_> = networks
-        .iter()
-        .filter(|n| n.host_id.as_deref().unwrap_or("local") == engine && n.name == name)
-        .collect();
+    let matches = network_index
+        .get(&(engine.to_owned(), name.to_owned()))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let Some(net) = matches.first().filter(|_| matches.len() == 1) else {
         unresolved(r, "network_unavailable");
         return;
     };
     if net.driver != "bridge"
         || net.name == "bridge"
-        || net.id.len() != 64
+        || !full_scoped_id(&net.id, engine)
         || source
             .network_mode
             .as_deref()
@@ -244,10 +272,11 @@ fn resolve_network(
         Err(_) => return,
     };
     let mut owners = Vec::new();
-    for c in containers
-        .iter()
-        .filter(|c| c.host_id.as_deref().unwrap_or("local") == engine)
-    {
+    for c in containers.iter().filter(|c| {
+        c.host_id.as_deref().unwrap_or("local") == engine
+            && matches!(c.state.as_deref(), Some("running" | "paused"))
+            && !non_bridge_mode(c.network_mode.as_deref())
+    }) {
         if let Some(a) = c
             .networks
             .values()
@@ -287,19 +316,16 @@ fn resolve_network(
 fn resolve_declared(
     r: &mut ApplicationReference,
     source: &ContainerInfo,
-    containers: &[ContainerInfo],
-    networks: &[NetworkInfo],
+    network_index: &std::collections::HashMap<(String, String), Vec<&NetworkInfo>>,
+    target_index: &std::collections::HashMap<(String, String), Vec<&ContainerInfo>>,
     engine: &str,
     network: &str,
     target_name: &str,
 ) {
-    let matches: Vec<_> = containers
-        .iter()
-        .filter(|c| {
-            c.host_id.as_deref().unwrap_or("local") == engine
-                && (c.name == target_name || c.name.trim_start_matches('/') == target_name)
-        })
-        .collect();
+    let matches = target_index
+        .get(&(engine.to_owned(), target_name.to_owned()))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     if matches.len() != 1 {
         unresolved(
             r,
@@ -312,25 +338,24 @@ fn resolve_declared(
         return;
     }
     let target = matches[0];
-    let nets: Vec<_> = networks
-        .iter()
-        .filter(|n| {
-            n.host_id.as_deref().unwrap_or("local") == engine
-                && n.name == network
-                && n.driver == "bridge"
-                && n.name != "bridge"
-                && n.id.len() == 64
-        })
-        .collect();
+    let nets = network_index
+        .get(&(engine.to_owned(), network.to_owned()))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     if nets.len() != 1 {
         unresolved(r, "network_unavailable");
         return;
     }
     let net = nets[0];
+    if net.driver != "bridge" || net.name == "bridge" || !full_scoped_id(&net.id, engine) {
+        unresolved(r, "network_unavailable");
+        return;
+    }
     let attached = |c: &ContainerInfo| {
-        c.networks
-            .values()
-            .any(|a| a.network_id.as_deref() == Some(net.id.as_str()))
+        !non_bridge_mode(c.network_mode.as_deref())
+            && c.networks
+                .values()
+                .any(|a| a.network_id.as_deref() == Some(net.id.as_str()))
     };
     if !attached(source) || !attached(target) {
         unresolved(r, "network_unavailable");
@@ -378,4 +403,11 @@ fn resolved(r: &mut ApplicationReference, e: &str, c: &ContainerInfo, n: &str, k
     r.target_engine_id = Some(e.into());
     r.target_container_id = Some(c.id.clone());
     r.network_id = Some(n.into());
+}
+fn non_bridge_mode(mode: Option<&str>) -> bool {
+    mode.is_some_and(|m| m.starts_with("container:") || matches!(m, "host" | "none"))
+}
+fn full_scoped_id(id: &str, engine: &str) -> bool {
+    let raw = id.strip_prefix(&format!("{engine}:")).unwrap_or(id);
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
 }

@@ -926,6 +926,7 @@ function App() {
               onToggleIngress={setIngressPaths}
               activeIngressKey={activeIngressRouteKey}
               onIngressSelect={setActiveIngressRouteKey}
+              referencesStale={Boolean(topologyError)}
             /> : <TopologyTable
               containers={display?.topology.containers ?? []}
               exposures={display?.topology.exposures ?? []}

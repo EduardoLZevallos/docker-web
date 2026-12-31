@@ -107,6 +107,32 @@ pub async fn create_container(
     .await
 }
 
+/// Create a running container on a fixture network with one additional label.
+pub async fn create_labeled_network_container(
+    h: &E2eHarness,
+    name: &str,
+    network: &str,
+    key: &str,
+    value: &str,
+    category: &str,
+) -> FixtureContainer {
+    let mut labels = fixture_labels(h, category);
+    labels.insert(key.to_owned(), value.to_owned());
+    create_container_with_labels(
+        h,
+        name,
+        &["sh", "-c", "sleep 3600"],
+        HostConfig {
+            network_mode: Some(network.to_owned()),
+            ..Default::default()
+        },
+        None,
+        None,
+        labels,
+    )
+    .await
+}
+
 /// Create a fixture container with additional Docker labels.
 pub async fn create_compose_container(
     h: &E2eHarness,

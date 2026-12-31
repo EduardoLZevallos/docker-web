@@ -942,6 +942,38 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
 }
 
 #[tokio::test]
+async fn topology_declared_network_reference_resolves_named_running_target() {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            // GIVEN two running containers on one isolated user-defined bridge
+            fixtures::ensure_image(h).await;
+            let network = fixtures::create_network(h, &h.unique_name("reference-network"), "bridge", false, "application-reference").await;
+            let target_name = h.unique_name("reference-db");
+            let target = fixtures::create_labeled_network_container(h, &target_name, &network.name, "fixture.target", "yes", "application-reference").await;
+            let source = fixtures::create_labeled_network_container(
+                h, &h.unique_name("reference-web"), &network.name,
+                "docker-web.reference.database",
+                &format!("{{\"host\":\"db\",\"port\":5432,\"network\":\"{}\",\"target_container\":\"{}\"}}", network.name, target_name),
+                "application-reference",
+            ).await;
+            fixtures::start_container(h, &target.id).await;
+            fixtures::start_container(h, &source.id).await;
+
+            // WHEN the isolated backend returns topology
+            let (status, topology) = h.get("/api/topology").await;
+
+            // THEN the configured dependency is a separate, directed application reference
+            assert_eq!(status, reqwest::StatusCode::OK);
+            let reference = topology["application_references"].as_array().unwrap().iter().find(|item| item["source_container_id"].as_str().is_some_and(|id| id.ends_with(&source.id)) && item["reference_id"] == "database").expect("declared reference");
+            assert_eq!(reference["resolution"], "resolved");
+            assert_eq!(reference["match_kind"], "declared_container");
+            assert!(reference["target_container_id"].as_str().is_some_and(|id| id.ends_with(&target.id)));
+            assert!(topology["compose_dependencies"].as_array().is_some_and(|items| items.is_empty()));
+        })
+    }).await;
+}
+
+#[tokio::test]
 async fn topology_events_private_container_create_emits_sanitized_invalidation() {
     // GIVEN the real backend and Docker event watcher connected to this test's private DinD engine
     E2eHarness::run(|h| {
