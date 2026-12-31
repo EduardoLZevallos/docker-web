@@ -106,18 +106,22 @@ export interface FixturePortBinding {
 }
 
 export interface FixtureContainerOptions {
+  name?: string;
   networks?: string[];
   command?: string[];
   image?: string;
   start?: boolean;
   pause?: boolean;
   publishPort?: number;
-  exposePorts?: number[];
+  exposePorts?: (number | `${number}/${'tcp' | 'udp' | 'sctp'}`)[];
   bindings?: FixturePortBinding[];
+  logDriver?: string;
   waitForState?: string;
   mounts?: string[];
   composeProject?: string;
   composeService?: string;
+  labels?: Readonly<Record<string, string>>;
+  healthCheck?: { command: string; interval?: string; retries?: number };
 }
 
 export interface ExpectedPortBinding {
@@ -660,8 +664,9 @@ export class DockerFixture {
       );
     }
 
-    const name = this.resourceName(stem);
+    const name = options.name ?? this.resourceName(stem);
     const args = ['create', '--name', name, ...this.labelArgs()];
+    for (const [key, value] of Object.entries(options.labels ?? {})) args.push('--label', `${key}=${value}`);
     if (options.composeProject) args.push('--label', `com.docker.compose.project=${options.composeProject}`);
     if (options.composeService) args.push('--label', `com.docker.compose.service=${options.composeService}`);
     if (networks.length > 0) {
@@ -687,8 +692,17 @@ export class DockerFixture {
       );
     }
     for (const mount of options.mounts ?? []) args.push('--mount', mount);
+    if (options.healthCheck) {
+      args.push('--health-cmd', options.healthCheck.command);
+      args.push('--health-interval', options.healthCheck.interval ?? '1s');
+      args.push('--health-timeout', '1s');
+      args.push('--health-retries', String(options.healthCheck.retries ?? 1));
+    }
     for (const port of options.exposePorts ?? []) {
-      args.push('--expose', `${port}/tcp`);
+      args.push('--expose', typeof port === 'number' ? `${port}/tcp` : port);
+    }
+    if (options.logDriver) {
+      args.push('--log-driver', options.logDriver);
     }
     args.push(options.image ?? E2E_IMAGE);
     args.push(

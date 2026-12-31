@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import AlertsPanel from './components/AlertsPanel';
 import DetailsPanel from './components/DetailsPanel';
+import ProxyRoutesPanel from './components/ProxyRoutesPanel';
 import GraphVisualization from './components/GraphVisualization';
 import SearchBar from './components/SearchBar';
 import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
 import TopologyTable from './components/TopologyTable';
-import { ApiError, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
+import { ApiError, fetchAlerts, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
 import type {
+  AlertItem,
+  AlertsSnapshot,
   AuthStatus,
   LastSuccess,
   NodeSelection,
+  ProxyRoute,
   RuntimeConfig,
   ThemeName,
   Topology,
@@ -20,6 +25,8 @@ import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
 const FALLBACK_INTERVAL_SECONDS = 30;
+const ALERT_REFRESH_INTERVAL_MS = 15_000;
+const HOST_LISTENER_TTL_MS = 120_000;
 
 function readStoredTheme(): ThemeName | null {
   try {
@@ -66,14 +73,17 @@ function App() {
   const [configError, setConfigError] = useState<string | null>(null);
   const [topology, setTopology] = useState<Topology | null>(null);
   const [topologyError, setTopologyError] = useState<string | null>(null);
+  const [listenerExpiryTick, setListenerExpiryTick] = useState(0);
   const [lastSuccess, setLastSuccess] = useState<LastSuccess | null>(null);
   const [query, setQuery] = useState('');
   const [networkId, setNetworkId] = useState('');
   const [publishedOnly, setPublishedOnly] = useState(false);
+  const [exposureFilter, setExposureFilter] = useState<'all' | 'loopback' | 'lan' | 'public' | 'unknown'>('all');
   const [profileStateFilter, setProfileStateFilter] = useState<'all' | 'default' | 'active' | 'inactive'>('all');
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
+  const [selectionNotice, setSelectionNotice] = useState('');
   const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
   const [isRefreshing, setIsRefreshing] = useState(true);
   const [isInitialLoad, setIsInitialLoad] = useState(true);
@@ -81,6 +91,9 @@ function App() {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [alertsSnapshot, setAlertsSnapshot] = useState<AlertsSnapshot | null>(null);
+  const [alertsLoading, setAlertsLoading] = useState(true);
+  const [alertsError, setAlertsError] = useState<string | null>(null);
 
   const configRef = useRef<RuntimeConfig | null>(null);
   const intervalRef = useRef(FALLBACK_INTERVAL_SECONDS);
@@ -88,10 +101,49 @@ function App() {
   const abortRef = useRef<AbortController | null>(null);
   const refreshInFlightRef = useRef(false);
   const trailingInvalidationRef = useRef(false);
+  const hostListenerExpiryRef = useRef(new Map<string, number>());
   const mountedRef = useRef(false);
   const authenticatedRef = useRef(false);
   const authExpiryTimerRef = useRef<number | null>(null);
   const authStatusRequestRef = useRef(0);
+  const alertsAbortRef = useRef<AbortController | null>(null);
+
+  const currentContainerIds = useMemo(() => {
+    const engineId = alertsSnapshot?.engine_id;
+    if (!engineId || topologyError || !topology) return null;
+    const engine = topology.hosts.find((host) => host.id === engineId);
+    if (!engine?.online) return null;
+    return new Set(topology.containers
+      .filter((container) => container.host_id === engineId)
+      .map((container) => container.id));
+  }, [alertsSnapshot?.engine_id, topology, topologyError]);
+
+  const showAlertResource = useCallback((alert: AlertItem) => {
+    setQuery('');
+    setHostId(alert.engine_id);
+    setNetworkId('');
+    setProjectKey('');
+    setPublishedOnly(false);
+    setExposureFilter('all');
+    setProfileStateFilter('all');
+    setSelection({ kind: 'container', id: alert.resource_id, hostId: alert.engine_id });
+  }, []);
+
+  const showRouteBackend = useCallback((route: ProxyRoute) => {
+    if (!route.container_id) return;
+    const container = topology?.containers.find((item) => item.id === route.container_id);
+    setQuery('');
+    setHostId(route.engine_id);
+    setNetworkId('');
+    setProjectKey(container?.compose_project
+      ? composeProjectKey(container.host_id ?? null, container.compose_project)
+      : '');
+    setPublishedOnly(false);
+    setExposureFilter('all');
+    setProfileStateFilter('all');
+    setSelection({ kind: 'container', id: route.container_id, hostId: route.engine_id });
+    setSelectionNotice(`Showing ${container?.name ?? route.container_name ?? 'container'} from the reverse proxy route.`);
+  }, [topology]);
 
   const invalidateSession = useCallback(() => {
     authStatusRequestRef.current += 1;
@@ -102,19 +154,57 @@ function App() {
     timerRef.current = null;
     authExpiryTimerRef.current = null;
     abortRef.current?.abort();
+    alertsAbortRef.current?.abort();
     configRef.current = null;
     intervalRef.current = FALLBACK_INTERVAL_SECONDS;
     setConfig(null);
     setTopology(null);
     setSelection(null);
+    setSelectionNotice('');
     setLastSuccess(null);
+    setAlertsSnapshot(null);
+    setAlertsError(null);
+    setAlertsLoading(true);
     setQuery('');
     setProfileStateFilter('all');
     setHostId('');
     setNetworkId('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setAuthStatus((state) => state ? { ...state, authenticated: false } : state);
   }, []);
+
+  useEffect(() => {
+    if (!authStatus?.authenticated) return;
+    const controller = new AbortController();
+    alertsAbortRef.current = controller;
+    let timer: number | undefined;
+    const refreshAlerts = async () => {
+      if (controller.signal.aborted) return;
+      try {
+        const snapshot = await fetchAlerts(controller.signal);
+        if (controller.signal.aborted) return;
+        setAlertsSnapshot(snapshot);
+        setAlertsError(null);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && error.status === 401) {
+          invalidateSession();
+          return;
+        }
+        setAlertsError('Please try again shortly.');
+      }
+      setAlertsLoading(false);
+      if (!controller.signal.aborted) timer = window.setTimeout(() => void refreshAlerts(), ALERT_REFRESH_INTERVAL_MS);
+    };
+    setAlertsLoading(true);
+    void refreshAlerts();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+      alertsAbortRef.current = null;
+    };
+  }, [authStatus?.authenticated, invalidateSession]);
 
   const runRefreshCycle = useCallback(async () => {
     if (refreshInFlightRef.current || !mountedRef.current) {
@@ -164,11 +254,27 @@ function App() {
         if (controller.signal.aborted) {
           return;
         }
+        const receivedAt = Date.now();
+        const monotonicReceivedAt = performance.now();
+        const serverTimestamp = Date.parse(nextTopology.timestamp);
+        for (const source of nextTopology.host_listener_sources) {
+          if (!source.sampled_at) continue;
+          const sampledAt = Date.parse(source.sampled_at);
+          const key = `${source.engine_id}:${source.sampled_at}`;
+          const deadline = monotonicReceivedAt + Math.max(0, sampledAt + HOST_LISTENER_TTL_MS - serverTimestamp);
+          const previousDeadline = hostListenerExpiryRef.current.get(key);
+          hostListenerExpiryRef.current.set(key, previousDeadline === undefined ? deadline : Math.min(previousDeadline, deadline));
+        }
+        while (hostListenerExpiryRef.current.size > 128) {
+          const oldestKey = hostListenerExpiryRef.current.keys().next().value;
+          if (oldestKey === undefined) break;
+          hostListenerExpiryRef.current.delete(oldestKey);
+        }
         setTopology(nextTopology);
         setTopologyError(null);
         setLastSuccess({
           timestamp: nextTopology.timestamp,
-          receivedAt: Date.now(),
+          receivedAt,
         });
       } catch (error) {
         if (controller.signal.aborted) {
@@ -324,17 +430,79 @@ function App() {
   const pinnedNetworkId =
     selection?.kind === 'network' ? selection.id : null;
 
+  const visibleHealthTopology = useMemo(() => {
+    if (!topology || !topologyError) return topology;
+    return {
+      ...topology,
+      health_inventory_degraded: true,
+      containers: topology.containers.map((container) => ({ ...container, health: 'unknown' as const })),
+      exposures: topology.exposures.map((row) => ({ ...row, classification: 'unknown' as const, freshness: 'unknown' as const })),
+      host_listeners: topology.host_listeners.filter((listener) => listener.provenance !== 'observed'),
+      host_listener_sources: topology.host_listener_sources.map((source) => ({ ...source, state: 'unavailable' as const })),
+    };
+  }, [topology, topologyError]);
+
+  const listenerDeadlines = (visibleHealthTopology?.host_listener_sources ?? []).flatMap((source) => {
+    if (!source.sampled_at) return [];
+    const deadline = hostListenerExpiryRef.current.get(`${source.engine_id}:${source.sampled_at}`);
+    return deadline !== undefined && deadline > performance.now() ? [deadline] : [];
+  });
+  const nextListenerDeadline = Math.min(...listenerDeadlines);
+  useEffect(() => {
+    if (!Number.isFinite(nextListenerDeadline)) return undefined;
+    const delay = Math.max(0, Math.ceil(nextListenerDeadline - performance.now()));
+    const timer = window.setTimeout(() => setListenerExpiryTick((value) => value + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextListenerDeadline]);
+
+  const freshListenerTopology = useMemo(() => {
+    if (!visibleHealthTopology) return visibleHealthTopology;
+    const isFresh = (engineId: string, sampledAt: string | null) => sampledAt !== null
+      && (hostListenerExpiryRef.current.get(`${engineId}:${sampledAt}`) ?? 0) > performance.now();
+    const freshSources = visibleHealthTopology.host_listener_sources.map((source) => {
+      return isFresh(source.engine_id, source.sampled_at) ? source : { ...source, state: 'unavailable' as const };
+    });
+    const activeEngines = new Set(freshSources.filter((source) => source.state !== 'unavailable').map((source) => source.engine_id));
+    return {
+      ...visibleHealthTopology,
+      host_listener_sources: freshSources,
+      host_listeners: visibleHealthTopology.host_listeners.filter((listener) => listener.provenance !== 'observed' || (activeEngines.has(listener.engine_id) && isFresh(listener.engine_id, listener.sampled_at))),
+    };
+  }, [visibleHealthTopology, listenerExpiryTick]);
+
   const display = useMemo(
-    () => topology ? filterTopology(topology, query, {
+    () => freshListenerTopology ? filterTopology(freshListenerTopology, query, {
       hostId,
       projectKey: projectKey || null,
       networkId: networkId || null,
       publishedOnly,
+      exposure: exposureFilter,
       profileState: profileStateFilter,
       pinnedNetworkId,
     }) : null,
-    [topology, hostId, query, networkId, projectKey, publishedOnly, profileStateFilter, pinnedNetworkId],
+    [freshListenerTopology, hostId, query, networkId, projectKey, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
   );
+  const visibleContainerIds = useMemo(
+    () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
+    [display],
+  );
+  const visibleHostListenerSources = display?.topology.host_listener_sources.filter((source) =>
+    !hostId || source.engine_id === hostId,
+  ) ?? [];
+  const visibleHostListeners = useMemo(() => {
+    if (!display) return [];
+    const restricted = Boolean(
+      networkId || projectKey || query.trim() || publishedOnly
+      || exposureFilter !== 'all' || profileStateFilter !== 'all',
+    );
+    return display.topology.host_listeners.filter((listener) =>
+      (listener.container_id !== null && visibleContainerIds.has(listener.container_id))
+      || (!restricted && listener.container_id === null && (!hostId || listener.engine_id === hostId)),
+    );
+  }, [display, hostId, networkId, projectKey, query, publishedOnly, exposureFilter, profileStateFilter, visibleContainerIds]);
+  const exposureCount = display?.topology.exposures.filter((row) =>
+    exposureFilter === 'all' || row.classification === exposureFilter,
+  ).length ?? 0;
   const visibleNetworkMemberCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     for (const edge of display?.topology.edges ?? []) {
@@ -423,6 +591,7 @@ function App() {
   const handleSelect = useCallback(
     (nextSelection: NodeSelection | null) => {
       setSelection(nextSelection);
+      if (nextSelection === null) setSelectionNotice('');
     },
     [],
   );
@@ -431,6 +600,7 @@ function App() {
     setQuery('');
     setNetworkId('');
     setPublishedOnly(false);
+    setExposureFilter('all');
     setProfileStateFilter('all');
     setHostId('');
     setProjectKey('');
@@ -508,7 +678,7 @@ function App() {
   const visibleNetworks = display?.visibleNetworks ?? 0;
   const filtersActive = display?.active ?? false;
   const noMatches = Boolean(filtersActive && display && !display.hasMatches);
-  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly || profileStateFilter !== 'all');
+  const hasAdvancedFilters = Boolean(hostId || networkId || projectKey || publishedOnly || exposureFilter !== 'all' || profileStateFilter !== 'all');
 
   const emptyContainerMessage = display?.active
     ? hasAdvancedFilters
@@ -559,6 +729,10 @@ function App() {
   const topologySummary = filtersActive
     ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${volumeTotal}${plannedSummary}`
     : `${containerTotal} · ${networkTotal}${volumeTotal}${plannedSummary}`;
+  const routeEngineId = topology?.proxy_route_sources[0]?.engine_id;
+  const routeInventoryAvailable = Boolean(
+    !topologyError && routeEngineId && topology?.hosts.some((host) => host.id === routeEngineId && host.online),
+  );
 
   return (
     <div
@@ -581,6 +755,28 @@ function App() {
 
       <main className="app-main">
         <div className="notice-stack">
+          <AlertsPanel
+            alerts={alertsSnapshot?.alerts ?? []}
+            stale={alertsSnapshot?.stale ?? false}
+            loading={alertsLoading}
+            error={alertsError}
+            currentContainerIds={currentContainerIds}
+            onSelect={showAlertResource}
+          />
+          {topology && (topology.proxy_routes.length > 0 || topology.proxy_route_sources.length > 0) && (
+            <ProxyRoutesPanel
+              routes={display?.topology.proxy_routes ?? []}
+              sources={topology.proxy_route_sources}
+              containers={topology.containers}
+              hostId={hostId}
+              projectKey={projectKey}
+              networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
+              networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
+              inventoryAvailable={routeInventoryAvailable}
+              onSelect={showRouteBackend}
+            />
+          )}
+          {selectionNotice && <div className="notice notice-info" role="status" data-testid="selection-reconciled-notice">{selectionNotice}</div>}
           {authError && <div className="notice notice-error" role="alert">{authError}</div>}
           {isInitialLoad && (
             <div
@@ -619,6 +815,7 @@ function App() {
             </div>
           )}
           {topology?.volume_inventory_degraded && <div className="notice notice-warning" role="status" data-testid="volume-inventory-warning"><strong>Volume inventory is incomplete.</strong> Some named volume metadata or mount relationships may be unavailable.</div>}
+          {topology?.health_inventory_degraded && <div className="notice notice-info" role="status" data-testid="health-inventory-warning">Some container health checks are unknown because health collection is unavailable or bounded.</div>}
 
           {config?.demo_mode && (
             <div
@@ -669,12 +866,15 @@ function App() {
             profileStateFilter={profileStateFilter}
             networkId={networkId}
             publishedOnly={publishedOnly}
+            exposureFilter={exposureFilter}
+            exposureCount={exposureCount}
             publishedCount={publishedCount}
             query={query}
             onChangeHost={(nextHostId) => { setHostId(nextHostId); setNetworkId(''); setProjectKey(''); }}
             onChangeNetwork={setNetworkId}
             onChangeProject={setProjectKey}
             onChangePublishedOnly={setPublishedOnly}
+            onChangeExposure={setExposureFilter}
             onChangeProfileState={setProfileStateFilter}
             onReset={handleClearFilters}
           />
@@ -707,9 +907,12 @@ function App() {
               selection={selection}
               onSelect={handleSelect}
               emptyState={graphEmptyState}
-              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${profileStateFilter}`}
+              layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${exposureFilter}|${profileStateFilter}`}
             /> : <TopologyTable
               containers={display?.topology.containers ?? []}
+              exposures={display?.topology.exposures ?? []}
+              hostListeners={visibleHostListeners}
+              hostListenerSources={visibleHostListenerSources}
               networks={display?.topology.networks ?? []}
               hosts={topology?.hosts ?? []}
               selection={selection}
@@ -723,6 +926,9 @@ function App() {
           <aside className="sidebar" aria-label="Topology browser">
             <TopologyList
               containers={display?.topology.containers ?? []}
+              exposures={display?.topology.exposures ?? []}
+              hostListeners={visibleHostListeners}
+              hostListenerSources={visibleHostListenerSources}
               plannedServices={display?.topology.planned_services ?? []}
               networks={display?.topology.networks ?? []}
               volumes={display?.topology.volumes ?? []}
@@ -738,10 +944,14 @@ function App() {
             />
             {selection && (
               <DetailsPanel
-                topology={topology}
+                topology={freshListenerTopology}
+                exposureRows={display?.topology.exposures ?? []}
+                hostListeners={visibleHostListeners.filter((listener) => listener.container_id === selection.id)}
+                hostListenerSources={visibleHostListenerSources}
                 visibleContainers={display?.topology.containers ?? []}
                 selection={selection}
                 projectKey={projectKey || null}
+                metricsEnabled={!topologyError}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
               />
             )}

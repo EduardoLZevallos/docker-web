@@ -2,6 +2,11 @@ import { expect, test } from './support/test';
 import { openApp, listButton, readGraphSnapshot } from './support/ui';
 
 test('filters duplicate topology names by configured Docker host and shows LAN status', async ({ page }) => {
+  const metricRequests: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/metrics')) metricRequests.push(path);
+  });
   const topologyResponse = {
       containers: [
         { id: 'alpha:container-a', host_id: 'alpha', compose_project: 'same-project', compose_service: 'web', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '0.0.0.0' }], networks: {} },
@@ -42,6 +47,14 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
       body: JSON.stringify(body),
     });
   });
+  await page.route('**/api/engines/alpha/containers/container-a/metrics', (route) => route.fulfill({
+    json: {
+      engine_id: 'alpha', container_id: 'container-a', status: 'available',
+      sampled_at: new Date().toISOString(), age_ms: 0,
+      cpu_percent: 0, memory_used_bytes: 0, memory_limit_bytes: 0,
+      network_rx_bytes: 0, network_tx_bytes: 0,
+    },
+  }));
 
   await openApp(page);
   const hostFilter = page.getByTestId('host-filter');
@@ -74,12 +87,14 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
     .locator('xpath=ancestor::tr');
   await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
   await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
-  await expect(alphaContainerRow.getByRole('cell').nth(2)).toHaveText('same-project · Alpha');
-  await expect(betaContainerRow.getByRole('cell').nth(2)).toHaveText('same-project · Beta');
+  await expect(alphaContainerRow.getByRole('cell', { name: 'same-project · Alpha', exact: true })).toBeVisible();
+  await expect(betaContainerRow.getByRole('cell', { name: 'same-project · Beta', exact: true })).toBeVisible();
   await expect(alphaNetworkRow.getByRole('cell').first()).toHaveText('Alpha');
   await expect(betaNetworkRow.getByRole('cell').first()).toHaveText('Beta');
   await containerTable.getByRole('button', { name: 'Select container same-name on Alpha' }).click();
   await expect(page.getByTestId('details-container-host')).toHaveText('Alpha');
+  await expect(page.getByTestId('container-metrics-status')).toHaveText('Available');
+  expect(metricRequests[0]).toBe('/api/engines/alpha/containers/container-a/metrics');
 
   // THEN filtering to Beta leaves its duplicate row visible and labels it with Beta.
   await hostFilter.selectOption('beta');
@@ -160,6 +175,8 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
   await expect(page.getByTestId('details-container-ports')).toContainText('loopback');
   await expect(page.getByTestId('details-container-ports')).toContainText('Docker-reported');
+  await expect(page.getByTestId('container-metrics-status')).toContainText('paused');
+  expect(metricRequests.every((path) => path === '/api/engines/alpha/containers/container-a/metrics')).toBe(true);
 
   topologyResponse.hosts = topologyResponse.hosts.filter((host) => host.id !== 'beta');
   topologyResponse.containers = topologyResponse.containers.filter((container) => container.host_id !== 'beta');

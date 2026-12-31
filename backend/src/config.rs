@@ -110,6 +110,30 @@ pub struct Config {
     #[serde(default)]
     pub compose_sources: Vec<ComposeSource>,
 
+    /// Opt-in Traefik labels or read-only NPM route exports from the default engine.
+    #[serde(default)]
+    pub proxy_route_sources: Vec<ProxyRouteSource>,
+
+    /// Operator supplied LAN/public intent for route summaries.
+    #[serde(default)]
+    pub proxy_route_visibility: Vec<ProxyRouteVisibility>,
+
+    /// Additional LAN CIDRs scoped to an Engine; Engine LAN subnets are used as well.
+    #[serde(default)]
+    pub exposure_lan_networks: Vec<ExposureLanNetwork>,
+
+    /// Opt-in bounded snapshots of host listeners, keyed to an Engine.
+    #[serde(default)]
+    pub host_listener_sources: Vec<HostListenerSource>,
+
+    /// Operator supplied host-network listener hints, keyed to an Engine.
+    #[serde(default)]
+    pub host_listener_hints: Vec<HostListenerHint>,
+
+    /// Add non-authoritative estimates from Docker exposed-port metadata.
+    #[serde(default)]
+    pub host_listener_estimates_enabled: bool,
+
     #[serde(default)]
     #[validate(nested)]
     pub auth: Option<Auth>,
@@ -128,6 +152,67 @@ pub struct ComposeSource {
     /// Profiles explicitly activated for this project. Omitted profiles remain inactive.
     #[serde(default)]
     pub active_profiles: Vec<String>,
+}
+
+/// One explicitly configured reverse-proxy source on the default Docker engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ProxyRouteSource {
+    #[validate(length(min = 1, max = 32))]
+    pub provider: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Docker network used for conservative NPM target matching.
+    #[serde(default)]
+    pub network: Option<String>,
+    /// Stable proxy identity used to scope route IDs.
+    #[serde(default)]
+    pub proxy_id: Option<String>,
+    /// Traefik Docker provider exposedByDefault setting.
+    #[serde(default = "default_proxy_exposed_by_default")]
+    pub exposed_by_default: bool,
+}
+
+fn default_proxy_exposed_by_default() -> bool {
+    true
+}
+
+/// Explicit visibility intent for one default-engine route.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ProxyRouteVisibility {
+    pub engine_id: String,
+    pub provider: String,
+    pub proxy_id: String,
+    pub route_id: String,
+    pub visibility: String,
+}
+
+/// An additional subnet considered LAN reachable on one engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct ExposureLanNetwork {
+    pub engine_id: String,
+    pub cidr: String,
+}
+
+/// One external observer snapshot file for a Docker Engine.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct HostListenerSource {
+    pub engine_id: String,
+    pub path: String,
+}
+
+/// An operator supplied host-network listener hint.
+#[derive(Debug, Serialize, Deserialize, Validate, Clone)]
+pub struct HostListenerHint {
+    pub engine_id: String,
+    #[serde(default)]
+    pub container_id: Option<String>,
+    #[serde(default)]
+    pub container_name: Option<String>,
+    pub protocol: String,
+    pub address: Option<String>,
+    pub port: u16,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// Connection and LAN metadata for one named Docker Engine.
@@ -434,15 +519,7 @@ impl Config {
                 )));
             }
             for subnet in &host.lan_subnets {
-                let valid = subnet.rsplit_once('/').is_some_and(|(address, prefix)| {
-                    address
-                        .parse::<std::net::IpAddr>()
-                        .ok()
-                        .zip(prefix.parse::<u8>().ok())
-                        .is_some_and(|(address, prefix)| {
-                            prefix <= if address.is_ipv4() { 32 } else { 128 }
-                        })
-                });
+                let valid = crate::ip_network::parse_cidr(subnet).is_some();
                 if !valid {
                     return Err(ConfigError::ValidationError(format!(
                         "Docker host {} has an invalid LAN subnet: {subnet}",
@@ -459,6 +536,48 @@ impl Config {
                 ))
             })?;
         }
+        if let Ok(sources) = std::env::var("DOCKER_WEB_PROXY_ROUTE_SOURCES") {
+            config.proxy_route_sources = serde_json::from_str(&sources).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_PROXY_ROUTE_SOURCES must be a JSON array of provider/path objects: {error}"
+                ))
+            })?;
+        }
+        if let Ok(visibility) = std::env::var("DOCKER_WEB_PROXY_ROUTE_VISIBILITY") {
+            config.proxy_route_visibility = serde_json::from_str(&visibility).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_PROXY_ROUTE_VISIBILITY must be a JSON array: {error}"
+                ))
+            })?;
+        }
+        if let Ok(networks) = std::env::var("DOCKER_WEB_EXPOSURE_LAN_NETWORKS") {
+            config.exposure_lan_networks = serde_json::from_str(&networks).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_EXPOSURE_LAN_NETWORKS must be a JSON array of engine_id/cidr objects: {error}"
+                ))
+            })?;
+        }
+        if let Ok(sources) = std::env::var("DOCKER_WEB_HOST_LISTENER_SOURCES") {
+            config.host_listener_sources = serde_json::from_str(&sources).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_HOST_LISTENER_SOURCES must be a JSON array: {error}"
+                ))
+            })?;
+        }
+        if let Ok(hints) = std::env::var("DOCKER_WEB_HOST_LISTENER_HINTS") {
+            config.host_listener_hints = serde_json::from_str(&hints).map_err(|error| {
+                ConfigError::ValidationError(format!(
+                    "DOCKER_WEB_HOST_LISTENER_HINTS must be a JSON array: {error}"
+                ))
+            })?;
+        }
+        if let Ok(enabled) = std::env::var("DOCKER_WEB_HOST_LISTENER_ESTIMATES_ENABLED") {
+            config.host_listener_estimates_enabled = enabled.parse().map_err(|_| {
+                ConfigError::ValidationError(
+                    "DOCKER_WEB_HOST_LISTENER_ESTIMATES_ENABLED must be true or false".into(),
+                )
+            })?;
+        }
         let engine_ids: Vec<&str> = if config.docker_hosts.is_empty() {
             vec!["local"]
         } else {
@@ -468,6 +587,54 @@ impl Config {
                 .map(|host| host.id.as_str())
                 .collect()
         };
+        let mut listener_source_engines = std::collections::HashSet::new();
+        if config.host_listener_sources.iter().any(|source| {
+            let engine_id = if source.engine_id == "default" {
+                engine_ids.first().copied().unwrap_or("local")
+            } else {
+                source.engine_id.as_str()
+            };
+            !engine_ids.contains(&engine_id)
+                || source.path.len() > 512
+                || !Path::new(&source.path).is_absolute()
+                || !listener_source_engines.insert(engine_id.to_owned())
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Host listener sources require a unique configured engine and an absolute path up to 512 bytes".into(),
+            ));
+        }
+        if config.host_listener_hints.iter().any(|hint| {
+            (hint.engine_id != "default" && !engine_ids.contains(&hint.engine_id.as_str()))
+                || hint.container_id.is_some() == hint.container_name.is_some()
+                || hint.container_id.as_deref().is_some_and(|id| {
+                    id.len() != 64
+                        || !id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                })
+                || hint.container_name.as_deref().is_some_and(|name| {
+                    name.is_empty() || name.len() > 255 || name.starts_with('/')
+                })
+                || !matches!(hint.protocol.as_str(), "tcp" | "udp")
+                || hint
+                    .address
+                    .as_deref()
+                    .is_some_and(|address| address.parse::<std::net::IpAddr>().is_err())
+                || hint.port == 0
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Host listener hints require a configured engine, valid selector, protocol, address, and port".into(),
+            ));
+        }
+        if config.exposure_lan_networks.iter().any(|network| {
+            crate::ip_network::parse_cidr(&network.cidr).is_none()
+                || (network.engine_id != "default"
+                    && !engine_ids.contains(&network.engine_id.as_str()))
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Exposure LAN networks require a configured engine ID and valid CIDR".into(),
+            ));
+        }
         for source in &mut config.compose_sources {
             if source.host_id.is_none() {
                 if engine_ids.len() != 1 {
@@ -497,6 +664,52 @@ impl Config {
                     "Compose sources require a valid project identifier, an absolute path up to 512 bytes, and at most 64 valid active profiles".into(),
                 ));
             }
+        }
+        if config.proxy_route_sources.iter().any(|source| {
+            !matches!(source.provider.as_str(), "traefik" | "nginx_proxy_manager")
+                || source
+                    .path
+                    .as_deref()
+                    .is_some_and(|path| path.len() > 512 || !Path::new(path).is_absolute())
+                || (source.provider == "nginx_proxy_manager" && source.path.is_none())
+                || (source.provider == "traefik" && source.path.is_some())
+                || (source.provider == "traefik" && source.network.is_some())
+                || (source.provider == "traefik" && source.proxy_id.is_none())
+                || source
+                    .network
+                    .as_deref()
+                    .is_some_and(|network| !valid_compose_identifier(network))
+                || source
+                    .proxy_id
+                    .as_deref()
+                    .is_some_and(|id| !valid_compose_identifier(id))
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Proxy route sources require a supported provider and a safe source path".into(),
+            ));
+        }
+        if config
+            .proxy_route_sources
+            .iter()
+            .filter(|source| source.provider == "traefik")
+            .count()
+            > 1
+        {
+            return Err(ConfigError::ValidationError(
+                "At most one Traefik Docker-label source may be configured per engine".into(),
+            ));
+        }
+        if config.proxy_route_visibility.iter().any(|item| {
+            !matches!(item.provider.as_str(), "traefik" | "nginx_proxy_manager")
+                || !matches!(item.visibility.as_str(), "lan_only" | "public")
+                || (item.engine_id != "default" && !engine_ids.contains(&item.engine_id.as_str()))
+                || !valid_compose_identifier(&item.proxy_id)
+                || !valid_compose_identifier(&item.route_id)
+        }) {
+            return Err(ConfigError::ValidationError(
+                "Proxy route visibility requires a configured Engine ID and lan_only/public intent"
+                    .into(),
+            ));
         }
 
         // Validate configuration

@@ -1,10 +1,11 @@
 import { useMemo, useState } from "react";
-import type { Container, EngineStatus, Network, NodeSelection } from "../types";
+import type { Container, EngineStatus, Exposure, HostListener, Network, NodeSelection, Topology } from "../types";
 import {
   formatHostAddress,
   formatPort,
   getNetworkIpamConfigs,
   isCurrentBindingState,
+  containerHealthLabel,
   textOrDash,
 } from "../utils/topology";
 import { parseIpAddress } from "../utils/ipAddress";
@@ -25,6 +26,9 @@ type SortKey =
 type SortDirection = "ascending" | "descending";
 interface TopologyTableProps {
   containers: Container[];
+  exposures: Exposure[];
+  hostListeners: HostListener[];
+  hostListenerSources: Topology['host_listener_sources'];
   networks: Network[];
   hosts: EngineStatus[];
   selection: NodeSelection | null;
@@ -195,6 +199,9 @@ function formatTableBinding(
 
 function TopologyTable({
   containers,
+  exposures,
+  hostListeners,
+  hostListenerSources,
   networks,
   hosts,
   selection,
@@ -370,9 +377,12 @@ function TopologyTable({
               {header("name", "Name", "container")}
               {header("host", "Host", "container")}
               {header("state", "State", "container")}
+              <th scope="col">Health</th>
               {header("project", "Project", "container")}
               {header("addresses", "IP addresses", "container")}
               {header("ports", "Published bindings", "container")}
+              <th scope="col">Exposure</th>
+              <th scope="col">Host listeners</th>
             </tr>
           </thead>
           <tbody>
@@ -408,6 +418,7 @@ function TopologyTable({
                 </th>
                 <td>{hostLabel(container.host_id)}</td>
                 <td>{textOrDash(container.state || container.status)}</td>
+                <td data-testid={`container-health-${container.id}`} className={container.health === 'unhealthy' ? 'health-unhealthy' : undefined}>{containerHealthLabel(container.health)}</td>
                 <td>
                   {container.compose_project
                     ? (projectHosts.get(container.compose_project)?.size ?? 0) > 1
@@ -432,6 +443,10 @@ function TopologyTable({
                       </span>
                     ))}
                 </td>
+                <td data-testid={`table-exposure-${container.id}`}>
+                  {[...new Set(exposures.filter((row) => row.container_id === container.id).map((row) => row.classification))].join(', ') || 'No exposure rows'}
+                </td>
+                <td data-testid={`table-host-listeners-${container.id}`}>{container.network_mode === 'host' ? hostListeners.filter((listener) => listener.container_id === container.id).map((listener) => `${listener.provenance} · ${listener.address ?? 'bind unknown'}:${listener.port}/${listener.protocol} · ${listener.socket_state ?? listener.attribution}`).join('; ') || hostListenerSources.filter((source) => source.engine_id === container.host_id).map((source) => `${source.engine_id}: ${source.state}`).join('; ') || 'No listener rows' : 'Host networking not configured'}</td>
               </tr>
             ))}
           </tbody>
