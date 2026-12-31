@@ -79,6 +79,17 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
             )
             .await;
             fixtures::start_container(h, &log_container.id).await;
+            let quiet_project = h.unique_name("quiet-auth-project");
+            let quiet_source = fixtures::create_compose_history_container(
+                h,
+                &h.unique_name("quiet-auth-logs"),
+                &["sh", "-c", "sleep 3600"],
+                &quiet_project,
+                "api",
+                "auth-logs",
+            )
+            .await;
+            fixtures::start_container(h, &quiet_source.id).await;
 
             // WHEN an HTTPS origin is sent against the configured HTTP origin
             let response = h
@@ -183,6 +194,24 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
                 .unwrap()
                 .unwrap();
             assert!(String::from_utf8_lossy(&initial_log).contains("auth-log-tick"));
+            let project_response = h
+                .http
+                .get(format!(
+                    "{}/api/project-logs/stream?engine_id=local&project={quiet_project}",
+                    h.base_url
+                ))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(project_response.status(), reqwest::StatusCode::OK);
+            let mut project_body = project_response.bytes_stream();
+            let initial_project = tokio::time::timeout(Duration::from_secs(3), project_body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&initial_project).contains("\"type\":\"start\""));
             let response = h
                 .http
                 .post(format!("{}/api/auth/logout", h.base_url))
@@ -194,6 +223,16 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
                 .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
             // THEN revocation terminates the already-open stream promptly
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while let Some(frame) = project_body.next().await {
+                    assert!(
+                        frame.is_ok(),
+                        "revoked project stream returned an error frame"
+                    );
+                }
+            })
+            .await
+            .expect("a quiet project stream must close after revocation");
             tokio::time::timeout(Duration::from_secs(3), async {
                 while let Some(frame) = log_body.next().await {
                     assert!(frame.is_ok(), "revoked log stream returned an error frame");

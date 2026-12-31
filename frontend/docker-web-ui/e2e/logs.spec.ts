@@ -73,6 +73,28 @@ test.describe('live container logs', () => {
     const secondFollow = viewer.getByRole('region', { name: 'Live follow session 2' });
     await expect(secondFollow).toContainText('project-live-marker');
     await expect(firstFollow).toContainText('project-live-marker');
+
+    // WHEN a subsequent stream delivers an older timestamp after a newer event.
+    await viewer.getByRole('button', { name: 'Stop follow' }).click();
+    const line = { type: 'line', container_id: source.id, stream: 'stdout', truncated: false };
+    await page.route('**/api/project-logs/stream?*', async (route) => {
+      const frames = [
+        { type: 'start', engine_id: 'local', project, sources: [{ container_id: source.id, container_name: source.name, service: 'api' }] },
+        { ...line, sequence: 0, timestamp: '2026-12-31T07:00:01Z', line: 'newer-line', late: false },
+        { ...line, sequence: 1, timestamp: '2026-12-31T07:00:00Z', line: 'delayed-line', late: true },
+        { type: 'end', reason: 'all_sources_closed' },
+      ];
+      await route.fulfill({ contentType: 'application/x-ndjson', body: `${frames.map((frame) => JSON.stringify(frame)).join('\n')}\n` });
+    });
+    await viewer.getByRole('button', { name: 'Restart follow' }).click();
+
+    // THEN the delayed line is labeled and searchable within its own follow session.
+    const thirdFollow = viewer.getByRole('region', { name: 'Live follow session 3' });
+    await expect(thirdFollow.getByRole('listitem').filter({ hasText: 'delayed-line' }).getByText('late', { exact: true })).toBeVisible();
+    await viewer.getByLabel('Search').fill('DELAYED-LINE');
+    await expect(thirdFollow).toContainText('delayed-line');
+    await expect(thirdFollow).not.toContainText('newer-line');
+    await expect(viewer.getByText('History · no live session')).toBeVisible();
   });
 
   test('container_logs_view_shows_recent_output_and_timestamps', async ({

@@ -8,6 +8,7 @@ use bollard::{
     query_parameters::StartContainerOptions,
 };
 use reqwest::StatusCode;
+use serde_json::Value;
 
 use super::{E2eHarness, HarnessOverrides, fixtures};
 
@@ -48,6 +49,88 @@ async fn create_source(
         .await
         .expect("create isolated project log source")
         .id
+}
+
+#[tokio::test]
+async fn project_logs_follow_unsupported_source_and_shutdown_report_outcomes() {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            // GIVEN a project with one emitting source and one unreadable logging driver.
+            fixtures::ensure_image(h).await;
+            let project = h.unique_name("follow-mixed");
+            let healthy = create_source(
+                &h.docker,
+                &h.unique_name("follow-healthy"),
+                &project,
+                "api",
+                "while true; do echo healthy-live; sleep 0.2; done",
+                ("json-file", false),
+            )
+            .await;
+            let unsupported = create_source(
+                &h.docker,
+                &h.unique_name("follow-unsupported"),
+                &project,
+                "worker",
+                "sleep 3600",
+                ("none", false),
+            )
+            .await;
+            for source in [&healthy, &unsupported] {
+                fixtures::start_container(h, source).await;
+                fixtures::wait_state(h, source, "running", Duration::from_secs(10)).await;
+            }
+
+            // WHEN the project follower starts, the readable source emits lines alongside the failure.
+            let mut response = reqwest::Client::new()
+                .get(format!(
+                    "{}/api/project-logs/stream?engine_id=local&project={project}",
+                    h.base_url
+                ))
+                .send()
+                .await
+                .expect("open project stream");
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut pending = Vec::new();
+            tokio::time::timeout(Duration::from_secs(8), async {
+                let mut saw_line = false;
+                let mut saw_unsupported = false;
+                while !(saw_line && saw_unsupported) {
+                    let chunk = response.chunk().await.unwrap().expect("stream stays open");
+                    pending.extend_from_slice(&chunk);
+                    while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+                        let frame: Value = serde_json::from_slice(&pending[..end]).unwrap();
+                        pending.drain(..=end);
+                        let source = frame["container_id"].as_str().unwrap_or_default();
+                        saw_line |= frame["type"] == "line"
+                            && frame["line"] == "healthy-live"
+                            && source.ends_with(&healthy);
+                        saw_unsupported |= frame["type"] == "source_status"
+                            && frame["state"] == "unsupported"
+                            && frame["code"] == "logs_unsupported"
+                            && source.ends_with(&unsupported);
+                    }
+                }
+            })
+            .await
+            .expect("both source outcomes must arrive while the project stream is open");
+
+            // THEN shutting down the backend terminates the surviving follower and drains the response.
+            h.signal_backend("SIGTERM").await;
+            let rest = tokio::time::timeout(Duration::from_secs(8), response.bytes())
+                .await
+                .expect("project stream closes after SIGTERM")
+                .expect("project stream closes cleanly");
+            pending.extend_from_slice(&rest);
+            assert!(pending.split(|byte| *byte == b'\n').any(|line| {
+                serde_json::from_slice::<Value>(line).is_ok_and(|frame| {
+                    frame["type"] == "end" && frame["reason"] == "server_shutdown"
+                })
+            }));
+            assert_eq!(h.wait_backend_exit(Duration::from_secs(8)).await, 0);
+        })
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -166,8 +249,70 @@ async fn project_logs_history_noisy_and_unsupported_sources_preserve_healthy_rec
             assert_eq!(failed_status, StatusCode::OK);
             assert_eq!(failed["complete"], false);
             assert_eq!(failed["entries"].as_array().unwrap().len(), 0);
+            let (status, follow) = h.get("/api/project-logs/stream?engine_id=local&project=bounded-logs").await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(follow["code"], "no_follow_sources");
         })
     }).await;
+}
+
+#[tokio::test]
+async fn project_logs_wide_scope_reports_mode_limits_and_rejects_invalid_selection() {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            // GIVEN 17 project sources including five running services.
+            fixtures::ensure_image(h).await;
+            let project = "wide-logs";
+            for index in 0..17 {
+                let service = format!("service-{index}");
+                let id = create_source(
+                    &h.docker,
+                    &service,
+                    project,
+                    &service,
+                    "sleep 3600",
+                    ("json-file", false),
+                )
+                .await;
+                if index < 5 {
+                    fixtures::start_container(h, &id).await;
+                }
+            }
+
+            // WHEN both modes are requested with a wide scope or an invalid selection.
+            let (history_status, history) = h
+                .get("/api/project-logs?engine_id=local&project=wide-logs")
+                .await;
+            let follow = "/api/project-logs/stream?engine_id=local&project=wide-logs";
+            let (follow_status, live) = h.get(follow).await;
+
+            // THEN each mode reports its count and never silently drops selected sources.
+            for (status, body, selected, max) in [
+                (history_status, history, 17, 16),
+                (follow_status, live, 5, 4),
+            ] {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert_eq!(body["code"], "project_source_limit");
+                assert_eq!(body["selected"], selected);
+                assert_eq!(body["max"], max);
+            }
+            let (status, missing) = h.get(&format!("{follow}&services=absent")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(missing["code"], "project_scope_not_found");
+            for query in [
+                "/api/project-logs/stream?engine_id=missing&project=wide-logs".to_owned(),
+                "/api/project-logs/stream?engine_id=local&project=-invalid".to_owned(),
+                format!("{follow}&services=service-0,,service-1"),
+                format!("{follow}&services=service-0,service-0"),
+                format!("{follow}&services={}", "a".repeat(4096)),
+            ] {
+                let (status, invalid) = h.get(&query).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+                assert_eq!(invalid["code"], "invalid_request");
+            }
+        })
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -189,21 +334,34 @@ async fn project_logs_history_paused_engine_limits_requests_and_releases_capacit
             fixtures::wait_state(h, &id, "running", Duration::from_secs(10)).await;
             h.pause_dind().await;
 
-            // WHEN two history requests wait on inventory and a third arrives
+            // WHEN both modes reach their own request budget while waiting on inventory
             let query = "/api/project-logs?engine_id=local&project=budget-logs";
-            let (first, second, excess) = tokio::join!(h.get(query), h.get(query), async {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                h.get(query).await
-            });
+            let follow = "/api/project-logs/stream?engine_id=local&project=budget-logs";
+            let (first, second, excess, live_first, live_second, live_excess) = tokio::join!(
+                h.get(query),
+                h.get(query),
+                async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    h.get(query).await
+                },
+                h.get(follow),
+                h.get(follow),
+                async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    h.get(follow).await
+                },
+            );
             h.unpause_dind().await;
 
             // THEN inventory failures and the request limit use separate statuses, and history recovers
-            for (status, body) in [first, second] {
+            for (status, body) in [first, second, live_first, live_second] {
                 assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
                 assert_eq!(body["code"], "docker_unavailable");
             }
-            assert_eq!(excess.0, StatusCode::TOO_MANY_REQUESTS);
-            assert_eq!(excess.1["code"], "too_many_log_requests");
+            for (status, body) in [excess, live_excess] {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(body["code"], "too_many_log_requests");
+            }
             let (status, history) = h.get(query).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(history["complete"], true);
