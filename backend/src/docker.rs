@@ -1389,6 +1389,55 @@ impl DockerClient {
             .unwrap_or_else(|_| unavailable())
     }
 
+    /// Read only selected Config.Env keys through the bounded Unix inspect transport.
+    pub(crate) async fn inspect_application_environment(
+        &self,
+        engine_id: &str,
+        scoped_id: &str,
+        keys: &[String],
+    ) -> Option<HashMap<String, Option<String>>> {
+        let engine = self.engines.iter().find(|engine| engine.id == engine_id)?;
+        let client = engine.health_http.as_ref()?;
+        let id = scoped_id
+            .strip_prefix(&format!("{engine_id}:"))
+            .unwrap_or(scoped_id);
+        if !valid_container_id(id) {
+            return None;
+        }
+        let response = tokio::time::timeout(
+            HEALTH_INSPECT_TIMEOUT,
+            client
+                .get(format!("http://localhost/v1.44/containers/{id}/json"))
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = bounded_response(response, 65_536).await?;
+        let inspect: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let env = inspect
+            .get("Config")
+            .and_then(|config| config.get("Env"))
+            .and_then(serde_json::Value::as_array);
+        let mut result = HashMap::new();
+        for key in keys {
+            let matches: Vec<_> = env.into_iter().flatten()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|entry| entry.split_once('='))
+                .filter(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_owned())
+                .collect();
+            result.insert(
+                key.clone(),
+                (matches.len() == 1).then(|| matches[0].clone()),
+            );
+        }
+        Some(result)
+    }
+
     async fn fetch_containers(engine: &EngineClient) -> Result<Vec<ContainerSummary>, DockerError> {
         let client = engine.client().await?;
         Self::fetch_containers_with_client(engine, &client).await

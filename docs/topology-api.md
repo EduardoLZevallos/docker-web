@@ -880,3 +880,48 @@ Invalid labels produce fixed diagnostics without echoing label contents.
 The graph's **Application references** layer is off by default. Container
 details show reference provenance, resolution, and any unresolved reason.
 Older topology payloads without these arrays remain valid.
+
+### Opt-in environment and mounted JSON providers
+
+`application_reference_sources` enables exactly selected, bounded providers.
+An empty list performs no file reads or inspect requests. Entries match exact
+Docker Engine, Compose project, and service labels; Compose one-off containers
+are excluded. The JSON-array environment override
+`DOCKER_WEB_APPLICATION_REFERENCE_SOURCES` replaces the YAML list.
+
+```yaml
+application_reference_sources:
+  - engine_id: local
+    project: shop
+    service: web
+    reference_id: billing
+    kind: mounted_json
+    path: /run/docker-web/app-config/web.json
+    pointer: /services/billing/url
+    network: shop_default
+  - engine_id: local
+    project: shop
+    service: web
+    reference_id: database
+    kind: environment
+    key: DATABASE_URL
+    network: shop_default
+    expected_host: db
+    target_container: shop-db-1
+```
+
+Mount JSON files read-only. A mounted JSON pointer must select one string in a
+regular file no larger than 64 KiB; the loader does not follow includes or
+references in that document. Environment sources read only the configured key
+from a bounded Unix-socket container inspect. They use a transient projection
+separate from cached health and issue no inspect requests when disabled. Duplicate
+matching environment keys are invalid.
+
+Values may be `http`, `https`, `postgresql`, or `redis` URLs, or a literal
+`host:port`. Supported URLs default to ports 80, 443, 5432, and 6379. Userinfo,
+paths, queries, and fragments are discarded before a reference is returned.
+DNS mappings require a paired `expected_host` and `target_container`; the
+mapping applies only when the observed normalized host matches exactly. The
+optional loader performs at most eight distinct reads per topology response,
+with two process-wide reads at a time and a 500 ms aggregate deadline. Skipped
+work is reported with fixed diagnostics and does not affect core topology.

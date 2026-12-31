@@ -22,5 +22,8 @@ demo_mode: false
 # (config_dir). Keep both mounts read-only.
 proxy_route_sources: []
 
+# Optional exact Compose selectors for one environment key or mounted JSON pointer.
+application_reference_sources: []
+
 # Optional explicit visibility intent for issue #68. Hostnames do not imply visibility.
 proxy_route_visibility: []

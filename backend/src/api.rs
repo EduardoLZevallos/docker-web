@@ -1279,13 +1279,26 @@ pub async fn get_network_topology(
                     }
                 }
             }
-            let (application_references, application_reference_diagnostics) =
+            let (mut application_references, mut application_reference_diagnostics) =
                 crate::application_references::collect(
                     &inventory,
                     &networks,
                     &hosts,
                     &published_bindings,
                 );
+            crate::application_references::collect_inferred(
+                config.as_ref(),
+                crate::application_references::InferenceContext {
+                    docker: docker_client.as_ref(),
+                    containers: &inventory,
+                    networks: &networks,
+                    engines: &hosts,
+                    published: &published_bindings,
+                },
+                &mut application_references,
+                &mut application_reference_diagnostics,
+            )
+            .await;
             let exposures = exposure_rows(
                 inventory.as_ref(),
                 &proxy_routes,

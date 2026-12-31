@@ -59,6 +59,7 @@ pub const PROXY_ROUTE_EXPORT_PATH: &str = "/app/proxy-routes-fixture/routes.json
 pub const PROXY_ROUTE_CONFIG_DIR: &str = "/app/npm-proxy-host-fixture";
 const PROXY_ROUTE_EXPORT_DIR: &str = "/app/proxy-routes-fixture";
 const PROXY_ROUTE_EXPORT_FILE: &str = "routes.json";
+const APPLICATION_REFERENCE_FIXTURE_DIR: &str = "/app/application-reference-fixture";
 const INNER_READINESS_TIMEOUT_SECONDS: u64 = 2;
 // Streaming image pulls can pause between progress chunks; a short per-connection
 // timeout makes the fixture pull flaky even though the daemon is healthy.
@@ -125,6 +126,7 @@ pub struct HarnessOverrides {
     host_listener_snapshot: Option<String>,
     proxy_route_export: Option<String>,
     proxy_route_config_dir: bool,
+    application_reference_fixture: Option<Option<String>>,
 }
 
 impl HarnessOverrides {
@@ -147,6 +149,11 @@ impl HarnessOverrides {
 
     pub fn host_listener_snapshot(mut self, contents: impl Into<String>) -> Self {
         self.host_listener_snapshot = Some(contents.into());
+        self
+    }
+
+    pub fn application_reference_fixture(mut self, contents: Option<&str>) -> Self {
+        self.application_reference_fixture = Some(contents.map(str::to_owned));
         self
     }
 
@@ -236,6 +243,7 @@ pub struct E2eHarness {
     host_listener_snapshot_dir: Option<TempDir>,
     proxy_export_dir: Option<TempDir>,
     proxy_config_dir: Option<TempDir>,
+    application_reference_dir: Option<TempDir>,
     dind: Option<ContainerAsync<GenericImage>>,
     second_dind: Option<ContainerAsync<GenericImage>>,
     third_dind: Option<ContainerAsync<GenericImage>>,
@@ -344,6 +352,19 @@ impl E2eHarness {
         let container_user = format!("{uid}:{gid}");
         let config_dir =
             tempfile::tempdir().map_err(|e| format!("create config directory: {e}"))?;
+        let application_reference_dir =
+            if let Some(contents) = &overrides.application_reference_fixture {
+                let directory = tempfile::tempdir().map_err(|error| {
+                    format!("create application reference fixture directory: {error}")
+                })?;
+                if let Some(contents) = contents {
+                    std::fs::write(directory.path().join("app.json"), contents)
+                        .map_err(|error| format!("write application reference fixture: {error}"))?;
+                }
+                Some(directory)
+            } else {
+                None
+            };
         let config_path = config_dir.path().join("config.yaml");
         std::fs::copy(
             backend_root.join("tests/e2e_assets/config.yaml"),
@@ -571,6 +592,7 @@ impl E2eHarness {
             host_listener_snapshot_dir,
             proxy_export_dir,
             proxy_config_dir,
+            application_reference_dir,
             dind: Some(dind),
             second_dind,
             third_dind,
@@ -686,6 +708,15 @@ impl E2eHarness {
                 Mount::bind_mount(
                     directory.path().to_string_lossy().into_owned(),
                     PROXY_ROUTE_CONFIG_DIR,
+                )
+                .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
+            );
+        }
+        if let Some(directory) = &harness.application_reference_dir {
+            backend = backend.with_mount(
+                Mount::bind_mount(
+                    directory.path().to_string_lossy().into_owned(),
+                    APPLICATION_REFERENCE_FIXTURE_DIR,
                 )
                 .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
             );
@@ -848,6 +879,22 @@ impl E2eHarness {
         self.proxy_config_dir
             .as_ref()
             .map(|directory| directory.path().to_path_buf())
+    }
+
+    pub fn application_reference_fixture_path(&self) -> Option<PathBuf> {
+        self.application_reference_dir
+            .as_ref()
+            .map(|directory| directory.path().join("app.json"))
+    }
+
+    pub fn write_application_reference_fixture(
+        &self,
+        contents: &str,
+    ) -> Result<(), std::io::Error> {
+        let path = self.application_reference_fixture_path().ok_or_else(|| {
+            std::io::Error::other("application reference fixture directory is not configured")
+        })?;
+        std::fs::write(path, contents)
     }
 
     /// Path to the second private DinD socket when the harness has a second engine.

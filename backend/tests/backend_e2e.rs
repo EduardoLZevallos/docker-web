@@ -1950,3 +1950,100 @@ fn write_demo_ready_file(
         panic!("publish demo readiness {}: {error}", path.display());
     });
 }
+
+#[tokio::test]
+async fn topology_optional_reference_sources_select_keys_deduplicate_files_and_recover() {
+    let source_config = r#"
+- engine_id: local
+  project: shop
+  service: web
+  reference_id: database-env
+  kind: environment
+  key: DATABASE_URL
+  network: shop_default
+  expected_host: db
+  target_container: shop-db
+- engine_id: local
+  project: shop
+  service: web
+  reference_id: duplicate-env
+  kind: environment
+  key: DUPLICATE_URL
+  network: shop_default
+  expected_host: db
+  target_container: shop-db
+- engine_id: local
+  project: shop
+  service: web
+  reference_id: cache-json
+  kind: mounted_json
+  path: /app/application-reference-fixture/app.json
+  pointer: /services/cache/url
+  network: shop_default
+  expected_host: cache
+  target_container: shop-cache
+- engine_id: local
+  project: shop
+  service: web
+  reference_id: database-json
+  kind: mounted_json
+  path: /app/application-reference-fixture/app.json
+  pointer: /services/database/url
+  network: shop_default
+  expected_host: db
+  target_container: shop-db
+"#;
+    let overrides = HarnessOverrides::new()
+        .application_reference_fixture(None)
+        .config("application_reference_sources", source_config);
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            // GIVEN exact Compose selectors, one inspect key, two pointers to one absent read, and a one-off sibling
+            fixtures::ensure_image(h).await;
+            let network = fixtures::create_network(h, "shop_default", "bridge", false, "application-reference-source").await;
+            let database = fixtures::create_labeled_network_container(h, "shop-db", &network.name, "fixture.target", "yes", "application-reference-source").await;
+            let cache = fixtures::create_labeled_network_container(h, "shop-cache", &network.name, "fixture.target", "yes", "application-reference-source").await;
+            let source = fixtures::create_compose_environment_container(h, "shop-web", &network.name, "shop", "web", vec![
+                "DATABASE_URL=postgresql://operator:raw-secret@db:5432/app?password=query-secret".into(),
+                "UNSELECTED_SECRET=not-projected".into(),
+                "DUPLICATE_URL=redis://one:secret@db:6379".into(),
+                "DUPLICATE_URL=redis://two:secret@db:6379".into(),
+            ], "application-reference-source").await;
+            let oneoff = fixtures::create_compose_oneoff_container(h, "shop-web-run", &network.name, "shop", "web", "application-reference-source").await;
+            for container in [&database, &cache, &source, &oneoff] { fixtures::start_container(h, &container.id).await; }
+
+            // WHEN the mounted JSON file is absent, the selected inspect value resolves and the file reports unavailable
+            let (status, first) = h.get("/api/topology").await;
+            assert_eq!(status, reqwest::StatusCode::OK);
+            let refs = first["application_references"].as_array().unwrap();
+            let env_reference = refs.iter().find(|item| item["reference_id"] == "database-env").expect("environment reference");
+            assert_eq!(env_reference["source_container_id"], source.id);
+            assert_eq!(env_reference["resolution"], "resolved");
+            assert_eq!(env_reference["provenance"], "environment");
+            assert!(refs.iter().all(|item| item["reference_id"] != "cache-json" && item["reference_id"] != "database-json"));
+            assert!(first["application_reference_diagnostics"].as_array().unwrap().iter().any(|item| item["reference_id"] == "cache-json" && item["code"] == "source_unavailable"));
+            let serialized = first.to_string();
+            assert!(!serialized.contains("raw-secret"));
+            assert!(!serialized.contains("query-secret"));
+            assert!(!serialized.contains("not-projected"));
+            assert!(!serialized.contains("one:secret"));
+            assert!(!serialized.contains("two:secret"));
+            assert!(first["application_reference_diagnostics"].as_array().unwrap().iter().any(|item| item["reference_id"] == "duplicate-env" && item["code"] == "invalid_source_value"));
+            assert_eq!(first["containers"].as_array().unwrap().iter().filter(|item| item["compose_service"] == "web").count(), 2);
+
+            // WHEN the read-only mounted file becomes available, both exact pointers share one file read and resolve
+            h.write_application_reference_fixture(r#"{"services":{"cache":{"url":"redis://:cache-secret@cache:6379/0"},"database":{"url":"postgresql://:mount-secret@db:5432/db"}}}"#).expect("write file fixture behind read-only bind mount");
+            let (recovered_status, recovered) = h.get("/api/topology").await;
+            assert_eq!(recovered_status, reqwest::StatusCode::OK);
+            let recovered_refs = recovered["application_references"].as_array().unwrap();
+            for id in ["cache-json", "database-json"] {
+                let item = recovered_refs.iter().find(|item| item["reference_id"] == id).expect("mounted reference");
+                assert_eq!(item["resolution"], "resolved");
+                assert_eq!(item["provenance"], "mounted_json");
+            }
+            let recovered_text = recovered.to_string();
+            assert!(!recovered_text.contains("cache-secret"));
+            assert!(!recovered_text.contains("mount-secret"));
+        })
+    }).await;
+}
