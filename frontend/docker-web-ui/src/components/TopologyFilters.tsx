@@ -11,12 +11,15 @@ interface TopologyFiltersProps {
   profileStateFilter: 'all' | 'default' | 'active' | 'inactive';
   networkId: string;
   publishedOnly: boolean;
+  exposureFilter: 'all' | 'loopback' | 'lan' | 'public' | 'unknown';
+  exposureCount: number;
   publishedCount: number;
   query: string;
   onChangeHost: (hostId: string) => void;
   onChangeProject: (projectKey: string) => void;
   onChangeNetwork: (networkId: string) => void;
   onChangePublishedOnly: (publishedOnly: boolean) => void;
+  onChangeExposure: (value: TopologyFiltersProps['exposureFilter']) => void;
   onChangeProfileState: (state: 'all' | 'default' | 'active' | 'inactive') => void;
   onReset: () => void;
 }
@@ -30,12 +33,15 @@ function TopologyFilters({
   profileStateFilter,
   networkId,
   publishedOnly,
+  exposureFilter,
+  exposureCount,
   publishedCount,
   query,
   onChangeHost,
   onChangeProject,
   onChangeNetwork,
   onChangePublishedOnly,
+  onChangeExposure,
   onChangeProfileState,
   onReset,
 }: TopologyFiltersProps) {
@@ -45,7 +51,7 @@ function TopologyFilters({
     const name = network.name.trim();
     if (name) networkNameCounts.set(name, (networkNameCounts.get(name) ?? 0) + 1);
   }
-  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || projectKey || publishedOnly || profileStateFilter !== 'all');
+  const hasActiveFilters = Boolean(query.trim() || hostId || networkId || projectKey || publishedOnly || exposureFilter !== 'all' || profileStateFilter !== 'all');
 
   return (
     <div
@@ -131,6 +137,19 @@ function TopologyFilters({
           data-testid="published-filter"
         />
         <span>Published host ports ({publishedCount})</span>
+      </label>
+
+      <label className="filter-field" htmlFor="exposure-filter">
+        <span className="filter-label">Exposure ({exposureCount})</span>
+        <span className="filter-control">
+          <select id="exposure-filter" className="filter-select" value={exposureFilter} onChange={(event) => onChangeExposure(event.target.value as typeof exposureFilter)} data-testid="exposure-filter">
+            <option value="all">All categories</option>
+            <option value="loopback">Loopback</option>
+            <option value="lan">LAN</option>
+            <option value="public">Public ingress</option>
+            <option value="unknown">Unknown</option>
+          </select>
+        </span>
       </label>
 
       <details className="filter-help">

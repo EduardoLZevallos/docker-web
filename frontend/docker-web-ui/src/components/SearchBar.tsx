@@ -18,7 +18,7 @@ function SearchBar({ value, onChange }: SearchBarProps) {
   return (
     <div className="search-bar">
       <label className="sr-only" htmlFor="topology-search">
-        Search containers, networks, IP addresses, or host ports
+        Search containers, networks, named volumes, IP addresses, or host ports
       </label>
       <div className="search-input-container">
         <input
