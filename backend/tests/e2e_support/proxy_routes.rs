@@ -7,7 +7,9 @@ use bollard::{
 };
 use serde_json::{Value, json};
 
-use super::{E2eHarness, HarnessOverrides, PROXY_ROUTE_EXPORT_PATH, fixtures};
+use super::{
+    E2eHarness, HarnessOverrides, PROXY_ROUTE_CONFIG_DIR, PROXY_ROUTE_EXPORT_PATH, fixtures,
+};
 
 async fn create_proxy_target(
     h: &E2eHarness,
@@ -291,4 +293,160 @@ async fn given_target_only_on_secondary_engine_when_routes_are_collected_then_on
             ));
         })
     }).await;
+}
+
+fn rendered_default_root_proxy(domain: &str, host: &str) -> String {
+    format!(
+        r#"map $scheme $hsts_header_plain {{ https "max-age=63072000; preload"; }}
+map $scheme $hsts_header_subdomains {{ https "max-age=63072000;includeSubDomains; preload"; }}
+server {{
+  set $forward_scheme http;
+  set $server "{host}";
+  set $port 8080;
+  listen 80;
+  server_name {domain};
+  include conf.d/include/assets.conf;
+  location / {{
+    include conf.d/include/proxy.conf;
+  }}
+  include /data/nginx/custom/server_proxy[.]conf;
+}}"#
+    )
+}
+
+#[tokio::test]
+async fn given_mounted_npm_config_directory_when_files_change_then_routes_and_coverage_follow_scans()
+ {
+    // GIVEN an isolated engine and an explicitly mounted read-only rendered-config directory
+    let sources = json!([{"provider":"nginx_proxy_manager","proxy_id":"npm-main","network":"bridge","config_dir":PROXY_ROUTE_CONFIG_DIR}]);
+    let overrides = HarnessOverrides::new()
+        .config("proxy_route_sources", sources.to_string())
+        .config("proxy_route_visibility", json!([{"engine_id":"default","provider":"nginx_proxy_manager","proxy_id":"npm-main","route_id":"51","visibility":"lan_only"}]).to_string())
+        .proxy_route_config_directory();
+    E2eHarness::run_with_overrides(overrides, |h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let target_id = create_proxy_target(h, "npm-config-target", HashMap::new()).await;
+            let inspect = fixtures::inspect(h, &target_id).await;
+            let address = inspect
+                .network_settings
+                .as_ref()
+                .and_then(|settings| settings.networks.as_ref())
+                .and_then(|networks| networks.get("bridge"))
+                .and_then(|network| network.ip_address.as_deref())
+                .expect("running fixture has bridge address")
+                .to_owned();
+            let directory = h.proxy_config_dir().expect("config directory is mounted");
+
+            // WHEN the initially empty directory is scanned
+            let empty = fixtures::topology(h).await;
+            // THEN the source reports a completed empty scan with explicit zero counts
+            let status = empty["proxy_route_sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| source["proxy_id"] == "npm-main")
+                .unwrap();
+            assert_eq!(status["state"], "empty");
+            assert_eq!(status["files_seen"], 0);
+            assert_eq!(status["files_skipped"], 0);
+            assert!(status["observed_at"].as_str().is_some());
+
+            // WHEN one stock rendered proxy file and one unsupported file are added
+            std::fs::write(
+                directory.join("51.conf"),
+                rendered_default_root_proxy("npm-config-e2e.test", &address),
+            )
+            .unwrap();
+            std::fs::write(
+                directory.join("52.conf"),
+                "server { return 302 https://elsewhere.test; }",
+            )
+            .unwrap();
+            let populated = fixtures::topology(h).await;
+            // THEN valid routes survive with stable visibility identity and incomplete coverage
+            let route = populated["proxy_routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|route| route["id"] == "51")
+                .unwrap();
+            assert_eq!(route["proxy_id"], "npm-main");
+            assert_eq!(route["resolution"], "resolved");
+            assert_eq!(route["visibility"], "lan_only");
+            let status = populated["proxy_route_sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| source["proxy_id"] == "npm-main")
+                .unwrap();
+            assert_eq!(status["state"], "fresh");
+            assert_eq!(status["files_seen"], 2);
+            assert_eq!(status["files_skipped"], 1);
+            assert!(status["diagnostic"].as_str().is_some());
+
+            // WHEN the valid file is atomically replaced and the unsupported one is removed
+            let replacement = directory.join("51.conf.new");
+            std::fs::write(
+                &replacement,
+                rendered_default_root_proxy("replaced-npm-e2e.test", &address),
+            )
+            .unwrap();
+            std::fs::rename(replacement, directory.join("51.conf")).unwrap();
+            std::fs::remove_file(directory.join("52.conf")).unwrap();
+            let replaced = fixtures::topology(h).await;
+            // THEN the next successful scan sees the replacement and complete coverage
+            let route = replaced["proxy_routes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|route| route["id"] == "51")
+                .unwrap();
+            assert_eq!(route["hostnames"], json!(["replaced-npm-e2e.test"]));
+            let status = replaced["proxy_route_sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| source["proxy_id"] == "npm-main")
+                .unwrap();
+            assert_eq!(status["state"], "fresh");
+            assert_eq!(status["files_seen"], 1);
+            assert_eq!(status["files_skipped"], 0);
+
+            // WHEN the candidate is deleted and then replaced with a candidate symlink
+            std::fs::remove_file(directory.join("51.conf")).unwrap();
+            let deleted = fixtures::topology(h).await;
+            assert!(
+                deleted["proxy_routes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|route| route["id"] != "51")
+            );
+            std::fs::write(
+                directory.join("target.conf"),
+                rendered_default_root_proxy("symlink-target.test", &address),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(directory.join("target.conf"), directory.join("53.conf"))
+                .unwrap();
+            let symlinked = fixtures::topology(h).await;
+            let status = symlinked["proxy_route_sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|source| source["proxy_id"] == "npm-main")
+                .unwrap();
+            assert_eq!(status["state"], "unavailable");
+            assert!(
+                symlinked["proxy_routes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|route| route["id"] != "51")
+            );
+        })
+    })
+    .await;
 }

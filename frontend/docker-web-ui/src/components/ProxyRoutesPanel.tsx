@@ -68,9 +68,10 @@ export default function ProxyRoutesPanel({ routes, sources, containers, hostId, 
           {sources.map((source, index) => (
             <li key={`${source.provider}:${source.source}:${index}`}>
               <strong>{source.source}</strong> · {sourceStates[source.state]}
-              {source.observed_at && <span> · Exported <time dateTime={source.observed_at}>
+              {source.observed_at && <span> · Scanned <time dateTime={source.observed_at}>
                 {new Date(source.observed_at).toLocaleString()}
               </time></span>}
+              {source.files_seen !== null && source.files_seen !== undefined && <span> · {source.files_seen} candidate files, {source.files_skipped ?? 0} skipped</span>}
               {source.diagnostic && <div>{source.diagnostic}</div>}
             </li>
           ))}

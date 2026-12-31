@@ -1241,6 +1241,8 @@ pub async fn get_network_topology(
                                 "Configured reverse-proxy sources exceeded the processing budget."
                                     .into(),
                             ),
+                            files_seen: None,
+                            files_skipped: None,
                         }],
                     )
                 }

@@ -56,6 +56,7 @@ pub const HOST_LISTENER_SNAPSHOT_PATH: &str = "/app/host-listeners-fixture/liste
 const HOST_LISTENER_SNAPSHOT_DIR: &str = "/app/host-listeners-fixture";
 const HOST_LISTENER_SNAPSHOT_FILE: &str = "listeners.json";
 pub const PROXY_ROUTE_EXPORT_PATH: &str = "/app/proxy-routes-fixture/routes.json";
+pub const PROXY_ROUTE_CONFIG_DIR: &str = "/app/npm-proxy-host-fixture";
 const PROXY_ROUTE_EXPORT_DIR: &str = "/app/proxy-routes-fixture";
 const PROXY_ROUTE_EXPORT_FILE: &str = "routes.json";
 const INNER_READINESS_TIMEOUT_SECONDS: u64 = 2;
@@ -123,6 +124,7 @@ pub struct HarnessOverrides {
     compose_sources: Vec<(Option<String>, String, String, Vec<String>)>,
     host_listener_snapshot: Option<String>,
     proxy_route_export: Option<String>,
+    proxy_route_config_dir: bool,
 }
 
 impl HarnessOverrides {
@@ -150,6 +152,11 @@ impl HarnessOverrides {
 
     pub fn proxy_route_export(mut self, contents: impl Into<String>) -> Self {
         self.proxy_route_export = Some(contents.into());
+        self
+    }
+
+    pub fn proxy_route_config_directory(mut self) -> Self {
+        self.proxy_route_config_dir = true;
         self
     }
 
@@ -228,6 +235,7 @@ pub struct E2eHarness {
     _config_dir: TempDir,
     host_listener_snapshot_dir: Option<TempDir>,
     proxy_export_dir: Option<TempDir>,
+    proxy_config_dir: Option<TempDir>,
     dind: Option<ContainerAsync<GenericImage>>,
     second_dind: Option<ContainerAsync<GenericImage>>,
     third_dind: Option<ContainerAsync<GenericImage>>,
@@ -355,6 +363,14 @@ impl E2eHarness {
             std::fs::write(config_dir.path().join("password.txt"), contents)
                 .map_err(|error| format!("write password file fixture: {error}"))?;
         }
+        let proxy_config_dir = if overrides.proxy_route_config_dir {
+            Some(
+                tempfile::tempdir()
+                    .map_err(|error| format!("create NPM config directory fixture: {error}"))?,
+            )
+        } else {
+            None
+        };
         let host_listener_snapshot_dir = if let Some(contents) = &overrides.host_listener_snapshot {
             let dir = tempfile::tempdir()
                 .map_err(|error| format!("create host listener fixture directory: {error}"))?;
@@ -554,6 +570,7 @@ impl E2eHarness {
             _config_dir: config_dir,
             host_listener_snapshot_dir,
             proxy_export_dir,
+            proxy_config_dir,
             dind: Some(dind),
             second_dind,
             third_dind,
@@ -660,6 +677,15 @@ impl E2eHarness {
                 Mount::bind_mount(
                     directory.path().to_string_lossy().into_owned(),
                     PROXY_ROUTE_EXPORT_DIR,
+                )
+                .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
+            );
+        }
+        if let Some(directory) = &harness.proxy_config_dir {
+            backend = backend.with_mount(
+                Mount::bind_mount(
+                    directory.path().to_string_lossy().into_owned(),
+                    PROXY_ROUTE_CONFIG_DIR,
                 )
                 .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
             );
@@ -816,6 +842,12 @@ impl E2eHarness {
         self.proxy_export_dir
             .as_ref()
             .map(|directory| directory.path().join(PROXY_ROUTE_EXPORT_FILE))
+    }
+
+    pub fn proxy_config_dir(&self) -> Option<PathBuf> {
+        self.proxy_config_dir
+            .as_ref()
+            .map(|directory| directory.path().to_path_buf())
     }
 
     /// Path to the second private DinD socket when the harness has a second engine.

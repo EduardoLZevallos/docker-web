@@ -160,6 +160,8 @@ const proxyRouteSourceSchema = v.object({
   state: v.picklist(['disabled', 'empty', 'fresh', 'stale', 'unavailable', 'invalid']),
   observed_at: nullableString,
   diagnostic: optionalNullableString,
+  files_seen: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0))), null),
+  files_skipped: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0))), null),
 });
 const proxyRouteVisibilitySchema = v.object({
   engine_id: v.string(), provider: proxyProviderSchema, proxy_id: v.string(),
