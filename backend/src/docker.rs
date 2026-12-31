@@ -1634,6 +1634,8 @@ impl DockerClient {
             .as_deref()
             .is_some_and(|mode| mode.starts_with("container:"));
         let labels = c.labels.unwrap_or_default();
+        let (application_references, application_reference_errors, application_reference_limit) =
+            parse_application_reference_labels(&labels);
         let compose_project = labels
             .get("com.docker.compose.project")
             .cloned()
@@ -1661,6 +1663,9 @@ impl DockerClient {
             compose_project,
             compose_service,
             proxy_labels,
+            application_references,
+            application_reference_errors,
+            application_reference_limit,
             compose_oneoff,
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
@@ -1888,6 +1893,104 @@ pub struct ContainerNetworkInfo {
     pub mac_address: Option<String>,
 }
 
+/// Validated, credential-free application reference label value.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplicationReferenceDeclaration {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) network: Option<String>,
+    pub(crate) target_container: Option<String>,
+}
+
+fn parse_application_reference_labels(
+    labels: &HashMap<String, String>,
+) -> (
+    Vec<(String, ApplicationReferenceDeclaration)>,
+    Vec<Option<String>>,
+    bool,
+) {
+    let mut declarations = Vec::new();
+    let mut errors = Vec::new();
+    let mut limit = false;
+    let mut entries: Vec<_> = labels
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix("docker-web.reference.")
+                .map(|id| (id, value))
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.0);
+    for (id, raw) in entries {
+        if declarations.len() >= 16 {
+            limit = true;
+            continue;
+        }
+        let valid_id = (1..=64).contains(&id.len())
+            && id.as_bytes()[0].is_ascii_alphanumeric()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid_id || raw.len() > 512 {
+            if errors.len() < 16 {
+                errors.push(valid_id.then(|| id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        }
+        let Ok(declaration) = serde_json::from_str::<ApplicationReferenceDeclaration>(raw) else {
+            if errors.len() < 16 {
+                errors.push(Some(id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        };
+        if declaration.port == 0
+            || declaration.network.as_ref().is_some_and(|v| v.is_empty())
+            || declaration
+                .target_container
+                .as_ref()
+                .is_some_and(|v| v.is_empty())
+        {
+            if errors.len() < 16 {
+                errors.push(Some(id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        }
+        let host_ok = declaration.host.len() <= 253
+            && !declaration.host.is_empty()
+            && (declaration.host.parse::<std::net::IpAddr>().is_ok()
+                || (declaration.host.is_ascii()
+                    && declaration.host.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            && label.as_bytes()[0].is_ascii_alphanumeric()
+                            && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                    })));
+        let literal_ip = declaration.host.parse::<std::net::IpAddr>().is_ok();
+        if !host_ok
+            || (literal_ip && declaration.target_container.is_some())
+            || (!literal_ip && declaration.network.is_none())
+        {
+            if errors.len() < 16 {
+                errors.push(Some(id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        }
+        declarations.push((id.to_owned(), declaration));
+    }
+    (declarations, errors, limit)
+}
+
 /// A Docker container with its metadata.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContainerInfo {
@@ -1904,6 +2007,14 @@ pub struct ContainerInfo {
     /// Allowlisted Traefik Docker-provider labels, never serialized to clients.
     #[serde(skip)]
     pub(crate) proxy_labels: HashMap<String, String>,
+    /// Validated declarations, retained without raw label values.
+    #[serde(skip)]
+    pub(crate) application_references: Vec<(String, ApplicationReferenceDeclaration)>,
+    /// Invalid declaration IDs that passed ID validation, or `None` for invalid IDs.
+    #[serde(skip)]
+    pub(crate) application_reference_errors: Vec<Option<String>>,
+    #[serde(skip)]
+    pub(crate) application_reference_limit: bool,
     /// Whether Compose marked this container as a one-off `compose run` container.
     pub compose_oneoff: bool,
     /// Human-readable Docker status string.

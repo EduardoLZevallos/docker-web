@@ -851,3 +851,32 @@ window expires, even when topology polling is configured less frequently.
 Project and network filters follow known container attribution; detached rows
 are omitted while a project, network, search, or published-only filter is
 active.
+
+## Application references
+
+Containers may declare application dependencies with one label per reference.
+The suffix is a 1–64 character reference ID. Values are JSON objects with a
+literal IP or ASCII DNS `host`, TCP `port`, and optional `network` and
+`target_container`. Unknown or duplicate JSON fields, URLs, credentials, and
+invalid hosts are rejected. Labels are parsed into validated declarations;
+raw label values are not included in topology responses.
+
+```yaml
+labels:
+  docker-web.reference.database: '{"host":"db","port":5432,"network":"shop_default","target_container":"shop-db-1"}'
+  docker-web.reference.metrics: '{"host":"172.30.0.6","port":9090,"network":"shop_default"}'
+```
+
+The response adds `application_references` and
+`application_reference_diagnostics`. References are separate from physical
+`edges` and `compose_dependencies`. A network-scoped DNS reference resolves
+only when the explicit target name is unique on the same Engine and both
+running containers have current attachments to the same user-defined bridge.
+A network-scoped IP resolves only to a unique current attachment on that
+network. A literal IP without a network uses the conservative published TCP
+binding lookup. Unresolved records keep a fixed reason and no target identity.
+Invalid labels produce fixed diagnostics without echoing label contents.
+
+The graph's **Application references** layer is off by default. Container
+details show reference provenance, resolution, and any unresolved reason.
+Older topology payloads without these arrays remain valid.

@@ -970,6 +970,7 @@ function App() {
                 selection={selection}
                 projectKey={projectKey || null}
                 metricsEnabled={!topologyError}
+                stale={Boolean(topologyError)}
                 onSelectNetwork={(id) => setSelection({ kind: 'network', id })}
               />
             )}
