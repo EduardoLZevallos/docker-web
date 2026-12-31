@@ -57,10 +57,17 @@ function topology(containers: Container[], networks: Network[], edges: Topology[
   return {
     containers,
     networks,
+    volumes: [],
+    volume_inventory_degraded: false,
+    health_inventory_degraded: false,
     edges,
     planned_services: [],
     compose_dependencies: [],
     compose_diagnostics: [],
+    proxy_routes: [],
+    proxy_route_sources: [],
+    proxy_route_visibility: [],
+    exposures: [],
     hosts: [],
     timestamp: '2026-12-13T00:00:00Z',
   };

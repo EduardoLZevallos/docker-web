@@ -272,3 +272,6 @@
   border-bottom: 3px solid transparent;
   border-left: 4px solid var(--compose-edge);
 }
+
+.volume-icon { width: 12px; height: 12px; border: 2px solid var(--network-key); background: var(--network-fill); transform: rotate(45deg); }
+.mount-edge-icon { width: 19px; height: 0; border-top: 2px dashed var(--network-key); }

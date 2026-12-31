@@ -2,6 +2,11 @@ import { expect, test } from './support/test';
 import { openApp, listButton, readGraphSnapshot } from './support/ui';
 
 test('filters duplicate topology names by configured Docker host and shows LAN status', async ({ page }) => {
+  const metricRequests: string[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/metrics')) metricRequests.push(path);
+  });
   const topologyResponse = {
       containers: [
         { id: 'alpha:container-a', host_id: 'alpha', compose_project: 'same-project', compose_service: 'web', name: 'same-name', image: 'alpine:3.20', status: 'Up', state: 'running', created: 1700000000, ports: [{ private: 80, public: 18080, protocol: 'tcp', host_ip: '0.0.0.0' }], networks: {} },
@@ -23,10 +28,32 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
       ],
       timestamp: '2026-12-07T10:00:00Z',
   };
-  await page.route('**/api/topology', (route) => route.fulfill({
-    status: 200,
-    contentType: 'application/json',
-    body: JSON.stringify(topologyResponse),
+  await page.route('**/api/**', async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    const body = path === '/api/auth/status'
+      ? { enabled: false, authenticated: true }
+      : path === '/api/config'
+        ? { theme: 'light', demo_mode: false, discovery_interval: 30 }
+        : path === '/api/topology'
+          ? topologyResponse
+          : null;
+    if (body === null) {
+      await route.abort();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(body),
+    });
+  });
+  await page.route('**/api/engines/alpha/containers/container-a/metrics', (route) => route.fulfill({
+    json: {
+      engine_id: 'alpha', container_id: 'container-a', status: 'available',
+      sampled_at: new Date().toISOString(), age_ms: 0,
+      cpu_percent: 0, memory_used_bytes: 0, memory_limit_bytes: 0,
+      network_rx_bytes: 0, network_tx_bytes: 0,
+    },
   }));
 
   await openApp(page);
@@ -39,6 +66,42 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'alpha:network-a')).toBeVisible();
   await expect(listButton(page, 'network', 'beta:network-b')).toBeVisible();
   await expect(listButton(page, 'network', 'gamma:network-only')).toBeVisible();
+
+  // GIVEN duplicate container and network names exist on two configured hosts.
+  // WHEN the table view is selected and a host-specific container is chosen.
+  await page.getByRole('button', { name: 'Table', exact: true }).click();
+  const containerTable = page.getByRole('table', { name: 'Container inventory' });
+  const networkTable = page.getByRole('table', { name: 'Network inventory' });
+  await expect(containerTable.getByRole('row').filter({ hasText: 'same-name' })).toHaveCount(2);
+  const alphaContainerRow = containerTable
+    .getByRole('button', { name: 'Select container same-name on Alpha' })
+    .locator('xpath=ancestor::tr');
+  const betaContainerRow = containerTable
+    .getByRole('button', { name: 'Select container same-name on Beta' })
+    .locator('xpath=ancestor::tr');
+  const alphaNetworkRow = networkTable
+    .getByRole('button', { name: 'Select network same-network on Alpha' })
+    .locator('xpath=ancestor::tr');
+  const betaNetworkRow = networkTable
+    .getByRole('button', { name: 'Select network same-network on Beta' })
+    .locator('xpath=ancestor::tr');
+  await expect(alphaContainerRow.getByRole('cell').first()).toHaveText('Alpha');
+  await expect(betaContainerRow.getByRole('cell').first()).toHaveText('Beta');
+  await expect(alphaContainerRow.getByRole('cell', { name: 'same-project · Alpha', exact: true })).toBeVisible();
+  await expect(betaContainerRow.getByRole('cell', { name: 'same-project · Beta', exact: true })).toBeVisible();
+  await expect(alphaNetworkRow.getByRole('cell').first()).toHaveText('Alpha');
+  await expect(betaNetworkRow.getByRole('cell').first()).toHaveText('Beta');
+  await containerTable.getByRole('button', { name: 'Select container same-name on Alpha' }).click();
+  await expect(page.getByTestId('details-container-host')).toHaveText('Alpha');
+  await expect(page.getByTestId('container-metrics-status')).toHaveText('Available');
+  expect(metricRequests[0]).toBe('/api/engines/alpha/containers/container-a/metrics');
+
+  // THEN filtering to Beta leaves its duplicate row visible and labels it with Beta.
+  await hostFilter.selectOption('beta');
+  await expect(containerTable.getByRole('row').filter({ hasText: 'same-name' })).toHaveCount(1);
+  await expect(containerTable.getByRole('cell').filter({ hasText: 'Beta' })).toHaveCount(1);
+  await page.getByTestId('filter-reset').click();
+  await page.getByRole('button', { name: 'Graph', exact: true }).click();
 
   const projectFilter = page.getByTestId('project-filter');
   await expect(projectFilter.locator('option')).toContainText(['same-project · Alpha (alpha)', 'same-project · Beta (beta)']);
@@ -75,6 +138,7 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(listButton(page, 'network', 'alpha:network-a')).toHaveCount(0);
 
   const graph = page.getByTestId('topology-graph');
+  await graph.scrollIntoViewIfNeeded();
   const bounds = await graph.boundingBox();
   if (!bounds) throw new Error('graph canvas has no bounds');
   const beforePan = await readGraphSnapshot(page);
@@ -111,6 +175,8 @@ test('filters duplicate topology names by configured Docker host and shows LAN s
   await expect(page.getByTestId('details-container-host')).toHaveText('Beta');
   await expect(page.getByTestId('details-container-ports')).toContainText('loopback');
   await expect(page.getByTestId('details-container-ports')).toContainText('Docker-reported');
+  await expect(page.getByTestId('container-metrics-status')).toContainText('paused');
+  expect(metricRequests.every((path) => path === '/api/engines/alpha/containers/container-a/metrics')).toBe(true);
 
   topologyResponse.hosts = topologyResponse.hosts.filter((host) => host.id !== 'beta');
   topologyResponse.containers = topologyResponse.containers.filter((container) => container.host_id !== 'beta');
