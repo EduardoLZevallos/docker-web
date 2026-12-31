@@ -26,8 +26,9 @@ use crate::docker::{
 };
 
 use crate::logs::{
-    LogEntry, LogStreamEvent, LogStreamState, LogsHistoryResponse, ProjectLogEntry,
-    ProjectLogSource, ProjectLogSourceStatus, ProjectLogsHistoryResponse,
+    LogEntry, LogStreamEvent, LogStreamState, LogsHistoryResponse, ProjectFollowEvent,
+    ProjectFollowSource, ProjectLogEntry, ProjectLogSource, ProjectLogSourceStatus,
+    ProjectLogsHistoryResponse,
 };
 
 /// Default number of log lines returned by both log endpoints.
@@ -47,6 +48,8 @@ const PROJECT_HISTORY_SOURCE_DEADLINE: Duration = Duration::from_secs(3);
 const PROJECT_HISTORY_SOURCE_BYTES: usize = 512 * 1024;
 const PROJECT_HISTORY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 static PROJECT_HISTORY_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static PROJECT_FOLLOW_REQUEST_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+static FOLLOW_PROBE_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 fn invalidation_frame(event: &TopologyEvent) -> web::Bytes {
     let data = serde_json::to_string(event).unwrap_or_else(|_| "{}".to_owned());
@@ -997,6 +1000,505 @@ fn project_history_error(status: StatusCode, code: &str, message: &str) -> HttpR
     json_error_response(status, message, code, message)
 }
 
+/// Follow logs from up to four selected project containers as bounded NDJSON.
+pub async fn follow_project_logs(
+    docker_client: web::Data<DockerClient>,
+    log_stream_state: web::Data<LogStreamState>,
+    config: web::Data<Config>,
+    sessions: web::Data<Sessions>,
+    request: HttpRequest,
+) -> ActixResult<HttpResponse> {
+    if url::form_urlencoded::parse(request.query_string().as_bytes()).any(|(key, _)| key == "limit")
+    {
+        return Ok(invalid_request_response(
+            "limit is only accepted by project log history",
+        ));
+    }
+    let query = match parse_project_history_query(&request) {
+        Ok(query) => query,
+        Err(message) => return Ok(invalid_request_response(message)),
+    };
+    if !docker_client.has_engine(&query.engine_id) {
+        return Ok(project_history_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Unknown Engine",
+        ));
+    }
+    let permits =
+        PROJECT_FOLLOW_REQUEST_PERMITS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)));
+    let _request_permit = match permits.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return Ok(project_history_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_log_requests",
+                "Too many project log requests are active",
+            ));
+        }
+    };
+    let inventory = tokio::time::timeout(
+        PROJECT_HISTORY_SOURCE_DEADLINE,
+        docker_client.project_containers(
+            &query.engine_id,
+            &query.project,
+            query.services.as_deref(),
+        ),
+    )
+    .await;
+    let selected = match inventory {
+        Ok(Ok(items)) => items,
+        Ok(Err(_)) | Err(_) => {
+            return Ok(project_history_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "docker_unavailable",
+                "Docker inventory is unavailable",
+            ));
+        }
+    };
+    if selected.is_empty() {
+        return Ok(project_history_error(
+            StatusCode::NOT_FOUND,
+            "project_scope_not_found",
+            "No matching Compose project or requested service was found on this Engine",
+        ));
+    }
+    let eligible = selected
+        .into_iter()
+        .filter(|item| matches!(item.state.as_str(), "running" | "paused" | "restarting"))
+        .collect::<Vec<_>>();
+    if eligible.is_empty() {
+        return Ok(project_history_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no_follow_sources",
+            "The selected project has no running, paused, or restarting containers",
+        ));
+    }
+    if eligible.len() > 4 {
+        return Ok(HttpResponse::UnprocessableEntity().insert_header((CACHE_CONTROL, "no-store")).json(serde_json::json!({"error":"Project source limit","code":"project_source_limit","message":"Narrow the project logs by selecting fewer services","selected":eligible.len(),"max":4,"timestamp":timestamp_now()})));
+    }
+    let sources = eligible
+        .iter()
+        .map(|item| ProjectFollowSource {
+            container_id: item.topology_id.clone(),
+            container_name: item.name.clone(),
+            service: item.service.clone(),
+        })
+        .collect::<Vec<_>>();
+    let mut all_permits = match log_stream_state.try_acquire_many(eligible.len() as u32) {
+        Ok(permit) => permit,
+        Err(_) => {
+            return Ok(project_history_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_log_requests",
+                "The shared Docker log follower budget is full",
+            ));
+        }
+    };
+    let mut worker_permits = Vec::with_capacity(eligible.len());
+    for _ in 0..eligible.len() {
+        if let Some(permit) = all_permits.split(1) {
+            worker_permits.push(permit);
+        }
+    }
+    let (event_sender, mut event_receiver) = mpsc::channel::<ProjectFollowEvent>(8);
+    let (sender, receiver) = mpsc::channel::<web::Bytes>(8);
+    let start = ProjectFollowEvent::Start {
+        engine_id: query.engine_id.clone(),
+        project: query.project.clone(),
+        sources,
+    };
+    let session_token = auth::session_token(&request);
+    if !send_project_event(
+        &event_sender,
+        start,
+        &log_stream_state.shutdown_token(),
+        config.auth.is_some(),
+        session_token.as_deref(),
+        sessions.get_ref(),
+    )
+    .await
+    {
+        return Ok(HttpResponse::Unauthorized()
+            .insert_header((CACHE_CONTROL, "no-store"))
+            .finish());
+    }
+    let shutdown = log_stream_state.shutdown_token();
+    let follow_cancel = CancellationToken::new();
+    let body_cancel = follow_cancel.clone();
+    let heartbeat_stop = CancellationToken::new();
+    let authenticated = config.auth.is_some();
+    let session_token = session_token.clone();
+    let body_sessions = sessions.get_ref().clone();
+    let sessions = sessions.get_ref().clone();
+    let docker = docker_client.get_ref().clone();
+    tokio::spawn(async move {
+        let heartbeat_sender = event_sender.clone();
+        let heartbeat_shutdown = shutdown.clone();
+        let heartbeat_cancel = heartbeat_stop.clone();
+        let worker_cancel = follow_cancel.clone();
+        let heartbeat_token = session_token.clone();
+        let heartbeat_sessions = sessions.clone();
+        let heartbeat_auth = authenticated;
+        let heartbeat = tokio::spawn(async move {
+            let mut interval = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let mut session_check = interval_at(
+                Instant::now() + Duration::from_secs(1),
+                Duration::from_secs(1),
+            );
+            session_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            let duration = sleep(STREAM_DURATION_LIMIT);
+            tokio::pin!(duration);
+            loop {
+                tokio::select! {
+                    _ = heartbeat_sender.closed() => break,
+                    _ = heartbeat_cancel.cancelled() => break,
+                    _ = heartbeat_shutdown.cancelled() => { heartbeat_cancel.cancel(); break; },
+                    _ = &mut duration => {
+                        let _ = send_project_event(&heartbeat_sender, ProjectFollowEvent::End { reason: "duration_limit" }, &heartbeat_shutdown, heartbeat_auth, heartbeat_token.as_deref(), &heartbeat_sessions).await;
+                        worker_cancel.cancel();
+                        heartbeat_cancel.cancel();
+                        break;
+                    }
+                    _ = session_check.tick() => {
+                        if heartbeat_auth && !heartbeat_token.as_deref().is_some_and(|token| auth::session_token_valid(token, &heartbeat_sessions)) { worker_cancel.cancel(); heartbeat_cancel.cancel(); break; }
+                    }
+                    _ = interval.tick() => {
+                        if !send_project_event(&heartbeat_sender, ProjectFollowEvent::Heartbeat { at: timestamp_now() }, &heartbeat_shutdown, heartbeat_auth, heartbeat_token.as_deref(), &heartbeat_sessions).await { worker_cancel.cancel(); heartbeat_cancel.cancel(); break; }
+                    }
+                }
+            }
+        });
+        let mut workers = tokio::task::JoinSet::new();
+        for (source, permit) in eligible.into_iter().zip(worker_permits) {
+            let docker = docker.clone();
+            let engine_id = query.engine_id.clone();
+            let sender = event_sender.clone();
+            let shutdown = follow_cancel.clone();
+            let session_token = session_token.clone();
+            let sessions = sessions.clone();
+            workers.spawn(async move {
+                let _permit = permit;
+                let _probe_gate = tokio::select! { _ = shutdown.cancelled() => return, gate = FOLLOW_PROBE_GATE.acquire() => gate.ok() };
+                let probe = tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    result = tokio::time::timeout(PROJECT_HISTORY_SOURCE_DEADLINE, docker.probe_logs(&engine_id, &source.raw_id)) => result,
+                };
+                let status = match probe {
+                    Ok(Ok(())) => Some(("following", None)),
+                    Ok(Err(error)) => Some((follow_source_state(&error), Some(follow_source_code(&error)))),
+                    Err(_) => Some(("timeout", Some("docker_timeout"))),
+                };
+                let Some((state, code)) = status else { return; };
+                if !send_project_event(&sender, ProjectFollowEvent::SourceStatus { container_id: source.topology_id.clone(), state, code }, &shutdown, authenticated, session_token.as_deref(), &sessions).await { return; }
+                if state != "following" { return; }
+                let start_logs = tokio::select! { _ = shutdown.cancelled() => return, result = tokio::time::timeout(PROJECT_HISTORY_SOURCE_DEADLINE, docker.project_follow_container_logs(&engine_id, &source.raw_id, _permit)) => result };
+                let mut logs = match start_logs { Ok(Ok(logs)) => logs, Ok(Err(error)) => { let _ = send_project_event(&sender, ProjectFollowEvent::SourceStatus { container_id: source.topology_id, state: follow_source_state(&error), code: Some(follow_source_code(&error)) }, &shutdown, authenticated, session_token.as_deref(), &sessions).await; return; }, Err(_) => { let _ = send_project_event(&sender, ProjectFollowEvent::SourceStatus { container_id: source.topology_id, state: "timeout", code: Some("docker_timeout") }, &shutdown, authenticated, session_token.as_deref(), &sessions).await; return; } };
+                drop(_probe_gate);
+                let mut sequence = 0usize;
+                loop {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = sender.closed() => break,
+                        item = logs.next() => match item {
+                            Some(Ok(entry)) => {
+                                let event = ProjectFollowEvent::Line { container_id: source.topology_id.clone(), sequence, timestamp: entry.timestamp, stream: entry.stream, line: entry.line, truncated: entry.truncated, late: false };
+                                sequence += 1;
+                                if !send_project_event(&sender, event, &shutdown, authenticated, session_token.as_deref(), &sessions).await { break; }
+                            }
+                            Some(Err(error)) => { let _ = send_project_event(&sender, ProjectFollowEvent::SourceStatus { container_id: source.topology_id.clone(), state: follow_source_state(&error), code: Some(follow_source_code(&error)) }, &shutdown, authenticated, session_token.as_deref(), &sessions).await; break; }
+                            None => { let _ = send_project_event(&sender, ProjectFollowEvent::SourceStatus { container_id: source.topology_id.clone(), state: "closed", code: None }, &shutdown, authenticated, session_token.as_deref(), &sessions).await; break; }
+                        }
+                    }
+                }
+            });
+        }
+        drop(event_sender);
+        let mut batch = Vec::<ProjectFollowEvent>::new();
+        let mut batch_started = None::<Instant>;
+        let mut batch_bytes = 0usize;
+        let mut highest = None::<OffsetDateTime>;
+        let mut end_reason = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = sender.closed() => { follow_cancel.cancel(); heartbeat_stop.cancel(); break; }
+                _ = shutdown.cancelled() => { end_reason = Some("server_shutdown"); follow_cancel.cancel(); heartbeat_stop.cancel(); break; }
+                _ = tick.tick() => {
+                    if !batch.is_empty() && batch_started.is_some_and(|started| started.elapsed() >= Duration::from_millis(500))
+                        && !flush_project_batch(&sender, &mut batch, &mut batch_started, &mut batch_bytes, &mut highest, &follow_cancel, authenticated, session_token.as_deref(), &sessions).await {
+                        end_reason = Some("client_too_slow"); follow_cancel.cancel(); break;
+                    }
+                }
+                event = event_receiver.recv() => match event {
+                    Some(event @ ProjectFollowEvent::Line { .. }) => {
+                        if batch.is_empty() { batch_started = Some(Instant::now()); }
+                        batch_bytes = batch_bytes.saturating_add(serde_json::to_vec(&event).map_or(64 * 1024, |json| json.len()));
+                        batch.push(event);
+                        if (batch.len() >= 128 || batch_bytes >= 256 * 1024)
+                            && !flush_project_batch(&sender, &mut batch, &mut batch_started, &mut batch_bytes, &mut highest, &follow_cancel, authenticated, session_token.as_deref(), &sessions).await {
+                            end_reason = Some("client_too_slow"); follow_cancel.cancel(); break;
+                        }
+                    }
+                    Some(event @ ProjectFollowEvent::End { reason }) => {
+                        if !batch.is_empty() {
+                            let batch_cancel = CancellationToken::new();
+                            if !flush_project_batch(&sender, &mut batch, &mut batch_started, &mut batch_bytes, &mut highest, &batch_cancel, authenticated, session_token.as_deref(), &sessions).await { end_reason = Some("client_too_slow"); follow_cancel.cancel(); break; }
+                        }
+                        if !write_project_event(&sender, event, &CancellationToken::new(), authenticated, session_token.as_deref(), &sessions).await { follow_cancel.cancel(); break; }
+                        end_reason = Some(reason);
+                        break;
+                    }
+                    Some(event) => { if !write_project_event(&sender, event, &follow_cancel, authenticated, session_token.as_deref(), &sessions).await { follow_cancel.cancel(); break; } }
+                    None => { if !follow_cancel.is_cancelled() { end_reason = Some("all_sources_closed"); } break; }
+                },
+                joined = workers.join_next(), if !workers.is_empty() => { let _ = joined; if workers.is_empty() { heartbeat_stop.cancel(); } }
+            }
+        }
+        if !batch.is_empty() && !sender.is_closed() {
+            flush_project_batch(
+                &sender,
+                &mut batch,
+                &mut batch_started,
+                &mut batch_bytes,
+                &mut highest,
+                &CancellationToken::new(),
+                authenticated,
+                session_token.as_deref(),
+                &sessions,
+            )
+            .await;
+        }
+        follow_cancel.cancel();
+        heartbeat_stop.cancel();
+        let _ = heartbeat.await;
+        if let Some(reason) = end_reason
+            && !matches!(reason, "duration_limit")
+        {
+            let _ = write_project_event(
+                &sender,
+                ProjectFollowEvent::End { reason },
+                &CancellationToken::new(),
+                authenticated,
+                session_token.as_deref(),
+                &sessions,
+            )
+            .await;
+        }
+    });
+    let inner = Box::pin(stream::unfold(receiver, |mut receiver| async move {
+        receiver
+            .recv()
+            .await
+            .map(|item| (Ok::<_, io::Error>(item), receiver))
+    }));
+    let body = ProjectPermitStream {
+        inner,
+        _permit: _request_permit,
+        cancel: body_cancel,
+        authenticated: config.auth.is_some(),
+        session_token: auth::session_token(&request),
+        sessions: body_sessions,
+    };
+    Ok(HttpResponse::Ok()
+        .insert_header((CONTENT_TYPE, "application/x-ndjson"))
+        .insert_header((CACHE_CONTROL, "no-store"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .streaming(body))
+}
+
+/// Project response stream that keeps its request permit and cancels workers when dropped.
+struct ProjectPermitStream {
+    inner: futures_util::stream::BoxStream<'static, Result<web::Bytes, io::Error>>,
+    _permit: OwnedSemaphorePermit,
+    cancel: CancellationToken,
+    authenticated: bool,
+    session_token: Option<String>,
+    sessions: Sessions,
+}
+
+impl Stream for ProjectPermitStream {
+    type Item = Result<web::Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.authenticated
+            && !self
+                .session_token
+                .as_deref()
+                .is_some_and(|token| auth::session_token_valid(token, &self.sessions))
+        {
+            self.cancel.cancel();
+            return Poll::Ready(None);
+        }
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+impl Drop for ProjectPermitStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+async fn send_project_event(
+    sender: &mpsc::Sender<ProjectFollowEvent>,
+    event: ProjectFollowEvent,
+    shutdown: &CancellationToken,
+    authenticated: bool,
+    session_token: Option<&str>,
+    sessions: &Sessions,
+) -> bool {
+    if shutdown.is_cancelled()
+        || (authenticated
+            && !session_token.is_some_and(|token| auth::session_token_valid(token, sessions)))
+    {
+        return false;
+    }
+    tokio::select! { _ = shutdown.cancelled() => false, result = tokio::time::timeout(Duration::from_secs(2), sender.send(event)) => matches!(result, Ok(Ok(()))) }
+}
+
+async fn write_project_event(
+    sender: &mpsc::Sender<web::Bytes>,
+    event: ProjectFollowEvent,
+    cancel: &CancellationToken,
+    authenticated: bool,
+    session_token: Option<&str>,
+    sessions: &Sessions,
+) -> bool {
+    if cancel.is_cancelled()
+        || (authenticated
+            && !session_token.is_some_and(|token| auth::session_token_valid(token, sessions)))
+    {
+        return false;
+    }
+    let Ok(mut line) = serde_json::to_string(&event) else {
+        return false;
+    };
+    line.push('\n');
+    tokio::select! { _ = cancel.cancelled() => false, result = tokio::time::timeout(Duration::from_secs(2), sender.send(web::Bytes::from(line))) => matches!(result, Ok(Ok(()))) }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_project_batch(
+    sender: &mpsc::Sender<web::Bytes>,
+    batch: &mut Vec<ProjectFollowEvent>,
+    started: &mut Option<Instant>,
+    bytes: &mut usize,
+    highest: &mut Option<OffsetDateTime>,
+    cancel: &CancellationToken,
+    authenticated: bool,
+    session_token: Option<&str>,
+    sessions: &Sessions,
+) -> bool {
+    batch.sort_by(|left, right| match (left, right) {
+        (
+            ProjectFollowEvent::Line {
+                container_id: left_id,
+                sequence: left_seq,
+                timestamp: left_ts,
+                ..
+            },
+            ProjectFollowEvent::Line {
+                container_id: right_id,
+                sequence: right_seq,
+                timestamp: right_ts,
+                ..
+            },
+        ) => project_entry_key_cmp(
+            left_ts.as_deref(),
+            left_id,
+            *left_seq,
+            right_ts.as_deref(),
+            right_id,
+            *right_seq,
+        ),
+        _ => std::cmp::Ordering::Equal,
+    });
+    for event in batch.drain(..) {
+        let event = match event {
+            ProjectFollowEvent::Line {
+                container_id,
+                sequence,
+                timestamp,
+                stream,
+                line,
+                truncated,
+                ..
+            } => {
+                let instant = timestamp.as_deref().and_then(|value| {
+                    OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                        .ok()
+                });
+                let late = instant
+                    .zip(*highest)
+                    .is_some_and(|(instant, high)| instant < high);
+                if let Some(instant) = instant
+                    && highest.is_none_or(|high| instant > high)
+                {
+                    *highest = Some(instant);
+                }
+                ProjectFollowEvent::Line {
+                    container_id,
+                    sequence,
+                    timestamp: instant.map(|value| {
+                        value
+                            .format(&time::format_description::well_known::Rfc3339)
+                            .unwrap_or_default()
+                    }),
+                    stream,
+                    line,
+                    truncated,
+                    late,
+                }
+            }
+            other => other,
+        };
+        if authenticated
+            && !session_token.is_some_and(|token| auth::session_token_valid(token, sessions))
+        {
+            cancel.cancel();
+            *started = None;
+            *bytes = 0;
+            return false;
+        }
+        if !write_project_event(
+            sender,
+            event,
+            cancel,
+            authenticated,
+            session_token,
+            sessions,
+        )
+        .await
+        {
+            cancel.cancel();
+            *started = None;
+            *bytes = 0;
+            return false;
+        }
+    }
+    *started = None;
+    *bytes = 0;
+    true
+}
+
+fn follow_source_state(error: &DockerError) -> &'static str {
+    match error {
+        DockerError::LogsUnsupported => "unsupported",
+        DockerError::RateLimited => "rate_limited",
+        _ => "unavailable",
+    }
+}
+fn follow_source_code(error: &DockerError) -> &'static str {
+    match error {
+        DockerError::LogsUnsupported => "logs_unsupported",
+        DockerError::RateLimited => "too_many_requests",
+        _ => "docker_unavailable",
+    }
+}
+
 fn project_history_state(error: &DockerError) -> &'static str {
     match error {
         DockerError::LogsUnsupported => "unsupported",
@@ -1088,10 +1590,33 @@ fn project_entry_instant(entry: &ProjectLogEntry) -> Option<OffsetDateTime> {
 }
 
 fn project_entry_cmp(left: &ProjectLogEntry, right: &ProjectLogEntry) -> std::cmp::Ordering {
-    project_entry_instant(left)
-        .cmp(&project_entry_instant(right))
-        .then_with(|| left.container_id.cmp(&right.container_id))
-        .then_with(|| left.sequence.cmp(&right.sequence))
+    project_entry_key_cmp(
+        left.timestamp.as_deref(),
+        &left.container_id,
+        left.sequence,
+        right.timestamp.as_deref(),
+        &right.container_id,
+        right.sequence,
+    )
+}
+
+fn project_entry_key_cmp(
+    left_timestamp: Option<&str>,
+    left_id: &str,
+    left_sequence: usize,
+    right_timestamp: Option<&str>,
+    right_id: &str,
+    right_sequence: usize,
+) -> std::cmp::Ordering {
+    let instant = |value: Option<&str>| {
+        value.and_then(|text| {
+            OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+        })
+    };
+    instant(left_timestamp)
+        .cmp(&instant(right_timestamp))
+        .then_with(|| left_id.cmp(right_id))
+        .then_with(|| left_sequence.cmp(&right_sequence))
 }
 
 fn round_robin_undated(
@@ -1932,6 +2457,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .route("/containers", web::get().to(get_containers))
         .route("/containers/{id}/logs", web::get().to(get_container_logs))
         .route("/project-logs", web::get().to(get_project_logs))
+        .route("/project-logs/stream", web::get().to(follow_project_logs))
         .route(
             "/containers/{id}/logs/stream",
             web::get().to(follow_container_logs),

@@ -314,6 +314,147 @@ async fn project_logs_history_selected_engine_and_service_labels_return_recent_t
 }
 
 #[tokio::test]
+async fn project_logs_follow_running_source_streams_scoped_lines() {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            // GIVEN one running project source that continuously emits live markers.
+            fixtures::ensure_image(h).await;
+            let project = h.unique_name("follow-project");
+            let source = fixtures::create_compose_history_container(
+                h,
+                &h.unique_name("follow-api"),
+                &["sh", "-c", TICK_COMMAND],
+                &project,
+                "api",
+                "project-logs-follow",
+            )
+            .await;
+            fixtures::start_container(h, &source.id).await;
+            fixtures::wait_state(h, &source.id, "running", Duration::from_secs(10)).await;
+
+            // WHEN the selected project follow is opened.
+            let url = format!(
+                "{}/api/project-logs/stream?engine_id=local&project={project}&services=api",
+                h.base_url
+            );
+            let mut response = live_client()
+                .get(url.clone())
+                .send()
+                .await
+                .expect("open project follow");
+
+            // THEN start, source status, and a source-tagged line arrive as NDJSON.
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                header_value(response.headers(), header::CONTENT_TYPE),
+                "application/x-ndjson"
+            );
+            let mut buffered = String::new();
+            let mut events = Vec::new();
+            let deadline = Instant::now() + LIVE_WAIT;
+            while Instant::now() < deadline {
+                let chunk = tokio::time::timeout(Duration::from_secs(2), response.chunk()).await;
+                let Ok(Ok(Some(chunk))) = chunk else {
+                    continue;
+                };
+                buffered.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(index) = buffered.find('\n') {
+                    let line = buffered.drain(..=index).collect::<String>();
+                    if let Ok(event) = serde_json::from_str::<Value>(line.trim()) {
+                        events.push(event);
+                    }
+                }
+                if events.iter().any(|event| event["type"] == "line") {
+                    break;
+                }
+            }
+            assert_eq!(
+                events.first().map(|event| event["type"].as_str()),
+                Some(Some("start")),
+                "{events:?}"
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event["type"] == "source_status" && event["state"] == "following"),
+                "{events:?}"
+            );
+            assert!(
+                events.iter().any(|event| event["type"] == "line"
+                    && event["line"]
+                        .as_str()
+                        .is_some_and(|line| line.starts_with("tick-"))
+                    && event["container_id"]
+                        .as_str()
+                        .is_some_and(|id| id.ends_with(&source.id))),
+                "{events:?}"
+            );
+            drop(response);
+
+            // AND history-only parameters are rejected on the stream route.
+            let (status, body) = h.get(&format!("/api/project-logs/stream?engine_id=local&project={project}&services=api&limit=10")).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+            // AND the project source competes atomically with existing single-container followers.
+            let client = live_client();
+            let container_url = format!(
+                "{}/api/containers/{}/logs/stream?tail=0",
+                h.base_url, source.id
+            );
+            let mut container_streams = Vec::new();
+            let release_deadline = Instant::now() + SLOT_RELEASE_WAIT;
+            loop {
+                let response = client.get(&container_url).send().await.expect("open container follower after project cleanup");
+                if response.status() == StatusCode::OK {
+                    container_streams.push(response);
+                    break;
+                }
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(Instant::now() < release_deadline, "project follow did not release its shared slot");
+                sleep(Duration::from_millis(100)).await;
+            }
+            for _ in 0..2 {
+                let response = client.get(&container_url).send().await.expect("open container follower");
+                assert_eq!(response.status(), StatusCode::OK);
+                container_streams.push(response);
+            }
+            let project_stream = client
+                .get(url.clone())
+                .send()
+                .await
+                .expect("open fourth shared follower slot");
+            assert_eq!(project_stream.status(), StatusCode::OK);
+            let excess = client
+                .get(&container_url)
+                .send()
+                .await
+                .expect("request excess shared follower");
+            assert_eq!(excess.status(), StatusCode::TOO_MANY_REQUESTS);
+            drop(project_stream);
+            drop(container_streams);
+            let deadline = Instant::now() + SLOT_RELEASE_WAIT;
+            loop {
+                let replacement = client
+                    .get(&container_url)
+                    .send()
+                    .await
+                    .expect("retry after follower cleanup");
+                if replacement.status() == StatusCode::OK {
+                    drop(replacement);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "shared follower permits were not released"
+                );
+                sleep(Duration::from_millis(100)).await;
+            }
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn container_logs_empty_invalid_unsupported_and_removed_are_explicit() {
     E2eHarness::run(|h| {
         Box::pin(async move {

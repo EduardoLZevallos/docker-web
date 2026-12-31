@@ -158,6 +158,30 @@ The project viewer supports service and stdout/stderr filters, case-insensitive
 literal search over the loaded history, and manual history refresh. Browser
 display is bounded to 1,000 lines and 2 MiB of text.
 
+## Compose project log follow
+
+`GET /api/project-logs/stream?engine_id=nas&project=media&services=api,db`
+opens an NDJSON follow for the selected Engine and exact project membership.
+It accepts the same identifier and service rules as project history; `limit` is
+not accepted. The membership snapshot includes only running, paused, and
+restarting real containers. A selection over four eligible sources returns
+`422 project_source_limit`; a valid project with no eligible source returns
+`422 no_follow_sources`.
+
+Each response starts with a `start` event containing the selected Engine,
+project, and eligible source IDs/names/services. Each source then reports
+`following`, `closed`, `unavailable`, `unsupported`, `timeout`, or
+`rate_limited` independently. A `line` carries its source ID, per-source
+sequence, parsed timestamp, stream, text, truncation flag, and `late` flag.
+Heartbeats arrive every 15 seconds; sessions end after 30 minutes. Up to two
+project follow requests are active process-wide, and the existing shared
+four-follower Docker budget applies atomically across project and
+single-container followers. At most two probe/start attempts are staged at a
+time. The browser keeps history and each follow session visibly separate,
+limits its in-memory display to 1,000 rows and 2 MiB of text, and offers an
+explicit restart because Docker logging may leave a gap across transitions or
+reconnects.
+
 `GET /api/containers/{id}/logs` returns a finite snapshot of recent log output.
 `{id}` must be a full 64-character lowercase hexadecimal Docker container ID.
 The optional `tail` query parameter defaults to `200` and accepts `1..=1000`.

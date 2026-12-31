@@ -1263,6 +1263,17 @@ impl DockerClient {
             .await
     }
 
+    /// Start a project follower that owns its shared upstream permit until Docker exits.
+    pub async fn project_follow_container_logs(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_permit(engine_id, container_id, true, "0", 2, Some(permit))
+            .await
+    }
+
     async fn container_logs_with_capacity(
         &self,
         engine_id: &str,
@@ -1271,12 +1282,33 @@ impl DockerClient {
         tail: &str,
         channel_capacity: usize,
     ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_permit(
+            engine_id,
+            container_id,
+            follow,
+            tail,
+            channel_capacity,
+            None,
+        )
+        .await
+    }
+
+    async fn container_logs_with_permit(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        follow: bool,
+        tail: &str,
+        channel_capacity: usize,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
         let docker = self.logs_client(engine_id).await?;
         let container_id = container_id.to_owned();
         let options = Self::logs_options(follow, tail);
         let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
 
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = docker.logs(&container_id, Some(options));
             loop {
                 tokio::select! {

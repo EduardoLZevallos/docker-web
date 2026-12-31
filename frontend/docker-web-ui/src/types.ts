@@ -14,6 +14,7 @@ export type {
   LogsHistory,
   LogStreamEvent,
   ProjectLogsHistory,
+  ProjectFollowEvent,
   Network,
   PlannedService,
   ProxyRoute,

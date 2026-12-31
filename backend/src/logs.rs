@@ -68,6 +68,49 @@ pub struct ProjectLogEntry {
     pub truncated: bool,
 }
 
+/// Project source selected at the start of a live follow.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectFollowSource {
+    /// Topology-scoped container identifier.
+    pub container_id: String,
+    /// Docker container name.
+    pub container_name: String,
+    /// Compose service label.
+    pub service: String,
+}
+
+/// NDJSON event for a project-wide log follow.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProjectFollowEvent {
+    /// Initial scope and source membership.
+    Start {
+        engine_id: String,
+        project: String,
+        sources: Vec<ProjectFollowSource>,
+    },
+    /// One live log line.
+    Line {
+        container_id: String,
+        sequence: usize,
+        timestamp: Option<String>,
+        stream: String,
+        line: String,
+        truncated: bool,
+        late: bool,
+    },
+    /// State of one source follower.
+    SourceStatus {
+        container_id: String,
+        state: &'static str,
+        code: Option<&'static str>,
+    },
+    /// Keepalive event.
+    Heartbeat { at: String },
+    /// End of the overall follow.
+    End { reason: &'static str },
+}
+
 /// Finite recent-tail merge for a Compose project on one Engine.
 #[derive(Debug, Serialize)]
 pub struct ProjectLogsHistoryResponse {
@@ -146,6 +189,11 @@ impl LogStreamState {
     /// Try to reserve one follow-stream slot without waiting.
     pub fn try_acquire(&self) -> Result<OwnedSemaphorePermit, TryAcquireError> {
         self.permits.clone().try_acquire_owned()
+    }
+
+    /// Atomically reserve a number of upstream Docker follower slots.
+    pub fn try_acquire_many(&self, count: u32) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        self.permits.clone().try_acquire_many_owned(count)
     }
 
     /// Get a handle that is cancelled when the server begins shutdown.

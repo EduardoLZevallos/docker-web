@@ -565,12 +565,15 @@ def verify_inventory(inner, curl, run_id, auth=False):
 def verify_logs(inner, curl, proxy, run_id, auth=False):
     history_name = f"docker-web-smoke-logs-{run_id}"
     follow_name = f"docker-web-smoke-follow-{run_id}"
+    follow_project = f"smoke-{run_id}"
     inner(
         "run", "-d", "--name", history_name, "busybox:1.37",
         "sh", "-c", "echo smoke-log-marker; sleep 60", quiet=True,
     )
     inner(
-        "run", "-d", "--name", follow_name, "busybox:1.37",
+        "run", "-d", "--name", follow_name,
+        "--label", f"com.docker.compose.project={follow_project}",
+        "--label", "com.docker.compose.service=api", "busybox:1.37",
         "sh", "-c",
         "while [ ! -f /tmp/smoke-live ]; do sleep 0.1; done; "
         "echo smoke-live-marker; sleep 30",
@@ -632,9 +635,10 @@ def verify_logs(inner, curl, proxy, run_id, auth=False):
 
     history_url = f"{WEB_URL}/api/containers/{history_id}/logs?tail=10"
     stream_url = f"{WEB_URL}/api/containers/{follow_id}/logs/stream?tail=0"
+    project_stream_url = f"{WEB_URL}/api/project-logs/stream?engine_id=local&project={follow_project}&services=api"
     auth_args = ("-b", "/tmp/docker-web-cookies") if auth else ()
     if auth:
-        for url in (history_url, stream_url):
+        for url in (history_url, stream_url, project_stream_url):
             denied = curl("--max-time", "3", "-o", "/dev/null", "-w", "%{http_code}", url,
                           check=False).stdout.strip()
             require(denied == b"401", f"unauthenticated logs request returned {denied!r}")
@@ -655,7 +659,7 @@ def verify_logs(inner, curl, proxy, run_id, auth=False):
     process = subprocess.Popen(
         (
             "docker", "exec", fixture, "curl", "--fail", "--silent", "--no-buffer",
-            "--max-time", "8", *auth_args, stream_url,
+            "--max-time", "8", *auth_args, project_stream_url,
         ),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -675,9 +679,11 @@ def verify_logs(inner, curl, proxy, run_id, auth=False):
             process.wait()
     require(
         b"smoke-live-marker" in stdout,
-        f"live log stream is missing smoke-live-marker; exit={process.returncode}, "
+        f"project live log stream through nginx is missing smoke-live-marker; exit={process.returncode}, "
         f"stderr={stderr[-400:]!r}",
     )
+    require(b'"type":"start"' in stdout and b'"type":"line"' in stdout,
+            f"nginx did not deliver project NDJSON start and line frames: {stdout[-800:]!r}")
 
 
 def smoke(mode, bundle, compose_file, homepage=False, auth=False):

@@ -5,6 +5,7 @@ import {
   containerMetricsSchema,
   logsHistorySchema,
   projectLogsHistorySchema,
+  projectFollowEventSchema,
   logStreamEventSchema,
   runtimeConfigSchema,
   topologySchema,
@@ -17,6 +18,7 @@ import type {
   LogStreamEvent,
   LogsHistory,
   ProjectLogsHistory,
+  ProjectFollowEvent,
   RuntimeConfig,
   Topology,
 } from '../types';
@@ -237,6 +239,54 @@ export async function fetchProjectLogsHistory(
     await fetchJson(path, signal, LOGS_TIMEOUT_MS),
     'project logs',
   );
+}
+
+export interface StreamProjectLogsOptions {
+  services: string[];
+  signal: AbortSignal;
+  onEvent: (event: ProjectFollowEvent) => void;
+}
+
+/** Open a scoped project log stream and decode its validated NDJSON frames. */
+export async function streamProjectLogs(engineId: string, project: string, options: StreamProjectLogsOptions): Promise<void> {
+  const query = new URLSearchParams({ engine_id: engineId, project });
+  if (options.services.length > 0) query.set('services', options.services.join(','));
+  const path = `/api/project-logs/stream?${query}`;
+  let response: Response;
+  try {
+    response = await fetch(path, { method: 'GET', headers: { Accept: 'application/x-ndjson' }, cache: 'no-store', signal: options.signal });
+  } catch (error) {
+    if (options.signal.aborted) throw error;
+    throw new ApiError(`GET ${path} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!response.ok) throw await createResponseError(response, path);
+  if (!response.body) throw new ApiError(`GET ${path} returned no response body.`);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let remainder = '';
+  let ended = false;
+  const parseLine = (line: string): ProjectFollowEvent => {
+    let value: unknown;
+    try { value = JSON.parse(line); } catch { throw new ApiError('The project log stream returned malformed NDJSON.'); }
+    return parseResponse(projectFollowEventSchema, value, 'project log stream event');
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) { ended = true; break; }
+      const parsed = consumeNdjsonLines(remainder, decoder.decode(value, { stream: true }), parseLine);
+      remainder = parsed.remainder;
+      parsed.events.forEach(options.onEvent);
+    }
+    const parsed = consumeNdjsonLines(remainder, decoder.decode(), parseLine);
+    remainder = parsed.remainder;
+    parsed.events.forEach(options.onEvent);
+    if (remainder) options.onEvent(parseLine(remainder));
+  } catch (error) {
+    if (!ended) await reader.cancel().catch(() => undefined);
+    if (error instanceof ApiError || options.signal.aborted) throw error;
+    throw new ApiError(`GET ${path} failed while reading the response: ${error instanceof Error ? error.message : String(error)}`);
+  } finally { reader.releaseLock(); }
 }
 
 export interface StreamContainerLogsOptions {
