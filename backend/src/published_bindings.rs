@@ -83,17 +83,15 @@ impl<'a> PublishedBindingIndex<'a> {
                         && binding_matches(binding.host_ip.as_deref(), target)
                 })
         });
-        owners.sort_by(|left, right| left.id.cmp(&right.id));
-        owners.dedup_by(|left, right| left.id == right.id);
-        if owners.len() > 1 {
-            return Lookup::Ambiguous;
-        }
         let Some(container) = owners.first() else {
             return Lookup::NotFound;
         };
-        let bindings: Vec<_> = container
-            .ports
+        if owners.iter().any(|owner| owner.id != container.id) {
+            return Lookup::Ambiguous;
+        }
+        let bindings: Vec<_> = owners
             .iter()
+            .flat_map(|owner| &owner.ports)
             .filter(|binding| {
                 binding.public == Some(port)
                     && binding.protocol.eq_ignore_ascii_case("tcp")
@@ -105,7 +103,10 @@ impl<'a> PublishedBindingIndex<'a> {
         if private_ports.len() != 1 {
             return Lookup::Ambiguous;
         }
-        if container.state.as_deref() != Some("running") {
+        if owners
+            .iter()
+            .any(|owner| owner.state.as_deref() != Some("running"))
+        {
             return Lookup::Unavailable;
         }
         let private_port = *private_ports.iter().next().unwrap_or(&0);
@@ -331,6 +332,43 @@ mod tests {
         // WHEN the shared published address and port are looked up
         let result = index.lookup("192.0.2.9", 18443);
         // THEN paused ownership still contributes to ambiguity
+        assert!(matches!(result, Lookup::Ambiguous));
+    }
+
+    #[test]
+    fn lookup_published_binding_conflicting_rows_for_one_owner_are_ambiguous() {
+        // GIVEN two records for one container with conflicting private ports
+        let engines = [engine(true, "192.0.2.9")];
+        let containers = [
+            container(vec![("0.0.0.0", 18443, 443, "tcp")], "running"),
+            container(vec![("192.0.2.9", 18443, 8443, "tcp")], "running"),
+        ];
+        let index = PublishedBindingIndex::new(&engines, &containers);
+
+        // WHEN both bindings match the upstream
+        let result = index.lookup("192.0.2.9", 18443);
+
+        // THEN the exact bind cannot override conflicting port metadata
+        assert!(matches!(result, Lookup::Ambiguous));
+    }
+
+    #[test]
+    fn lookup_published_binding_offline_duplicate_engine_address_is_ambiguous() {
+        // GIVEN an online Engine and an offline peer with the same normalized address
+        let engines = [
+            engine(true, "192.0.2.9"),
+            EngineStatus {
+                id: "offline".into(),
+                ..engine(false, "::ffff:192.0.2.9")
+            },
+        ];
+        let containers = [container(vec![("0.0.0.0", 18443, 443, "tcp")], "running")];
+        let index = PublishedBindingIndex::new(&engines, &containers);
+
+        // WHEN the shared address is looked up
+        let result = index.lookup("192.0.2.9", 18443);
+
+        // THEN the offline peer still makes Engine ownership ambiguous
         assert!(matches!(result, Lookup::Ambiguous));
     }
 }
