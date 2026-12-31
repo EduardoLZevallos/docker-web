@@ -29,6 +29,7 @@ use testcontainers::{
 };
 use tokio::{process::Command as TokioCommand, time::Instant};
 
+pub mod application_references;
 pub mod browser;
 pub mod exposure;
 pub mod fixtures;
