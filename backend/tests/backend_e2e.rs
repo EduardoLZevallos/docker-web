@@ -14,6 +14,27 @@ const DEMO_NETWORKS: [(&str, usize); 3] = [("frontend", 2), ("backend", 3), ("da
 const DEMO_CONTAINER_COMMAND: [&str; 3] = ["sh", "-c", "sleep 3600"];
 const DEMO_HOLD_SECONDS_DEFAULT: u64 = 900;
 
+async fn wait_container_health(h: &E2eHarness, id: &str, wanted: &str, timeout: Duration) {
+    let end = tokio::time::Instant::now() + timeout;
+    loop {
+        let inspect = fixtures::inspect(h, id).await;
+        let health = inspect
+            .state
+            .as_ref()
+            .and_then(|state| state.health.as_ref())
+            .and_then(|health| health.status.as_ref())
+            .map(|status| format!("{status:?}").to_ascii_lowercase());
+        if health.as_deref() == Some(wanted) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < end,
+            "healthcheck did not reach {wanted}; got {health:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 #[tokio::test]
 async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
     // GIVEN a backend configured with an Argon2 password hash in an isolated Docker fixture
@@ -32,10 +53,32 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
             // THEN inventory access is denied and the sign-in boundary remains public
             assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED, "{body}");
             assert_eq!(body["error"], "authentication required");
+            let (alerts_status, _) = h.get("/api/alerts").await;
+            assert_eq!(alerts_status, reqwest::StatusCode::UNAUTHORIZED);
+            let (stream_status, _) = h.get("/api/topology/events").await;
+            assert_eq!(stream_status, reqwest::StatusCode::UNAUTHORIZED);
             let (status, body) = h.get("/api/auth/status").await;
             assert_eq!(status, reqwest::StatusCode::OK, "{body}");
             assert_eq!(body["enabled"], true);
             assert_eq!(body["authenticated"], false);
+
+            // GIVEN an isolated container that keeps emitting log lines
+            fixtures::ensure_image(h).await;
+            let log_container = fixtures::create_container(
+                h,
+                &h.unique_name("auth-logs"),
+                &[
+                    "sh",
+                    "-c",
+                    "while true; do echo auth-log-tick; sleep 0.2; done",
+                ],
+                HostConfig::default(),
+                None,
+                None,
+                "auth-logs",
+            )
+            .await;
+            fixtures::start_container(h, &log_container.id).await;
 
             // WHEN an HTTPS origin is sent against the configured HTTP origin
             let response = h
@@ -103,6 +146,43 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
                 .await
                 .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+            // WHEN the authenticated browser opens the event stream and signs out
+            let stream_response = h
+                .http
+                .get(format!("{}/api/topology/events", h.base_url))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(stream_response.status(), reqwest::StatusCode::OK);
+            let mut event_body = stream_response.bytes_stream();
+            use futures_util::StreamExt;
+            let initial = tokio::time::timeout(Duration::from_secs(3), event_body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&initial).contains("reconcile"));
+            let mut log_body = h
+                .http
+                .get(format!(
+                    "{}/api/containers/{}/logs/stream",
+                    h.base_url, log_container.id
+                ))
+                .header(reqwest::header::COOKIE, &cookie)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes_stream();
+            let initial_log = tokio::time::timeout(Duration::from_secs(5), log_body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&initial_log).contains("auth-log-tick"));
             let response = h
                 .http
                 .post(format!("{}/api/auth/logout", h.base_url))
@@ -113,6 +193,24 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
                 .await
                 .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+            // THEN revocation terminates the already-open stream promptly
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while let Some(frame) = log_body.next().await {
+                    assert!(frame.is_ok(), "revoked log stream returned an error frame");
+                }
+            })
+            .await
+            .expect("revoked log stream must close even while Docker is emitting lines");
+            let ended = tokio::time::timeout(Duration::from_secs(3), event_body.next())
+                .await
+                .unwrap();
+            let mut ended = ended;
+            while let Some(frame) = ended {
+                assert!(frame.is_ok(), "revoked stream returned an error frame");
+                ended = tokio::time::timeout(Duration::from_secs(3), event_body.next())
+                    .await
+                    .expect("revoked stream must close rather than emit heartbeats forever");
+            }
             let response = h
                 .http
                 .get(format!("{}/api/topology", h.base_url))
@@ -144,9 +242,32 @@ async fn backend_requires_password_sign_in_and_revokes_session_on_sign_out() {
                 .next()
                 .unwrap()
                 .to_owned();
+            let expiry_stream = h
+                .http
+                .get(format!("{}/api/topology/events", h.base_url))
+                .header(reqwest::header::COOKIE, &expiring_cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(expiry_stream.status(), reqwest::StatusCode::OK);
+            let mut expiry_body = expiry_stream.bytes_stream();
+            let initial = tokio::time::timeout(Duration::from_secs(3), expiry_body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&initial).contains("reconcile"));
             tokio::time::sleep(Duration::from_secs(61)).await;
 
-            // THEN the expired session cannot retrieve inventory
+            // THEN the expired session cannot retrieve inventory and its open stream terminates
+            let mut expiry_end = tokio::time::timeout(Duration::from_secs(3), expiry_body.next())
+                .await
+                .unwrap();
+            while matches!(expiry_end, Some(Ok(_))) {
+                expiry_end = tokio::time::timeout(Duration::from_secs(3), expiry_body.next())
+                    .await
+                    .expect("expired stream must close rather than emit heartbeats forever");
+            }
             let response = h
                 .http
                 .get(format!("{}/api/topology", h.base_url))
@@ -196,6 +317,460 @@ async fn backend_authenticates_password_file_secret_in_isolated_fixture() {
                 .await
                 .unwrap();
             assert_eq!(response.status(), reqwest::StatusCode::OK);
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alerts_health_incident_read_by_two_clients_is_deduplicated_and_resolved() {
+    // GIVEN an isolated private DinD daemon and a healthy initial server baseline
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let healthcheck = bollard::models::HealthConfig {
+                test: Some(vec!["CMD-SHELL".into(), "test -f /tmp/healthy".into()]),
+                interval: Some(1_000_000_000),
+                timeout: Some(1_000_000_000),
+                retries: Some(2),
+                ..Default::default()
+            };
+            let incident = fixtures::create_container(
+                h,
+                &h.unique_name("alerts-unhealthy"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                Some(healthcheck),
+                "alerts",
+            )
+            .await;
+            fixtures::start_container(h, &incident.id).await;
+            wait_container_health(h, &incident.id, "unhealthy", Duration::from_secs(20)).await;
+            let without_healthcheck = fixtures::create_container(
+                h,
+                &h.unique_name("alerts-no-healthcheck"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                None,
+                "alerts",
+            )
+            .await;
+            fixtures::start_container(h, &without_healthcheck.id).await;
+
+            // WHEN two independent browser clients open the read-only view after the incident
+            let read_alerts = || async {
+                let response = h
+                    .http
+                    .get(format!("{}/api/alerts", h.base_url))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                response.json::<Value>().await.unwrap()
+            };
+            let (left, right) = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let left = read_alerts().await;
+                    if left["alerts"].as_array().is_some_and(|alerts| {
+                        alerts.iter().any(|alert| {
+                            alert["resource_id"] == incident.id && alert["status"] == "active"
+                        })
+                    }) {
+                        break (left, read_alerts().await);
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .expect("background reconciler should observe unhealthy container");
+
+            // THEN both clients share one stable alert ID and safe resource metadata
+            let alert = left["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|alert| alert["resource_id"] == incident.id)
+                .unwrap();
+            assert!(
+                !left["alerts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|alert| alert["resource_id"] == without_healthcheck.id
+                        && alert["condition"] == "container_unhealthy")
+            );
+            let other = right["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|alert| alert["resource_id"] == incident.id)
+                .unwrap();
+            assert_eq!(alert["id"], other["id"]);
+            assert_eq!(alert["condition"], "container_unhealthy");
+            assert_eq!(alert["baseline"], false);
+            assert!(alert["first_seen"].as_str().is_some());
+            assert_eq!(
+                left["alerts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["resource_id"] == incident.id)
+                    .count(),
+                1
+            );
+
+            // WHEN the private fixture becomes healthy and the authoritative reconciler samples it
+            let exec = h
+                .docker
+                .create_exec(
+                    &incident.id,
+                    bollard::exec::CreateExecOptions {
+                        cmd: Some(vec!["sh", "-c", "touch /tmp/healthy"]),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            h.docker.start_exec(&exec.id, None).await.unwrap();
+            wait_container_health(h, &incident.id, "healthy", Duration::from_secs(20)).await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let value = read_alerts().await;
+                    if value["alerts"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|alert| alert["id"] == other["id"] && alert["status"] == "resolved")
+                    {
+                        break value;
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            })
+            .await
+            .expect("authoritative healthy observation should resolve incident");
+            let final_view = read_alerts().await;
+            assert_eq!(
+                final_view["alerts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|item| item["resource_id"] == incident.id)
+                    .count(),
+                1
+            );
+            assert!(final_view["alerts"].as_array().unwrap().iter().any(
+                |item| item["resource_id"] == incident.id
+                    && item["resolution"] == "recovered"
+                    && item["resolved_at"].as_str().is_some()
+            ));
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alerts_private_engine_outage_is_resolved_after_ping_recovers() {
+    // GIVEN an isolated DinD-backed service with a successful inventory baseline
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            let read_alerts = || async {
+                let response = h
+                    .http
+                    .get(format!("{}/api/alerts", h.base_url))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                response.json::<Value>().await.unwrap()
+            };
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    if snapshot["observed_at"].as_str().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("initial inventory baseline");
+
+            // WHEN only the private test daemon is stopped
+            h.stop_dind().await;
+            let outage = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    if snapshot["alerts"].as_array().is_some_and(|alerts| {
+                        alerts.iter().any(|alert| {
+                            alert["condition"] == "engine_unavailable"
+                                && alert["status"] == "active"
+                        })
+                    }) {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("background reconciler should report engine outage");
+            assert_eq!(outage["stale"], true);
+            let active: Vec<_> = outage["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|alert| {
+                    alert["condition"] == "engine_unavailable" && alert["status"] == "active"
+                })
+                .collect();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0]["resource_kind"], "engine");
+            let alert_id = active[0]["id"].clone();
+            assert_eq!(active[0]["stale"], false);
+
+            // WHEN the private daemon returns and a complete inventory succeeds
+            h.start_dind().await;
+            let recovered = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    if snapshot["alerts"].as_array().is_some_and(|alerts| {
+                        alerts
+                            .iter()
+                            .any(|alert| alert["id"] == alert_id && alert["status"] == "resolved")
+                    }) {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("successful inventory should resolve the engine alert");
+
+            // THEN the same host incident is resolved exactly once after recovery
+            assert_eq!(
+                recovered["alerts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|alert| alert["condition"] == "engine_unavailable")
+                    .count(),
+                1
+            );
+            assert!(
+                recovered["alerts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|alert| alert["id"] == alert_id
+                        && alert["resolution"] == "recovered"
+                        && alert["resolved_at"].as_str().is_some())
+            );
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alerts_default_engine_offline_keeps_its_container_alert_stale_when_another_engine_is_reachable()
+ {
+    // GIVEN an unhealthy container alert on default engine alpha and a reachable beta engine
+    E2eHarness::run_with_overrides(HarnessOverrides::new().with_engine_count(2), |h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let healthcheck = bollard::models::HealthConfig {
+                test: Some(vec!["CMD-SHELL".into(), "exit 1".into()]),
+                interval: Some(1_000_000_000),
+                timeout: Some(1_000_000_000),
+                retries: Some(2),
+                ..Default::default()
+            };
+            let container = fixtures::create_container(
+                h,
+                &h.unique_name("alerts-alpha-unhealthy"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                Some(healthcheck),
+                "alerts",
+            )
+            .await;
+            fixtures::start_container(h, &container.id).await;
+            wait_container_health(h, &container.id, "unhealthy", Duration::from_secs(20)).await;
+
+            let read_alerts = || async {
+                let response = h
+                    .http
+                    .get(format!("{}/api/alerts", h.base_url))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), reqwest::StatusCode::OK);
+                response.json::<Value>().await.unwrap()
+            };
+            let scoped_id = format!("alpha:{}", container.id);
+            let alert_id = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    if let Some(alert) = snapshot["alerts"].as_array().and_then(|alerts| {
+                        alerts.iter().find(|alert| {
+                            alert["resource_id"] == scoped_id && alert["status"] == "active"
+                        })
+                    }) {
+                        break alert["id"].clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("default-engine reconciler should observe unhealthy container");
+
+            // WHEN alpha goes offline while beta remains reachable
+            h.stop_dind().await;
+            assert!(h.second_docker.as_ref().unwrap().ping().await.is_ok());
+            let outage = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    let alerts = snapshot["alerts"].as_array().unwrap();
+                    if alerts.iter().any(|alert| {
+                        alert["id"] == alert_id
+                            && alert["status"] == "active"
+                            && alert["stale"] == true
+                    }) && alerts.iter().any(|alert| {
+                        alert["engine_id"] == "alpha"
+                            && alert["condition"] == "engine_unavailable"
+                            && alert["status"] == "active"
+                    }) {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("alpha outage should preserve its alert as stale and report alpha unavailable");
+
+            // THEN the alert is not resolved from beta's unrelated inventory
+            assert_eq!(outage["engine_id"], "alpha");
+            assert!(outage["alerts"].as_array().unwrap().iter().any(|alert| {
+                alert["id"] == alert_id
+                    && alert["status"] == "active"
+                    && alert["resolution"].is_null()
+                    && alert["stale"] == true
+            }));
+            let sequence: Vec<u64> = outage["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|alert| {
+                    alert["id"]
+                        .as_str()
+                        .and_then(|id| id.strip_prefix("alert-"))
+                        .and_then(|id| id.parse().ok())
+                        .unwrap()
+                })
+                .collect();
+            assert!(sequence.windows(2).all(|pair| pair[0] > pair[1]));
+            h.start_dind().await;
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn alerts_unhealthy_container_is_resolved_when_authoritative_inventory_omits_it() {
+    // GIVEN an isolated engine reporting one unhealthy container
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let healthcheck = bollard::models::HealthConfig {
+                test: Some(vec!["CMD-SHELL".into(), "exit 1".into()]),
+                interval: Some(1_000_000_000),
+                timeout: Some(1_000_000_000),
+                retries: Some(2),
+                ..Default::default()
+            };
+            let container = fixtures::create_container(
+                h,
+                &h.unique_name("alerts-removed"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                Some(healthcheck),
+                "alerts",
+            )
+            .await;
+            fixtures::start_container(h, &container.id).await;
+            wait_container_health(h, &container.id, "unhealthy", Duration::from_secs(20)).await;
+            let read_alerts = || async {
+                h.http
+                    .get(format!("{}/api/alerts", h.base_url))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap()
+            };
+            let active = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    if snapshot["alerts"].as_array().is_some_and(|alerts| {
+                        alerts.iter().any(|alert| {
+                            alert["resource_id"] == container.id && alert["status"] == "active"
+                        })
+                    }) {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("unhealthy observation should create an alert");
+            let alert_id = active["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|alert| alert["resource_id"] == container.id)
+                .unwrap()["id"]
+                .clone();
+
+            // WHEN the container is removed and a successful authoritative inventory follows
+            h.docker
+                .remove_container(
+                    &container.id,
+                    Some(bollard::container::RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+            let resolved = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let snapshot = read_alerts().await;
+                    if snapshot["alerts"].as_array().is_some_and(|alerts| {
+                        alerts
+                            .iter()
+                            .any(|alert| alert["id"] == alert_id && alert["status"] == "resolved")
+                    }) {
+                        break snapshot;
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            })
+            .await
+            .expect("authoritative inventory should resolve a removed resource");
+
+            // THEN the original alert has one documented resource_removed resolution
+            assert!(
+                resolved["alerts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|alert| alert["id"] == alert_id
+                        && alert["resolution"] == "resource_removed")
+            );
         })
     })
     .await;
@@ -361,6 +936,216 @@ async fn topology_reads_compose_project_labels_and_retains_unlabelled_containers
                         .any(|edge| edge["source"] == *id && edge["target"] == network.id)
                 );
             }
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn topology_events_private_container_create_emits_sanitized_invalidation() {
+    // GIVEN the real backend and Docker event watcher connected to this test's private DinD engine
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let response = h
+                .http
+                .get(format!("{}/api/topology/events", h.base_url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let mut body = response.bytes_stream();
+            use futures_util::StreamExt;
+            let first = tokio::time::timeout(Duration::from_secs(3), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&first).contains("reconcile"));
+
+            // WHEN a fixture container is created in the isolated daemon
+            let created = fixtures::create_container(
+                h,
+                &h.unique_name("event-create"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                None,
+                "events",
+            )
+            .await;
+            let mut frame = String::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !frame.contains("container") {
+                    if let Some(chunk) = body.next().await {
+                        frame.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                    }
+                }
+            })
+            .await
+            .expect(
+                "Docker create invalidation should arrive before the 30 second polling fallback",
+            );
+
+            // THEN only the sanitized resource invalidation is forwarded, with no raw Actor payload
+            assert!(frame.contains(&created.id));
+            assert!(frame.contains("\"engine_id\":\"local\""));
+            assert!(!frame.contains("Attributes"));
+
+            let healthcheck = bollard::models::HealthConfig {
+                test: Some(vec!["CMD".into(), "true".into()]),
+                interval: Some(1_000_000_000),
+                timeout: Some(1_000_000_000),
+                retries: Some(3),
+                ..Default::default()
+            };
+            let healthy = fixtures::create_container(
+                h,
+                &h.unique_name("event-health"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                Some(healthcheck),
+                "events-health",
+            )
+            .await;
+            fixtures::start_container(h, &healthy.id).await;
+            let mut health_frame = String::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !health_frame.contains("\"kind\":\"health_status\"")
+                    || !health_frame.contains(&healthy.id)
+                {
+                    if let Some(chunk) = body.next().await {
+                        health_frame.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                    }
+                }
+            })
+            .await
+            .expect("health status changes should emit sanitized invalidations");
+            assert!(health_frame.contains(&healthy.id));
+            assert!(health_frame.contains("\"engine_id\":\"local\""));
+            assert!(health_frame.contains("\"kind\":\"health_status\""));
+            assert!(!health_frame.contains("Attributes"));
+            h.docker
+                .remove_container(
+                    &created.id,
+                    None::<bollard::query_parameters::RemoveContainerOptions>,
+                )
+                .await
+                .unwrap();
+            h.docker
+                .remove_container(
+                    &healthy.id,
+                    Some(bollard::query_parameters::RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap();
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn topology_events_private_dind_reconnect_reconciles_and_resumes_invalidations() {
+    // GIVEN an authenticated event subscription to the private DinD-backed service
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            fixtures::ensure_image(h).await;
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(45))
+                .build()
+                .unwrap();
+            let response = client
+                .get(format!("{}/api/topology/events", h.base_url))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let mut body = response.bytes_stream();
+            use futures_util::StreamExt;
+            let first = tokio::time::timeout(Duration::from_secs(3), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(String::from_utf8_lossy(&first).contains("reconcile"));
+
+            // GIVEN a delivered Docker event that proves the watcher is attached before outage.
+            let marker = fixtures::create_container(
+                h,
+                &h.unique_name("events-established"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                None,
+                "events-established",
+            )
+            .await;
+            let mut marker_frame = String::new();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !marker_frame.contains(&marker.id) {
+                    if let Some(chunk) = body.next().await {
+                        marker_frame.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                    }
+                }
+            })
+            .await
+            .expect("a live Docker event proves the watcher is established");
+            h.docker
+                .remove_container(
+                    &marker.id,
+                    None::<bollard::query_parameters::RemoveContainerOptions>,
+                )
+                .await
+                .unwrap();
+
+            // WHEN the isolated event source is interrupted and its DinD daemon reconnects
+            h.stop_dind().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            h.start_dind().await;
+            let mut reconciled = false;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while !reconciled {
+                    if let Some(chunk) = body.next().await {
+                        reconciled =
+                            String::from_utf8_lossy(&chunk.unwrap()).contains("\"reconcile\":true");
+                    }
+                }
+            })
+            .await
+            .expect("a successful event handshake after outage must reconcile topology");
+
+            // THEN the recovered watcher continues to forward new events without manual refresh
+            let created = fixtures::create_container(
+                h,
+                &h.unique_name("event-recovered"),
+                &DEMO_CONTAINER_COMMAND,
+                bollard::models::HostConfig::default(),
+                None,
+                None,
+                "events-recovery",
+            )
+            .await;
+            let mut frame = String::new();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !frame.contains(&created.id) {
+                    if let Some(chunk) = body.next().await {
+                        frame.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+                    }
+                }
+            })
+            .await
+            .expect("the event stream should resume after reconnect");
+            h.docker
+                .remove_container(
+                    &created.id,
+                    None::<bollard::query_parameters::RemoveContainerOptions>,
+                )
+                .await
+                .unwrap();
         })
     })
     .await;

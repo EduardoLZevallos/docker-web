@@ -3,7 +3,7 @@
 [![E2E line coverage](https://raw.githubusercontent.com/EduardoLZevallos/docker-web/coverage-badge/e2e-coverage.svg)](https://github.com/EduardoLZevallos/docker-web/actions/workflows/release.yml?query=branch%3Amain)
 
 A read-only viewer for one Docker host. See networks, attached containers, IP
-addresses, and published ports.
+addresses, published ports, and recent or live container logs.
 
 ![Docker Web topology overview showing containers connected to their Docker networks](docs/assets/topology-overview.png)
 
@@ -34,6 +34,8 @@ loopback-only deployment. To enable password sign-in, set either
 environment. Keep password files outside the repository and mount them
 read-only; see the [password and embed deployment guide](docs/homepage-embed.md#password-authentication).
 Use HTTPS and secure cookies when exposing the UI beyond loopback.
+
+Container logs can contain credentials and other sensitive output.
 
 The Docker socket proxy allowlist, request limits, and environment settings are
 documented in the [Topology API guide](docs/topology-api.md#docker-socket-proxy).

@@ -10,6 +10,7 @@ import {
   expectSelection,
   listButton,
   openApp,
+  readGraphSnapshot,
 } from './support/ui';
 
 test.describe('real Docker mutations and refresh behavior', () => {
@@ -191,6 +192,56 @@ test.describe('real Docker mutations and refresh behavior', () => {
         { timeout: 20_000 },
       )
       .not.toBe(before);
+  });
+
+  test('docker_network_attach_updates_graph_from_event_before_long_poll_fallback', async ({
+    page,
+    docker,
+  }) => {
+    // GIVEN a running member on one network and an empty second network
+    const firstNetwork = await docker.createNetwork('event-first');
+    const secondNetwork = await docker.createNetwork('event-second');
+    const member = await docker.createContainer('event-member', {
+      networks: [firstNetwork.name],
+    });
+    const initial = docker.expectedTopology();
+    await openApp(page);
+    await expectGraph(page, initial);
+    const before = await page
+      .getByTestId('last-success-timestamp')
+      .locator('time')
+      .getAttribute('datetime');
+
+    // WHEN Docker attaches the existing container while fallback polling is five seconds
+    docker.connectNetwork(secondNetwork, member);
+    const connected = docker.expectedTopology();
+    expect(connected.edges).toContain(`${member.id}->${secondNetwork.id}`);
+
+    // THEN the event stream updates the rendered edge without a manual action
+    // or waiting for the five-second polling fallback.
+    await expect
+      .poll(
+        async () => {
+          const timestamp = await page
+            .getByTestId('last-success-timestamp')
+            .locator('time')
+            .getAttribute('datetime');
+          const graph = await readGraphSnapshot(page);
+          const attached = graph?.edges.some(
+            (edge) => edge.rawSourceId === member.id && edge.rawTargetId === secondNetwork.id,
+          );
+          return { timestamp, attached };
+        },
+        { timeout: 3_500 },
+      )
+      .toMatchObject({ attached: true });
+    await expectGraph(page, connected);
+    const after = await page
+      .getByTestId('last-success-timestamp')
+      .locator('time')
+      .getAttribute('datetime');
+    expect(after).not.toBe(before);
+    await expect(listButton(page, 'container', member.id)).toBeVisible();
   });
 
   test('manual_refresh_network_membership_and_removal_updates_selected_details_and_filter', async ({
