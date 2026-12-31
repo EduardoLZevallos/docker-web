@@ -1156,8 +1156,9 @@ pub async fn follow_project_logs(
                     _ = heartbeat_cancel.cancelled() => break,
                     _ = heartbeat_shutdown.cancelled() => { heartbeat_cancel.cancel(); break; },
                     _ = &mut duration => {
-                        let _ = send_project_event(&heartbeat_sender, ProjectFollowEvent::End { reason: "duration_limit" }, &heartbeat_shutdown, heartbeat_auth, heartbeat_token.as_deref(), &heartbeat_sessions).await;
-                        worker_cancel.cancel();
+                        if !send_project_event(&heartbeat_sender, ProjectFollowEvent::End { reason: "duration_limit" }, &heartbeat_shutdown, heartbeat_auth, heartbeat_token.as_deref(), &heartbeat_sessions).await {
+                            worker_cancel.cancel();
+                        }
                         heartbeat_cancel.cancel();
                         break;
                     }
@@ -1234,8 +1235,13 @@ pub async fn follow_project_logs(
                 }
                 event = event_receiver.recv() => match event {
                     Some(event @ ProjectFollowEvent::Line { .. }) => {
+                        let event_bytes = serde_json::to_vec(&event).map_or(64 * 1024, |json| json.len());
+                        if !batch.is_empty() && batch_bytes + event_bytes > 256 * 1024
+                            && !flush_project_batch(&sender, &mut batch, &mut batch_started, &mut batch_bytes, &mut highest, &follow_cancel, authenticated, session_token.as_deref(), &sessions).await {
+                            end_reason = Some("client_too_slow"); follow_cancel.cancel(); break;
+                        }
                         if batch.is_empty() { batch_started = Some(Instant::now()); }
-                        batch_bytes = batch_bytes.saturating_add(serde_json::to_vec(&event).map_or(64 * 1024, |json| json.len()));
+                        batch_bytes += event_bytes;
                         batch.push(event);
                         if (batch.len() >= 128 || batch_bytes >= 256 * 1024)
                             && !flush_project_batch(&sender, &mut batch, &mut batch_started, &mut batch_bytes, &mut highest, &follow_cancel, authenticated, session_token.as_deref(), &sessions).await {
@@ -1243,6 +1249,7 @@ pub async fn follow_project_logs(
                         }
                     }
                     Some(event @ ProjectFollowEvent::End { reason }) => {
+                        follow_cancel.cancel();
                         if !batch.is_empty() {
                             let batch_cancel = CancellationToken::new();
                             if !flush_project_batch(&sender, &mut batch, &mut batch_started, &mut batch_bytes, &mut highest, &batch_cancel, authenticated, session_token.as_deref(), &sessions).await { end_reason = Some("client_too_slow"); follow_cancel.cancel(); break; }
@@ -1257,8 +1264,10 @@ pub async fn follow_project_logs(
                 joined = workers.join_next(), if !workers.is_empty() => { let _ = joined; if workers.is_empty() { heartbeat_stop.cancel(); } }
             }
         }
-        if !batch.is_empty() && !sender.is_closed() {
-            flush_project_batch(
+        if !batch.is_empty()
+            && !sender.is_closed()
+            && !follow_cancel.is_cancelled()
+            && !flush_project_batch(
                 &sender,
                 &mut batch,
                 &mut batch_started,
@@ -1269,7 +1278,9 @@ pub async fn follow_project_logs(
                 session_token.as_deref(),
                 &sessions,
             )
-            .await;
+            .await
+        {
+            end_reason = Some("client_too_slow");
         }
         follow_cancel.cancel();
         heartbeat_stop.cancel();
@@ -2587,6 +2598,69 @@ mod tests {
         // WHEN the merge comparator compares them.
         // THEN numeric instants tie and the scoped source ID decides the order.
         assert_eq!(project_entry_cmp(&offset, &utc), std::cmp::Ordering::Less);
+    }
+
+    #[tokio::test]
+    async fn flush_project_batch_out_of_order_arrival_marks_only_dated_late_lines() {
+        // GIVEN a follower with a bounded response channel and an initially unordered batch.
+        let (sender, mut receiver) = mpsc::channel(4);
+        let sessions = Sessions::default();
+        let cancel = CancellationToken::new();
+        let mut highest = None;
+        let mut started = Some(Instant::now());
+        let mut bytes = 0;
+        let event = |timestamp: &str, sequence, line: &str| ProjectFollowEvent::Line {
+            container_id: "local:source".into(),
+            sequence,
+            timestamp: Some(timestamp.into()),
+            stream: "stdout".into(),
+            line: line.into(),
+            truncated: false,
+            late: false,
+        };
+        let mut batch = vec![
+            event("2026-12-31T08:00:00.200+01:00", 0, "newer"),
+            event("2026-12-31T07:00:00.100Z", 1, "earlier"),
+        ];
+
+        // WHEN two successive batches are flushed, including a delayed line and an invalid timestamp.
+        for incoming in [
+            None,
+            Some(vec![
+                event("2026-12-31T07:00:00.150Z", 2, "delayed"),
+                event("2026-13-31T07:00:00Z", 3, "undated"),
+            ]),
+        ] {
+            if let Some(incoming) = incoming {
+                batch = incoming;
+            }
+            assert!(
+                flush_project_batch(
+                    &sender,
+                    &mut batch,
+                    &mut started,
+                    &mut bytes,
+                    &mut highest,
+                    &cancel,
+                    false,
+                    None,
+                    &sessions,
+                )
+                .await
+            );
+        }
+
+        // THEN dated lines sort by instant within a batch and only the delayed dated line is late.
+        let events: Vec<serde_json::Value> = (0..4)
+            .map(|_| serde_json::from_slice(&receiver.try_recv().unwrap()).unwrap())
+            .collect();
+        assert_eq!(events[0]["line"], "earlier");
+        assert_eq!(events[1]["line"], "newer");
+        assert_eq!(events[2]["line"], "undated");
+        assert!(events[2]["timestamp"].is_null());
+        assert_eq!(events[2]["late"], false);
+        assert_eq!(events[3]["line"], "delayed");
+        assert_eq!(events[3]["late"], true);
     }
 
     #[test]
