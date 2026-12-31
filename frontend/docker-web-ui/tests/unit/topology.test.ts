@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { parse } from 'valibot';
+import { topologySchema } from '../../src/apiSchemas.ts';
 import type {
   Container,
   ContainerNetworkEndpoint,
@@ -55,7 +57,7 @@ function network(id: string, name: string, hostId?: string): Network {
 }
 
 function topology(containers: Container[], networks: Network[], edges: Topology['edges'] = []): Topology {
-  return {
+  return parse(topologySchema, {
     containers,
     networks,
     volumes: [],
@@ -71,7 +73,7 @@ function topology(containers: Container[], networks: Network[], edges: Topology[
     exposures: [],
     hosts: [],
     timestamp: '2026-12-13T00:00:00Z',
-  };
+  });
 }
 
 test('getContainerNetworkAttachments_resolves_duplicate_names_on_the_container_host', () => {
