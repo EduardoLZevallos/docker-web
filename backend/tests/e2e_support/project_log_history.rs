@@ -131,8 +131,8 @@ async fn project_logs_history_noisy_and_unsupported_sources_preserve_healthy_rec
             fixtures::ensure_image(h).await;
             let project = "bounded-logs";
             let sources = [
+                ("noisy", r#"for i in $(seq 1 10); do head -c 70000 /dev/zero | tr '\000' '\001'; echo; done; echo newest-noisy-marker"#, "json-file"),
                 ("healthy", "echo healthy-marker", "json-file"),
-                ("noisy", r#"for i in $(seq 1 10); do head -c 70000 /dev/zero | tr '\000' N; echo; done; echo newest-noisy-marker"#, "json-file"),
                 ("unsupported", "echo unsupported-marker", "none"),
                 ("empty", "true", "json-file"),
             ];
@@ -168,4 +168,46 @@ async fn project_logs_history_noisy_and_unsupported_sources_preserve_healthy_rec
             assert_eq!(failed["entries"].as_array().unwrap().len(), 0);
         })
     }).await;
+}
+
+#[tokio::test]
+async fn project_logs_history_paused_engine_limits_requests_and_releases_capacity() {
+    E2eHarness::run(|h| {
+        Box::pin(async move {
+            // GIVEN a real but quiet project source and an unresponsive private Engine
+            fixtures::ensure_image(h).await;
+            let id = create_source(
+                &h.docker,
+                "budget-api",
+                "budget-logs",
+                "api",
+                "sleep 30",
+                ("json-file", false),
+            )
+            .await;
+            fixtures::start_container(h, &id).await;
+            fixtures::wait_state(h, &id, "running", Duration::from_secs(10)).await;
+            h.pause_dind().await;
+
+            // WHEN two history requests wait on inventory and a third arrives
+            let query = "/api/project-logs?engine_id=local&project=budget-logs";
+            let (first, second, excess) = tokio::join!(h.get(query), h.get(query), async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                h.get(query).await
+            });
+            h.unpause_dind().await;
+
+            // THEN inventory failures and the request limit use separate statuses, and history recovers
+            for (status, body) in [first, second] {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(body["code"], "docker_unavailable");
+            }
+            assert_eq!(excess.0, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(excess.1["code"], "too_many_log_requests");
+            let (status, history) = h.get(query).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(history["complete"], true);
+        })
+    })
+    .await;
 }
