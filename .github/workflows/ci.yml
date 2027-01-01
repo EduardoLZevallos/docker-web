@@ -129,7 +129,7 @@ jobs:
             linux/amd64/x86_64|linux/arm64/aarch64|linux/arm64/arm64) ;;
             *) exit 1 ;;
           esac
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.platform == 'linux/amd64'
         with:
           node-version: 26.13.1
