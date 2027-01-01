@@ -1209,10 +1209,10 @@ function GraphVisualization({
               <span className="legend-icon compose-edge-icon" aria-hidden="true" />
               Configured Compose dependency (not runtime traffic)
             </span>
-            <span className="legend-item">
+            {showApplicationReferences && <span className="legend-item">
               <span className="legend-icon application-reference-icon" aria-hidden="true" />
               Application reference
-            </span>
+            </span>}
             <span className="legend-item">
               <span className="legend-icon system-network-icon" aria-hidden="true" />
               System network
