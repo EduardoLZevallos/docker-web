@@ -192,10 +192,10 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
     await expect(routePath).toHaveAttribute('aria-pressed', 'true');
     await expect(networkFilter).toHaveValue(selectedNetwork);
 
-    // A topology search can hide the backend even while the route is listed.
+    // A topology search hides the route when its backend is outside the graph.
     await page.getByTestId('search-input').fill('no-matching-backend');
     await expect(routePath).toHaveCount(0);
-    await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toBeVisible();
+    await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: 'Clear search' }).click();
     await expect(routePath).toHaveAttribute('aria-pressed', 'true');
 
