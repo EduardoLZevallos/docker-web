@@ -320,6 +320,50 @@ export const logsHistorySchema = v.object({
   fetched_at: v.string(),
 });
 
+export const projectLogSourceSchema = v.object({
+  container_id: v.string(),
+  container_name: v.string(),
+  service: v.string(),
+  state: v.picklist(['ok', 'truncated', 'unavailable', 'unsupported', 'timeout', 'rate_limited']),
+});
+
+export const projectLogEntrySchema = v.object({
+  container_id: v.string(),
+  sequence: v.number(),
+  timestamp: nullableString,
+  stream: v.picklist(['stdout', 'stderr', 'stdin', 'console']),
+  line: v.string(),
+  truncated: v.boolean(),
+});
+
+export const projectLogsHistorySchema = v.object({
+  engine_id: v.string(),
+  project: v.string(),
+  fetched_at: v.string(),
+  complete: v.boolean(),
+  truncated: v.boolean(),
+  sources: v.array(projectLogSourceSchema),
+  entries: v.array(projectLogEntrySchema),
+  undated_entries: v.array(projectLogEntrySchema),
+});
+
+export const projectFollowSourceSchema = v.object({
+  container_id: v.string(), container_name: v.string(), service: v.string(),
+});
+const projectFollowStartSchema = v.object({ type: v.literal('start'), engine_id: v.string(), project: v.string(), sources: v.array(projectFollowSourceSchema) });
+const projectFollowLineSchema = v.object({
+  type: v.literal('line'), container_id: v.string(), sequence: v.number(), timestamp: nullableString,
+  stream: v.picklist(['stdout', 'stderr', 'stdin', 'console']), line: v.string(), truncated: v.boolean(), late: v.boolean(),
+});
+const projectFollowStatusSchema = v.object({
+  type: v.literal('source_status'), container_id: v.string(),
+  state: v.picklist(['following', 'closed', 'unavailable', 'unsupported', 'timeout', 'rate_limited']),
+  code: v.nullable(v.picklist(['logs_unsupported', 'too_many_requests', 'docker_unavailable', 'docker_timeout'])),
+});
+const projectFollowHeartbeatSchema = v.object({ type: v.literal('heartbeat'), at: v.string() });
+const projectFollowEndSchema = v.object({ type: v.literal('end'), reason: v.picklist(['all_sources_closed', 'duration_limit', 'server_shutdown', 'client_too_slow']) });
+export const projectFollowEventSchema = v.variant('type', [projectFollowStartSchema, projectFollowLineSchema, projectFollowStatusSchema, projectFollowHeartbeatSchema, projectFollowEndSchema]);
+
 const logStreamLineEventSchema = v.object({
   type: v.literal('line'),
   timestamp: nullableString,
@@ -367,6 +411,8 @@ export type ComposeDiagnostic = Topology['compose_diagnostics'][number];
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 export type LogEntry = v.InferOutput<typeof logEntrySchema>;
 export type LogsHistory = v.InferOutput<typeof logsHistorySchema>;
+export type ProjectLogsHistory = v.InferOutput<typeof projectLogsHistorySchema>;
+export type ProjectFollowEvent = v.InferOutput<typeof projectFollowEventSchema>;
 export type LogStreamEvent = v.InferOutput<typeof logStreamEventSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {

@@ -8,6 +8,7 @@ import ThemeToggle from './components/ThemeToggle';
 import TopologyFilters from './components/TopologyFilters';
 import TopologyList from './components/TopologyList';
 import TopologyTable from './components/TopologyTable';
+import ProjectLogs from './components/ProjectLogs';
 import { ApiError, fetchAlerts, fetchAuthStatus, fetchRuntimeConfig, fetchTopology, openTopologyEventStream, signIn, signOut } from './services/api';
 import type {
   AlertItem,
@@ -82,6 +83,7 @@ function App() {
   const [profileStateFilter, setProfileStateFilter] = useState<'all' | 'default' | 'active' | 'inactive'>('all');
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
+  const [projectLogsScope, setProjectLogsScope] = useState<{ engineId: string; project: string } | null>(null);
   const [selection, setSelection] = useState<NodeSelection | null>(null);
   const [activeIngressRouteKey, setActiveIngressRouteKey] = useState<string | null>(null);
   const [ingressPaths, setIngressPaths] = useState(false);
@@ -172,6 +174,7 @@ function App() {
     setTopology(null);
     setSelection(null);
     setActiveIngressRouteKey(null);
+    setProjectLogsScope(null);
     setIngressPaths(false);
     setSelectionNotice('');
     setLastSuccess(null);
@@ -428,6 +431,17 @@ function App() {
       return { key, label: duplicate ? `${name} · ${host?.name ?? 'Legacy host'} (${projectHostId ?? 'local'})` : name };
     }).sort((left, right) => left.label.localeCompare(right.label));
   }, [topology, hostId]);
+
+  const selectedProjectScope = useMemo(() => {
+    if (!projectKey) return null;
+    try {
+      const value: unknown = JSON.parse(projectKey);
+      if (!Array.isArray(value) || value.length !== 2 || typeof value[0] !== 'string' || typeof value[1] !== 'string') return null;
+      return { engineId: value[0], project: value[1] };
+    } catch {
+      return null;
+    }
+  }, [projectKey]);
 
   const networkOptions = useMemo(() => {
     if (!topology) return [];
@@ -898,6 +912,22 @@ function App() {
             onReset={handleClearFilters}
           />
         </div>
+
+        {selectedProjectScope && <div className="project-logs-launch">
+          <button type="button" onClick={() => setProjectLogsScope(selectedProjectScope)}>Project logs for {selectedProjectScope.project} · {selectedProjectScope.engineId}</button>
+        </div>}
+        {projectLogsScope && <ProjectLogs
+          key={`${projectLogsScope.engineId}:${projectLogsScope.project}`}
+          engineId={projectLogsScope.engineId}
+          project={projectLogsScope.project}
+          availableServices={[...new Set((topology?.containers ?? [])
+            .filter((container) => container.host_id === projectLogsScope.engineId
+              && container.compose_project === projectLogsScope.project
+              && !container.compose_oneoff)
+            .map((container) => container.compose_service)
+            .filter((service): service is string => Boolean(service)))].sort()}
+          onClose={() => setProjectLogsScope(null)}
+        />}
 
         {topology && topology.hosts.length > 0 && (
           <section className="engine-statuses" aria-label="Docker engine status" data-testid="engine-statuses">

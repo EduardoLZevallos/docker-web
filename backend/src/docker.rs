@@ -18,7 +18,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, OnceCell, broadcast};
 
 use crate::config::{Config, ConfigError, DockerEndpoint, parse_docker_endpoint};
-use crate::logs::{LogEntry, parse_log_chunk};
+use crate::logs::{LogEntry, parse_log_chunk_iter};
 
 /// Number of parsed log entries buffered between Docker and the HTTP body.
 const LOG_CHANNEL_CAPACITY: usize = 64;
@@ -440,6 +440,21 @@ pub struct DockerClient {
     engines: Vec<EngineClient>,
     last_successful_refresh: Arc<Mutex<HashMap<String, time::OffsetDateTime>>>,
     events: Arc<broadcast::Sender<TopologyEvent>>,
+}
+
+/// A container selected by exact Compose project and service labels.
+#[derive(Debug, Clone)]
+pub struct ProjectContainer {
+    /// Full 64-character Docker identifier used for log requests.
+    pub raw_id: String,
+    /// Identifier matching the topology representation.
+    pub topology_id: String,
+    /// Container name without Docker's leading slash.
+    pub name: String,
+    /// Compose service label.
+    pub service: String,
+    /// Docker lifecycle state.
+    pub state: String,
 }
 
 /// Sanitized Docker event used to invalidate a client topology snapshot.
@@ -1096,6 +1111,86 @@ impl DockerClient {
             .await)
     }
 
+    /// Select real containers from one configured Engine by exact Compose labels.
+    ///
+    /// Inventory is fetched once and filtered locally because socket proxies may
+    /// reject label-filter query parameters. Planned Compose services and
+    /// one-off containers are never returned.
+    pub async fn project_containers(
+        &self,
+        engine_id: &str,
+        project: &str,
+        services: Option<&[String]>,
+    ) -> Result<Vec<ProjectContainer>, DockerError> {
+        let engine = self
+            .engines
+            .iter()
+            .find(|engine| engine.id == engine_id)
+            .ok_or(DockerError::ContainerNotFound)?;
+        let client = engine.client().await?;
+        let summaries = Self::fetch_containers_with_client(engine, &client).await?;
+        let scope_ids = self.engines.len() > 1;
+        let requested: Option<HashSet<String>> =
+            services.map(|items| items.iter().cloned().collect());
+        let mut requested_present = HashSet::<String>::new();
+        let mut result = Vec::new();
+        for summary in summaries {
+            let labels = summary.labels.as_ref().cloned().unwrap_or_default();
+            if labels.get("com.docker.compose.project").map(String::as_str) != Some(project)
+                || labels
+                    .get("com.docker.compose.oneoff")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            {
+                continue;
+            }
+            let Some(service) = labels.get("com.docker.compose.service") else {
+                continue;
+            };
+            if requested
+                .as_ref()
+                .is_some_and(|items| !items.contains(service))
+            {
+                continue;
+            }
+            requested_present.insert(service.clone());
+            let Some(raw_id) = summary
+                .id
+                .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            else {
+                continue;
+            };
+            let name = summary
+                .names
+                .unwrap_or_default()
+                .first()
+                .cloned()
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_owned();
+            result.push(ProjectContainer {
+                topology_id: if scope_ids {
+                    format!("{engine_id}:{raw_id}")
+                } else {
+                    raw_id.clone()
+                },
+                raw_id,
+                name,
+                service: service.clone(),
+                state: summary
+                    .state
+                    .map(|state| state.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            });
+        }
+        if requested
+            .as_ref()
+            .is_some_and(|items| !items.is_subset(&requested_present))
+        {
+            return Ok(Vec::new());
+        }
+        Ok(result)
+    }
+
     fn logs_options(follow: bool, tail: &str) -> bollard::query_parameters::LogsOptions {
         LogsOptionsBuilder::new()
             .follow(follow)
@@ -1144,12 +1239,76 @@ impl DockerClient {
         follow: bool,
         tail: &str,
     ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_capacity(
+            engine_id,
+            container_id,
+            follow,
+            tail,
+            LOG_CHANNEL_CAPACITY,
+        )
+        .await
+    }
+
+    /// Read container logs through a small cancellation-aware buffer.
+    ///
+    /// Project history uses capacity two because each decoded line is bounded
+    /// to 64 KiB, keeping pending line payloads within 128 KiB per source.
+    pub async fn project_container_logs(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        tail: &str,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_capacity(engine_id, container_id, false, tail, 2)
+            .await
+    }
+
+    /// Start a project follower that owns its shared upstream permit until Docker exits.
+    pub async fn project_follow_container_logs(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_permit(engine_id, container_id, true, "0", 2, Some(permit))
+            .await
+    }
+
+    async fn container_logs_with_capacity(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        follow: bool,
+        tail: &str,
+        channel_capacity: usize,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_permit(
+            engine_id,
+            container_id,
+            follow,
+            tail,
+            channel_capacity,
+            None,
+        )
+        .await
+    }
+
+    async fn container_logs_with_permit(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        follow: bool,
+        tail: &str,
+        channel_capacity: usize,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
         let docker = self.logs_client(engine_id).await?;
         let container_id = container_id.to_owned();
         let options = Self::logs_options(follow, tail);
-        let (sender, receiver) = tokio::sync::mpsc::channel(LOG_CHANNEL_CAPACITY);
+        let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
 
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = docker.logs(&container_id, Some(options));
             loop {
                 tokio::select! {
@@ -1157,7 +1316,7 @@ impl DockerClient {
                     output = stream.next() => match output {
                         Some(Ok(output)) => {
                             let (stream_name, text) = log_output_parts(output);
-                            for entry in parse_log_chunk(&text, stream_name) {
+                            for entry in parse_log_chunk_iter(&text, stream_name) {
                                 if sender.send(Ok(entry)).await.is_err() {
                                     return;
                                 }
