@@ -6,6 +6,7 @@ import { analyzeSubnetOverlaps, formatCidr } from '../utils/subnetOverlap';
 import {
   classifyHostBinding,
   currentPublishedBindings,
+  exposureContainerId,
   formatPort,
   formatPortBinding,
   formatUnixSeconds,
@@ -431,9 +432,9 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
           <div className="details-grid-wide">
             <dt>Service exposure evidence</dt>
             <dd data-testid="details-container-exposures">
-              {(exposureRows ?? topology.exposures).filter((row) => row.container_id === container.id).length === 0 ? 'No exposure rows reported.' : (
+              {(exposureRows ?? topology.exposures).filter((row) => exposureContainerId(row) === container.id).length === 0 ? 'No exposure rows reported.' : (
                 <ul className="compact-list">
-                  {(exposureRows ?? topology.exposures).filter((row) => row.container_id === container.id).map((row) => (
+                  {(exposureRows ?? topology.exposures).filter((row) => exposureContainerId(row) === container.id).map((row) => (
                     <li key={row.id} data-testid={`details-exposure-${row.id}`}>
                       <strong>{row.classification}</strong> · {row.evidence} · {row.source} · {row.freshness}
                     </li>

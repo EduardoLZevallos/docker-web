@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import cytoscape from 'cytoscape';
-import type { NodeSelection, NodeKind, ThemeName, Topology } from '../types';
-import { composeServiceInstances } from '../utils/topology';
+import type { NodeSelection, NodeKind, ProxyRoute, ThemeName, Topology } from '../types';
+import { composeServiceInstances, ingressRouteKey } from '../utils/topology';
 import { installGraphBridge } from '../e2e/graphBridge';
 import { MAX_EDGE_WIDTH, MAX_NODE_BORDER_WIDTH, routeTopologyEdges } from './edgeRouting';
 import './GraphVisualization.css';
@@ -48,6 +48,7 @@ interface GraphVisualizationProps {
   emptyState: EmptyState;
   layoutKey: string;
   ingressPaths: boolean;
+  ingressRoutes: ProxyRoute[];
   onToggleIngress: (enabled: boolean) => void;
   activeIngressKey: string | null;
   onIngressSelect: (routeKey: string) => void;
@@ -341,7 +342,7 @@ function buildGraphElements(
   topology: Topology,
   groups: Map<string, ContainerGroup>,
   labels: Map<string, string>,
-  ingressPaths: boolean,
+  ingressRoutes: ProxyRoute[],
   applicationReferences: boolean,
   referencesStale: boolean,
 ): GraphElementDefinition[] {
@@ -456,23 +457,26 @@ function buildGraphElements(
     } });
   }
 
-  if (ingressPaths) {
-    for (const route of topology.proxy_routes) {
-      const source = topology.proxy_route_sources.find((item) => item.engine_id === route.engine_id && item.provider === route.provider && item.proxy_id === route.proxy_id);
-      const sourceEngine = topology.hosts.find((host) => host.id === route.engine_id);
-      if (!route.enabled || route.freshness !== 'fresh' || source?.state !== 'fresh' || sourceEngine?.online !== true || route.hostnames.length === 0) continue;
-      const routeKey = JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id]);
-      const proxyId = ingressProxyId(routeKey);
-      elements.push({ group: 'nodes', data: { id: proxyId, rawId: routeKey, routeKey, kind: 'proxy-hop', label: route.proxy_id, group: 'none', systemNetwork: false } });
-      const backend = route.backend;
-      const backendEngine = topology.hosts.find((host) => host.id === backend?.engine_id);
-      const backendContainer = backend && backendEngine?.online ? topology.containers.find((item) => item.id === backend.container_id && (item.host_id === backend.engine_id || (!item.host_id && topology.hosts.length === 1)) && item.state === 'running') : undefined;
-      for (const hostname of route.hostnames) {
-        const hostId = ingressHostId(hostname, routeKey);
-        elements.push({ group: 'nodes', data: { id: hostId, rawId: routeKey, routeKey, kind: 'ingress-host', label: hostname.toLowerCase(), group: 'none', systemNetwork: false } });
-        elements.push({ group: 'edges', data: { id: `ingress-edge:host:${hostId}`, source: hostId, target: proxyId, rawSource: hostname, rawTarget: route.proxy_id, routeKey, kind: 'ingress-host-proxy', label: '' } });
-      }
-      if (backend && backendContainer) elements.push({ group: 'edges', data: { id: `ingress-edge:backend:${routeKey}`, source: proxyId, target: containerGraphId(backend.container_id), rawSource: route.proxy_id, rawTarget: backend.container_id, routeKey, kind: 'ingress-proxy-backend', label: '' } });
+  const onlineEngines = new Set(topology.hosts.filter((host) => host.online).map((host) => host.id));
+  const runningContainers = new Map(topology.containers
+    .filter((container) => container.state === 'running')
+    .map((container) => [container.id, container]));
+  for (const route of ingressRoutes) {
+    const routeKey = ingressRouteKey(route);
+    const proxyId = ingressProxyId(routeKey);
+    elements.push({ group: 'nodes', data: { id: proxyId, rawId: routeKey, routeKey, kind: 'proxy-hop', label: route.proxy_id, group: 'none', systemNetwork: false } });
+    const hostnames = new Set(route.hostnames.map((hostname) => hostname.toLowerCase()));
+    for (const hostname of hostnames) {
+      const hostId = ingressHostId(hostname, routeKey);
+      elements.push({ group: 'nodes', data: { id: hostId, rawId: routeKey, routeKey, kind: 'ingress-host', label: hostname, group: 'none', systemNetwork: false } });
+      elements.push({ group: 'edges', data: { id: `ingress-edge:host:${hostId}`, source: hostId, target: proxyId, rawSource: hostname, rawTarget: route.proxy_id, routeKey, kind: 'ingress-host-proxy', label: '' } });
+    }
+
+    const backend = route.backend;
+    const container = backend && runningContainers.get(backend.container_id);
+    if (backend && container && onlineEngines.has(backend.engine_id) &&
+        (container.host_id === backend.engine_id || (!container.host_id && topology.hosts.length === 1))) {
+      elements.push({ group: 'edges', data: { id: `ingress-edge:backend:${routeKey}`, source: proxyId, target: containerGraphId(backend.container_id), rawSource: route.proxy_id, rawTarget: backend.container_id, routeKey, kind: 'ingress-proxy-backend', label: '' } });
     }
   }
 
@@ -484,11 +488,11 @@ function applyGraphElements(
   topology: Topology,
   groups: Map<string, ContainerGroup>,
   labels: Map<string, string>,
-  ingressPaths: boolean,
+  ingressRoutes: ProxyRoute[],
   applicationReferences: boolean,
   referencesStale: boolean,
 ): boolean {
-  const definitions = buildGraphElements(topology, groups, labels, ingressPaths, applicationReferences, referencesStale);
+  const definitions = buildGraphElements(topology, groups, labels, ingressRoutes, applicationReferences, referencesStale);
   const nextIds = new Set(definitions.map((definition) => definition.data.id));
   const stale = cy.elements().filter((element) => !nextIds.has(element.id()));
   let structuralChange = stale.length > 0;
@@ -523,14 +527,6 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
 
   return [
     {
-      selector: 'node[kind = "ingress-host"]',
-      style: { shape: 'round-rectangle', width: 150, height: 42, 'background-color': color('--network-fill'), 'border-color': color('--compose-edge'), color: color('--text'), 'border-width': 2 },
-    },
-    {
-      selector: 'node[kind = "proxy-hop"]',
-      style: { shape: 'round-rectangle', width: 130, height: 42, 'background-color': color('--container-fill'), 'border-color': color('--container-key'), color: color('--container-text'), 'border-style': 'dashed', 'border-width': 2 },
-    },
-    {
       selector: 'node',
       style: {
         label: 'data(label)',
@@ -549,6 +545,14 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
         'transition-property': 'border-color, border-width',
         'transition-duration': 150,
       },
+    },
+    {
+      selector: 'node[kind = "ingress-host"]',
+      style: { shape: 'round-rectangle', width: 150, height: 42, 'background-color': color('--network-fill'), 'border-color': color('--compose-edge'), color: color('--text'), 'border-width': 2 },
+    },
+    {
+      selector: 'node[kind = "proxy-hop"]',
+      style: { shape: 'round-rectangle', width: 130, height: 42, 'background-color': color('--container-fill'), 'border-color': color('--container-key'), color: color('--container-text'), 'border-style': 'dashed', 'border-width': 2 },
     },
     {
       selector: 'node[kind = "container"]',
@@ -625,8 +629,6 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
       selector: 'edge[kind = "ingress-proxy-backend"]',
       style: { 'line-style': 'dashed', 'line-color': color('--container-key'), 'target-arrow-shape': 'triangle', 'target-arrow-color': color('--container-key'), width: 2.5 },
     },
-    { selector: 'node.path-active', style: { 'border-width': 3, 'border-color': highlightColor } },
-    { selector: 'edge.path-active', style: { 'line-color': highlightColor, 'target-arrow-color': highlightColor, width: 4, opacity: 1 } },
     {
       selector: 'edge[kind = "namespace_share"]',
       style: {
@@ -710,6 +712,8 @@ function graphStyle(canvas: HTMLElement): cytoscape.StylesheetJson {
         opacity: 1,
       },
     },
+    { selector: 'node.path-active', style: { 'border-width': 3, 'border-color': highlightColor } },
+    { selector: 'edge.path-active', style: { 'line-color': highlightColor, 'target-arrow-color': highlightColor, width: 4, opacity: 1 } },
   ];
 }
 
@@ -910,6 +914,7 @@ function GraphVisualization({
   emptyState,
   layoutKey,
   ingressPaths,
+  ingressRoutes,
   onToggleIngress,
   activeIngressKey,
   onIngressSelect,
@@ -965,7 +970,6 @@ function GraphVisualization({
         layoutMembershipsRef.current,
         layoutGroupsRef.current,
       ));
-      routeTopologyEdges(cy);
       const topologyNodes = cy.nodes().filter((node) => node.data('kind') !== 'ingress-host' && node.data('kind') !== 'proxy-hop');
       const left = topologyNodes.empty() ? 0 : topologyNodes.boundingBox({ includeLabels: false }).x1 - 360;
       const ingressRoutes = [...new Set(cy.nodes('[kind = "proxy-hop"]').map((node) => String(node.data('rawId'))))];
@@ -1084,7 +1088,7 @@ function GraphVisualization({
     layoutGroupsRef.current = groups;
     let structuralChange = false;
     cy.batch(() => {
-      structuralChange = applyGraphElements(cy, topology, groups, labels, ingressPaths, showApplicationReferences, referencesStale);
+      structuralChange = applyGraphElements(cy, topology, groups, labels, ingressPaths ? ingressRoutes : [], showApplicationReferences, referencesStale);
     });
     bridgeReadyRef.current = true;
     if (cy.nodes().length === 0) {
@@ -1101,7 +1105,7 @@ function GraphVisualization({
       updateViewport(cy);
     }
     previousLayoutKeyRef.current = layoutKey;
-  }, [topology, layoutKey, selection, updateViewport, memberships, groups, labels, ingressPaths, showApplicationReferences, referencesStale]);
+  }, [topology, layoutKey, selection, updateViewport, memberships, groups, labels, ingressPaths, ingressRoutes, showApplicationReferences, referencesStale]);
 
   useEffect(() => {
     const cy = cyRef.current;
@@ -1113,7 +1117,7 @@ function GraphVisualization({
     if (!cy) return;
     cy.elements().removeClass('path-active');
     if (activeIngressKey) cy.elements().filter((element) => element.data('routeKey') === activeIngressKey).addClass('path-active');
-  }, [activeIngressKey, topology, ingressPaths]);
+  }, [activeIngressKey, topology, ingressPaths, ingressRoutes]);
 
   const handleFitGraph = () => {
     const cy = cyRef.current;

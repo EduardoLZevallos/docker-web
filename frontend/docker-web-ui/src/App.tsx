@@ -20,7 +20,7 @@ import type {
   ThemeName,
   Topology,
 } from './types';
-import { composeProjectKey, composeServiceInstances, filterTopology, formatTimestamp } from './utils/topology';
+import { composeProjectKey, composeServiceInstances, currentIngressRoutes, filterTopology, formatTimestamp, ingressRouteKey } from './utils/topology';
 import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
@@ -132,7 +132,7 @@ function App() {
   }, []);
 
   const showIngressPath = useCallback((route: ProxyRoute) => {
-    setActiveIngressRouteKey(JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id]));
+    setActiveIngressRouteKey(ingressRouteKey(route));
     setTopologyView('graph');
     setIngressPaths(true);
   }, []);
@@ -495,6 +495,11 @@ function App() {
     }) : null,
     [freshListenerTopology, hostId, query, networkId, projectKey, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
   );
+  const ingressRoutes = useMemo(
+    () => display && !topologyError ? currentIngressRoutes(display.topology) : [],
+    [display, topologyError],
+  );
+  const availableIngressKeys = useMemo(() => new Set(ingressRoutes.map(ingressRouteKey)), [ingressRoutes]);
   const visibleContainerIds = useMemo(
     () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
     [display],
@@ -782,8 +787,8 @@ function App() {
               containers={topology.containers}
               hostId={hostId}
               projectKey={projectKey}
-              networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
-              networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
+              networkId={networkId}
+              availableIngressKeys={availableIngressKeys}
               inventoryAvailable={routeInventoryAvailable}
               activeIngressKey={ingressPaths ? activeIngressRouteKey : null}
               onShowPath={showIngressPath}
@@ -923,6 +928,7 @@ function App() {
               emptyState={graphEmptyState}
               layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${exposureFilter}|${profileStateFilter}`}
               ingressPaths={ingressPaths && !topologyError}
+              ingressRoutes={ingressRoutes}
               onToggleIngress={setIngressPaths}
               activeIngressKey={activeIngressRouteKey}
               onIngressSelect={setActiveIngressRouteKey}

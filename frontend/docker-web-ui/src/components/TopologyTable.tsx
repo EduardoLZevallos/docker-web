@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { Container, EngineStatus, Exposure, HostListener, Network, NodeSelection, Topology } from "../types";
 import {
+  exposureContainerId,
   formatHostAddress,
   formatPort,
   getNetworkIpamConfigs,
@@ -444,7 +445,7 @@ function TopologyTable({
                     ))}
                 </td>
                 <td data-testid={`table-exposure-${container.id}`}>
-                  {[...new Set(exposures.filter((row) => row.container_id === container.id).map((row) => row.classification))].join(', ') || 'No exposure rows'}
+                  {[...new Set(exposures.filter((row) => exposureContainerId(row) === container.id).map((row) => row.classification))].join(', ') || 'No exposure rows'}
                 </td>
                 <td data-testid={`table-host-listeners-${container.id}`}>{container.network_mode === 'host' ? hostListeners.filter((listener) => listener.container_id === container.id).map((listener) => `${listener.provenance} · ${listener.address ?? 'bind unknown'}:${listener.port}/${listener.protocol} · ${listener.socket_state ?? listener.attribution}`).join('; ') || hostListenerSources.filter((source) => source.engine_id === container.host_id).map((source) => `${source.engine_id}: ${source.state}`).join('; ') || 'No listener rows' : 'Host networking not configured'}</td>
               </tr>
