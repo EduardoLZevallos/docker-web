@@ -25,11 +25,11 @@ async function openContainerLogs(
 }
 
 test.describe('live container logs', () => {
-  test('project_logs_history_merges_sources_and_supports_local_search', async ({ page, docker }) => {
+  test('project_logs_history_merges_sources_and_supports_local_search', async ({ page, docker, e2eEnvironment }) => {
     // GIVEN two real containers carrying the same Compose project and different services.
     const project = `project-logs-${Date.now()}`;
     await docker.createContainer('project-logs-api', { composeProject: project, composeService: 'api', command: ['sh', '-c', 'echo project-api-marker; sleep 3600'] });
-    await docker.createContainer('project-logs-db', { composeProject: project, composeService: 'db', command: ['sh', '-c', 'echo project-db-marker; sleep 3600'] });
+    const db = await docker.createContainer('project-logs-db', { composeProject: project, composeService: 'db', command: ['sh', '-c', 'echo project-db-marker; sleep 3600'] });
 
     // WHEN the Compose project is selected and its project history is opened.
     await openApp(page);
@@ -44,6 +44,16 @@ test.describe('live container logs', () => {
     await expect(viewer).toContainText('project-db-marker');
     await expect(viewer).not.toContainText('project-api-marker');
     await expect(viewer.getByText(/History · no live session/)).toBeVisible();
+
+    // WHEN a previously selected source disappears before refreshing history.
+    await viewer.getByLabel('Search').clear();
+    await viewer.getByLabel('Source', { exact: true }).selectOption(db.id);
+    innerDocker(e2eEnvironment, ['rm', '-f', db.id]);
+    await viewer.getByRole('button', { name: 'Refresh history' }).click();
+
+    // THEN the source filter falls back to all remaining sources.
+    await expect(viewer.getByLabel('Source', { exact: true })).toHaveValue('');
+    await expect(viewer).toContainText('project-api-marker');
   });
 
   test('project_logs_follow_keeps_scope_and_shows_live_source_session', async ({ page, docker }) => {
@@ -81,7 +91,7 @@ test.describe('live container logs', () => {
       const frames = [
         { type: 'start', engine_id: 'local', project, sources: [{ container_id: source.id, container_name: source.name, service: 'api' }] },
         { ...line, sequence: 0, timestamp: '2026-12-31T07:00:01Z', line: 'newer-line', late: false },
-        { ...line, sequence: 1, timestamp: '2026-12-31T07:00:00Z', line: 'delayed-line', late: true },
+        { ...line, sequence: 1, timestamp: '2026-12-31T07:00:00Z', line: 'delayed-line', late: true, truncated: true },
         { type: 'end', reason: 'all_sources_closed' },
       ];
       await route.fulfill({ contentType: 'application/x-ndjson', body: `${frames.map((frame) => JSON.stringify(frame)).join('\n')}\n` });
@@ -90,7 +100,9 @@ test.describe('live container logs', () => {
 
     // THEN the delayed line is labeled and searchable within its own follow session.
     const thirdFollow = viewer.getByRole('region', { name: 'Live follow session 3' });
-    await expect(thirdFollow.getByRole('listitem').filter({ hasText: 'delayed-line' }).getByText('late', { exact: true })).toBeVisible();
+    const delayed = thirdFollow.getByRole('listitem').filter({ hasText: 'delayed-line' });
+    await expect(delayed.getByText('late', { exact: true })).toBeVisible();
+    await expect(delayed.getByText('truncated', { exact: true })).toBeVisible();
     await viewer.getByLabel('Search').fill('DELAYED-LINE');
     await expect(thirdFollow).toContainText('delayed-line');
     await expect(thirdFollow).not.toContainText('newer-line');
