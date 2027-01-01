@@ -20,7 +20,7 @@ import type {
   ThemeName,
   Topology,
 } from './types';
-import { composeProjectKey, composeServiceInstances, filterTopology, formatTimestamp } from './utils/topology';
+import { composeProjectKey, composeServiceInstances, currentIngressRoutes, filterTopology, formatTimestamp, ingressRouteKey } from './utils/topology';
 import './App.css';
 
 const THEME_STORAGE_KEY = 'docker-web-theme';
@@ -83,6 +83,8 @@ function App() {
   const [hostId, setHostId] = useState('');
   const [projectKey, setProjectKey] = useState('');
   const [selection, setSelection] = useState<NodeSelection | null>(null);
+  const [activeIngressRouteKey, setActiveIngressRouteKey] = useState<string | null>(null);
+  const [ingressPaths, setIngressPaths] = useState(false);
   const [selectionNotice, setSelectionNotice] = useState('');
   const [topologyView, setTopologyView] = useState<'graph' | 'table'>('graph');
   const [isRefreshing, setIsRefreshing] = useState(true);
@@ -129,11 +131,20 @@ function App() {
     setSelection({ kind: 'container', id: alert.resource_id, hostId: alert.engine_id });
   }, []);
 
+  const showIngressPath = useCallback((route: ProxyRoute) => {
+    setActiveIngressRouteKey(ingressRouteKey(route));
+    setTopologyView('graph');
+    setIngressPaths(true);
+  }, []);
+
   const showRouteBackend = useCallback((route: ProxyRoute) => {
-    if (!route.container_id) return;
-    const container = topology?.containers.find((item) => item.id === route.container_id);
+    const legacyFallback = route.backend === undefined && route.resolution === 'resolved' && route.freshness === 'fresh';
+    const backendId = route.backend?.container_id ?? (legacyFallback ? route.container_id : null);
+    const backendEngine = route.backend?.engine_id ?? route.engine_id;
+    if (!backendId) return;
+    const container = topology?.containers.find((item) => item.id === backendId);
     setQuery('');
-    setHostId(route.engine_id);
+    setHostId(backendEngine);
     setNetworkId('');
     setProjectKey(container?.compose_project
       ? composeProjectKey(container.host_id ?? null, container.compose_project)
@@ -141,7 +152,7 @@ function App() {
     setPublishedOnly(false);
     setExposureFilter('all');
     setProfileStateFilter('all');
-    setSelection({ kind: 'container', id: route.container_id, hostId: route.engine_id });
+    setSelection({ kind: 'container', id: backendId, hostId: backendEngine });
     setSelectionNotice(`Showing ${container?.name ?? route.container_name ?? 'container'} from the reverse proxy route.`);
   }, [topology]);
 
@@ -160,6 +171,8 @@ function App() {
     setConfig(null);
     setTopology(null);
     setSelection(null);
+    setActiveIngressRouteKey(null);
+    setIngressPaths(false);
     setSelectionNotice('');
     setLastSuccess(null);
     setAlertsSnapshot(null);
@@ -482,6 +495,11 @@ function App() {
     }) : null,
     [freshListenerTopology, hostId, query, networkId, projectKey, publishedOnly, exposureFilter, profileStateFilter, pinnedNetworkId],
   );
+  const ingressRoutes = useMemo(
+    () => display && !topologyError ? currentIngressRoutes(display.topology) : [],
+    [display, topologyError],
+  );
+  const availableIngressKeys = useMemo(() => new Set(ingressRoutes.map(ingressRouteKey)), [ingressRoutes]);
   const visibleContainerIds = useMemo(
     () => new Set(display?.topology.containers.map((container) => container.id) ?? []),
     [display],
@@ -729,9 +747,8 @@ function App() {
   const topologySummary = filtersActive
     ? `${visibleContainers} of ${containerTotal} · ${visibleNetworks} of ${networkTotal}${volumeTotal}${plannedSummary}`
     : `${containerTotal} · ${networkTotal}${volumeTotal}${plannedSummary}`;
-  const routeEngineId = topology?.proxy_route_sources[0]?.engine_id;
   const routeInventoryAvailable = Boolean(
-    !topologyError && routeEngineId && topology?.hosts.some((host) => host.id === routeEngineId && host.online),
+    !topologyError && topology?.proxy_route_sources.some((source) => topology.hosts.some((host) => host.id === source.engine_id && host.online)),
   );
 
   return (
@@ -770,9 +787,11 @@ function App() {
               containers={topology.containers}
               hostId={hostId}
               projectKey={projectKey}
-              networkName={topology.networks.find((network) => network.id === networkId)?.name ?? ''}
-              networkHostId={topology.networks.find((network) => network.id === networkId)?.host_id ?? null}
+              networkId={networkId}
+              availableIngressKeys={availableIngressKeys}
               inventoryAvailable={routeInventoryAvailable}
+              activeIngressKey={ingressPaths ? activeIngressRouteKey : null}
+              onShowPath={showIngressPath}
               onSelect={showRouteBackend}
             />
           )}
@@ -908,6 +927,11 @@ function App() {
               onSelect={handleSelect}
               emptyState={graphEmptyState}
               layoutKey={`${hostId}|${projectKey}|${query.trim().toLowerCase()}|${networkId}|${publishedOnly}|${exposureFilter}|${profileStateFilter}`}
+              ingressPaths={ingressPaths && !topologyError}
+              ingressRoutes={ingressRoutes}
+              onToggleIngress={setIngressPaths}
+              activeIngressKey={activeIngressRouteKey}
+              onIngressSelect={setActiveIngressRouteKey}
             /> : <TopologyTable
               containers={display?.topology.containers ?? []}
               exposures={display?.topology.exposures ?? []}

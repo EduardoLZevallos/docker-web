@@ -485,6 +485,7 @@ struct IngressEvidence {
     diagnostic: Option<String>,
     route_freshness: String,
     source: String,
+    backend: Option<crate::proxy_routes::ProxyRouteBackend>,
 }
 
 #[derive(Serialize)]
@@ -583,19 +584,37 @@ fn exposure_rows(
         let engine_online = hosts_by_id
             .get(route.engine_id.as_str())
             .is_some_and(|host| host.online);
-        let resolved_container = route.container_id.as_ref().and_then(|id| {
-            containers.iter().find(|container| {
-                &container.id == id
-                    && container_engine_id(container, default_engine_id) == route.engine_id
-            })
+        let resolved_container = route
+            .backend
+            .as_ref()
+            .map(|backend| &backend.container_id)
+            .or(route.container_id.as_ref())
+            .and_then(|id| {
+                containers.iter().find(|container| {
+                    &container.id == id
+                        && container_engine_id(container, default_engine_id)
+                            == route
+                                .backend
+                                .as_ref()
+                                .map_or(route.engine_id.as_str(), |backend| {
+                                    backend.engine_id.as_str()
+                                })
+                })
+            });
+        let backend_online = route.backend.as_ref().map_or(engine_online, |backend| {
+            hosts_by_id
+                .get(backend.engine_id.as_str())
+                .is_some_and(|host| host.online)
         });
         let current_container = resolved_container.is_some_and(|container| {
-            engine_online && matches!(container.state.as_deref(), Some("running" | "paused"))
+            backend_online && container.state.as_deref() == Some("running")
         });
         let usable = engine_online
+            && backend_online
             && route.enabled
             && route.freshness == "fresh"
             && route.resolution == "resolved"
+            && route.backend.is_some()
             && current_container;
         let classification = if usable {
             match route.visibility.as_deref() {
@@ -653,6 +672,7 @@ fn exposure_rows(
                 diagnostic: route.diagnostic.clone(),
                 route_freshness: route.freshness.clone(),
                 source: route.source.clone(),
+                backend: route.backend.clone(),
             }),
         });
     }
@@ -1204,7 +1224,7 @@ pub async fn get_network_topology(
                     }
                 }
             };
-            let (proxy_routes, proxy_route_sources) = match proxy_routes_loaded {
+            let (mut proxy_routes, proxy_route_sources) = match proxy_routes_loaded {
                 Ok(result) => result,
                 Err(error) => {
                     log::warn!("Reverse-proxy sources unavailable: {error}");
@@ -1213,6 +1233,7 @@ pub async fn get_network_topology(
                         vec![crate::proxy_routes::ProxyRouteSourceStatus {
                             engine_id: docker_client.default_engine_id().to_owned(),
                             provider: "configured".into(),
+                            proxy_id: None,
                             source: "Reverse-proxy configuration".into(),
                             state: "unavailable".into(),
                             observed_at: None,
@@ -1224,6 +1245,38 @@ pub async fn get_network_topology(
                     )
                 }
             };
+            let published_bindings =
+                crate::published_bindings::PublishedBindingIndex::new(&hosts, &inventory);
+            for route in &mut proxy_routes {
+                if !route.published_lookup_allowed
+                    || !route.enabled
+                    || route.freshness != "fresh"
+                    || route.resolution != "external"
+                {
+                    continue;
+                }
+                match published_bindings.lookup(&route.upstream.host, route.upstream.port) {
+                    crate::published_bindings::Lookup::Resolved(backend) => {
+                        route.resolution = "resolved".into();
+                        route.backend = Some(backend);
+                    }
+                    crate::published_bindings::Lookup::Ambiguous => {
+                        route.resolution = "ambiguous".into();
+                        route.diagnostic = Some("Published backend binding is ambiguous.".into());
+                    }
+                    crate::published_bindings::Lookup::Unavailable => {
+                        route.resolution = "unresolved".into();
+                        route.diagnostic =
+                            Some("Published backend Engine or container is unavailable.".into());
+                    }
+                    crate::published_bindings::Lookup::NotFound => {
+                        route.diagnostic = Some(
+                            "No unique configured TCP published binding matches this upstream."
+                                .into(),
+                        );
+                    }
+                }
+            }
             let exposures = exposure_rows(
                 inventory.as_ref(),
                 &proxy_routes,
