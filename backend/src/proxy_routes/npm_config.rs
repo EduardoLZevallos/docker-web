@@ -379,24 +379,41 @@ fn parse(name: &str, input: &str) -> Option<Record> {
                 _ => return None,
             },
             Node::Block(head, children) if head.first().is_some_and(|word| word == "location") => {
-                if head.len() != 2 || head[1].starts_with('~') {
+                if head.len() != 2 || !head[1].starts_with('/') {
                     return None;
                 }
-                if head[1] == "/" {
-                    root_count += 1;
-                    let markers = children.iter().filter(|node| matches!(node, Node::Directive(args) if args.as_slice() == ["include", "conf.d/include/proxy.conf"])).count();
-                    if markers != 1 { return None; }
-                    for child in children {
-                        if let Node::Directive(args) = child {
-                            match args.first().map(String::as_str) {
-                                Some("include") if args.as_slice() == ["include", "conf.d/include/proxy.conf"] => {},
-                                Some("proxy_pass" | "return" | "rewrite" | "try_files" | "if" | "set") | Some("include") => return None,
-                                Some("proxy_set_header" | "proxy_http_version" | "add_header" | "auth_basic" | "auth_basic_user_file" | "deny" | "allow" | "satisfy") => {},
-                                _ => return None,
-                            }
-                        } else { return None; }
+                let is_root = head[1] == "/";
+                let mut markers = 0;
+                for child in children {
+                    let Node::Directive(args) = child else {
+                        return None;
+                    };
+                    match args.first().map(String::as_str) {
+                        Some("include")
+                            if is_root
+                                && args.as_slice() == ["include", "conf.d/include/proxy.conf"] =>
+                        {
+                            markers += 1;
+                        }
+                        Some(
+                            "proxy_set_header"
+                            | "proxy_http_version"
+                            | "add_header"
+                            | "auth_basic"
+                            | "auth_basic_user_file"
+                            | "deny"
+                            | "allow"
+                            | "satisfy",
+                        ) => {}
+                        _ => return None,
                     }
-                } else if children.iter().any(|node| matches!(node, Node::Directive(args) if args.first().is_some_and(|v| matches!(v.as_str(), "proxy_pass" | "return" | "rewrite" | "try_files" | "if")))) { return None; }
+                }
+                if is_root {
+                    if markers != 1 {
+                        return None;
+                    }
+                    root_count += 1;
+                }
             }
             Node::Block(_, _) => return None,
         }
@@ -525,6 +542,8 @@ server {{
         for suffix in [
             "return 301 https://example.test;",
             "location ~ ^/x { include conf.d/include/proxy.conf; }",
+            "location /api { include /data/nginx/custom/http_top.conf; }",
+            "location /api { location /api/internal { return 302 https://example.test; } }",
             "include /tmp/unknown.conf;",
             "set $server $dynamic;",
             "set $server second.example.test;",

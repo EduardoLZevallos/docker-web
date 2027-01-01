@@ -8,6 +8,10 @@ const topology = {
     source: 'Nginx Proxy Manager config directory (npm-main)', state: 'fresh',
     observed_at: observedAt, files_seen: 3, files_skipped: 2,
     diagnostic: 'Some rendered proxy files were skipped because their routing is unsupported.',
+  }, {
+    engine_id: 'local', provider: 'nginx_proxy_manager', proxy_id: 'npm-legacy',
+    source: 'Nginx Proxy Manager export (npm-legacy)', state: 'stale',
+    observed_at: observedAt,
   }],
   timestamp: observedAt,
 };
@@ -29,11 +33,15 @@ test('npm_directory_source_coverage_and_scan_time_are_visible', async ({ page })
 
   // WHEN the route source panel renders the source status
   await page.goto('/');
-  const source = page.getByRole('list', { name: 'Route sources' });
-  await expect(source).toContainText('Nginx Proxy Manager config directory (npm-main)');
+  const sources = page.getByRole('list', { name: 'Route sources' });
+  const scan = sources.getByRole('listitem').filter({ hasText: 'Nginx Proxy Manager config directory (npm-main)' });
+  const legacy = sources.getByRole('listitem').filter({ hasText: 'Nginx Proxy Manager export (npm-legacy)' });
 
-  // THEN the scan time and explicit skipped coverage are visible to the operator
-  await expect(source).toContainText('3 candidate files, 2 skipped');
-  await expect(source).toContainText('Some rendered proxy files were skipped because their routing is unsupported.');
-  await expect(source.locator('time')).toHaveAttribute('datetime', observedAt);
+  // THEN both timestamps retain their meaning and the scan shows skipped coverage
+  await expect(scan).toContainText('Scanned');
+  await expect(scan).toContainText('3 candidate files, 2 skipped');
+  await expect(scan).toContainText('Some rendered proxy files were skipped because their routing is unsupported.');
+  await expect(scan.locator('time')).toHaveAttribute('datetime', observedAt);
+  await expect(legacy).toContainText('Exported');
+  await expect(legacy.locator('time')).toHaveAttribute('datetime', observedAt);
 });
