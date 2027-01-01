@@ -1,5 +1,6 @@
 pub mod alerts;
 pub mod api;
+pub(crate) mod application_references;
 pub mod auth;
 pub mod compose;
 pub mod config;

@@ -261,6 +261,13 @@ export const topologySchema = v.object({
     host_id: optionalNullableString, project: v.string(), source: v.string(),
     source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())),
   })), []),
+  application_references: v.optional(v.array(v.object({
+    source_engine_id: v.string(), source_container_id: v.string(), reference_id: v.string(),
+    provenance: v.picklist(['label', 'environment', 'mounted_json']), host: v.string(), port: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(65535)),
+    resolution: v.picklist(['resolved', 'unresolved', 'ambiguous']), reason: v.nullable(v.string()), match_kind: v.nullable(v.string()),
+    target_engine_id: v.nullable(v.string()), target_container_id: v.nullable(v.string()), network_id: v.nullable(v.string()),
+  })), []),
+  application_reference_diagnostics: v.optional(v.array(v.object({ source_engine_id: v.string(), source_container_id: v.nullable(v.string()), reference_id: v.nullable(v.string()), code: v.picklist(['invalid_reference', 'source_unavailable', 'invalid_source_value', 'reference_limit']) })), []),
   networks: v.array(networkSchema),
   volumes: v.optional(v.array(volumeSchema), []),
   volume_inventory_degraded: v.optional(v.boolean(), false),

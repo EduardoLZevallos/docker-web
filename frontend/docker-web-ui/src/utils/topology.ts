@@ -288,6 +288,7 @@ export function filterTopology(
           planned_services: topology.planned_services.filter((service) => (service.host_id ?? 'local') === hostId),
           compose_diagnostics: topology.compose_diagnostics.filter((item) => !item.host_id || item.host_id === hostId),
           compose_dependencies: topology.compose_dependencies.filter((item) => (item.host_id ?? 'local') === hostId),
+          application_references: topology.application_references.filter((item) => item.source_engine_id === hostId),
         };
       })()
     : topology;
@@ -505,6 +506,7 @@ export function filterTopology(
       networks,
       volumes,
       edges,
+      application_references: scopedTopology.application_references.filter((reference) => matchedContainerIds.has(reference.source_container_id)),
       planned_services: plannedServices,
       exposures: [
         ...scopedExposures.filter((row) => {

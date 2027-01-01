@@ -38,6 +38,7 @@ fn tls_config(endpoint: String, cert_dir: &Path, missing_client_credentials: boo
                 }),
             }),
         }],
+        application_reference_sources: Vec::new(),
         docker_timeout_seconds: 10,
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),

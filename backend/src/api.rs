@@ -1279,6 +1279,26 @@ pub async fn get_network_topology(
                     }
                 }
             }
+            let (mut application_references, mut application_reference_diagnostics) =
+                crate::application_references::collect(
+                    &inventory,
+                    &networks,
+                    &hosts,
+                    &published_bindings,
+                );
+            crate::application_references::collect_inferred(
+                config.as_ref(),
+                crate::application_references::InferenceContext {
+                    docker: docker_client.as_ref(),
+                    containers: &inventory,
+                    networks: &networks,
+                    engines: &hosts,
+                    published: &published_bindings,
+                },
+                &mut application_references,
+                &mut application_reference_diagnostics,
+            )
+            .await;
             let exposures = exposure_rows(
                 inventory.as_ref(),
                 &proxy_routes,
@@ -1307,6 +1327,8 @@ pub async fn get_network_topology(
                 "planned_services": planned_services,
                 "compose_diagnostics": compose_diagnostics,
                 "compose_dependencies": compose_dependencies,
+                "application_references": application_references,
+                "application_reference_diagnostics": application_reference_diagnostics,
                 "proxy_routes": proxy_routes,
                 "proxy_route_sources": proxy_route_sources,
                 "proxy_route_visibility": config.proxy_route_visibility,
@@ -1545,6 +1567,9 @@ mod tests {
             compose_project: None,
             compose_service: None,
             proxy_labels: HashMap::new(),
+            application_references: Vec::new(),
+            application_reference_errors: Vec::new(),
+            application_reference_limit: false,
             compose_oneoff: false,
             status: "Up 1 minute".to_string(),
             state: state.map(str::to_string),

@@ -103,6 +103,34 @@ pub async fn create_container(
         exposed_ports,
         healthcheck,
         fixture_labels(h, category),
+        None,
+    )
+    .await
+}
+
+/// Create a running container on a fixture network with one additional label.
+pub async fn create_labeled_network_container(
+    h: &E2eHarness,
+    name: &str,
+    network: &str,
+    key: &str,
+    value: &str,
+    category: &str,
+) -> FixtureContainer {
+    let mut labels = fixture_labels(h, category);
+    labels.insert(key.to_owned(), value.to_owned());
+    create_container_with_labels(
+        h,
+        name,
+        &["sh", "-c", "sleep 3600"],
+        HostConfig {
+            network_mode: Some(network.to_owned()),
+            ..Default::default()
+        },
+        None,
+        None,
+        labels,
+        None,
     )
     .await
 }
@@ -118,6 +146,34 @@ pub async fn create_compose_container(
 ) -> FixtureContainer {
     create_compose_container_on_engine(h, &h.docker, name, network, project, service, category)
         .await
+}
+
+pub async fn create_compose_environment_container(
+    h: &E2eHarness,
+    name: &str,
+    network: &str,
+    project: &str,
+    service: &str,
+    environment: Vec<String>,
+    category: &str,
+) -> FixtureContainer {
+    let mut labels = fixture_labels(h, category);
+    labels.insert("com.docker.compose.project".into(), project.into());
+    labels.insert("com.docker.compose.service".into(), service.into());
+    create_container_with_labels(
+        h,
+        name,
+        &["sh", "-c", "sleep 3600"],
+        HostConfig {
+            network_mode: Some(network.into()),
+            ..Default::default()
+        },
+        None,
+        None,
+        labels,
+        Some(environment),
+    )
+    .await
 }
 
 pub async fn create_compose_container_on_engine(
@@ -143,6 +199,7 @@ pub async fn create_compose_container_on_engine(
         None,
         None,
         labels,
+        None,
     )
     .await
 }
@@ -171,10 +228,12 @@ pub async fn create_compose_oneoff_container(
         None,
         None,
         labels,
+        None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_container_with_labels(
     h: &E2eHarness,
     name: &str,
@@ -183,6 +242,7 @@ async fn create_container_with_labels(
     exposed_ports: Option<Vec<&str>>,
     healthcheck: Option<HealthConfig>,
     labels: HashMap<String, String>,
+    env: Option<Vec<String>>,
 ) -> FixtureContainer {
     create_container_with_labels_on_engine(
         &h.docker,
@@ -192,10 +252,12 @@ async fn create_container_with_labels(
         exposed_ports,
         healthcheck,
         labels,
+        env,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_container_with_labels_on_engine(
     docker: &Docker,
     name: &str,
@@ -204,6 +266,7 @@ async fn create_container_with_labels_on_engine(
     exposed_ports: Option<Vec<&str>>,
     healthcheck: Option<HealthConfig>,
     labels: HashMap<String, String>,
+    env: Option<Vec<String>>,
 ) -> FixtureContainer {
     let exposed_ports = exposed_ports.map(|ports| {
         ports
@@ -222,6 +285,7 @@ async fn create_container_with_labels_on_engine(
                 cmd: Some(command.iter().map(|arg| (*arg).to_owned()).collect()),
                 exposed_ports,
                 labels: Some(labels),
+                env,
                 healthcheck,
                 host_config: Some(host_config),
                 ..Default::default()
