@@ -25,7 +25,7 @@ async function openContainerLogs(
 }
 
 test.describe('live container logs', () => {
-  test('project_logs_history_merges_sources_and_supports_local_search', async ({ page, docker, e2eEnvironment }) => {
+  test('project_logs_history_merges_sources_and_supports_local_search', async ({ page, docker }) => {
     // GIVEN two real containers carrying the same Compose project and different services.
     const project = `project-logs-${Date.now()}`;
     await docker.createContainer('project-logs-api', { composeProject: project, composeService: 'api', command: ['sh', '-c', 'echo project-api-marker; sleep 3600'] });
@@ -47,12 +47,14 @@ test.describe('live container logs', () => {
 
     // WHEN a previously selected source disappears before refreshing history.
     await viewer.getByLabel('Search').clear();
-    await viewer.getByLabel('Source', { exact: true }).selectOption(db.id);
-    innerDocker(e2eEnvironment, ['rm', '-f', db.id]);
+    const source = viewer.getByRole('combobox', { name: 'Source', exact: true });
+    await source.selectOption(db.id);
+    await expect(source).toHaveValue(db.id);
+    docker.removeContainer(db);
     await viewer.getByRole('button', { name: 'Refresh history' }).click();
 
     // THEN the source filter falls back to all remaining sources.
-    await expect(viewer.getByLabel('Source', { exact: true })).toHaveValue('');
+    await expect(source).toHaveValue('');
     await expect(viewer).toContainText('project-api-marker');
   });
 
