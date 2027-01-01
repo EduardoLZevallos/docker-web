@@ -1,5 +1,6 @@
 pub mod alerts;
 pub mod api;
+pub(crate) mod application_references;
 pub mod auth;
 pub mod compose;
 pub mod config;
@@ -8,3 +9,4 @@ pub mod host_listeners;
 pub(crate) mod ip_network;
 pub mod logs;
 pub mod proxy_routes;
+pub(crate) mod published_bindings;

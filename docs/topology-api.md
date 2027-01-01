@@ -11,6 +11,7 @@ The application exposes these read-only endpoints.
 - `GET /api/containers`
 - `GET /api/containers/{id}/logs`
 - `GET /api/containers/{id}/logs/stream`
+- `GET /api/project-logs`
 - `GET /api/networks`
 - `GET /api/topology`
 - `GET /api/topology/events` (authenticated when password protection is enabled)
@@ -122,6 +123,64 @@ Log reads share the inventory rate limiter. The log locations disable proxy
 buffering and allow a 35-minute read timeout for follow streams.
 
 ## Container logs
+
+## Compose project log history
+
+`GET /api/project-logs?engine_id=nas&project=media&services=api,db&limit=200`
+returns finite recent tails for real containers on exactly one configured
+Engine. `engine_id` and `project` are required ASCII identifiers (1–128 bytes,
+alphanumeric first, then alphanumeric, hyphen, or underscore). `services` is
+optional and accepts 1–16 distinct service identifiers; periods are also
+allowed after the first character. `limit` defaults to 200 and accepts
+`1..=1000`. Unknown or repeated parameters and query strings over 4 KiB are
+rejected. The UI constructs the query with `URLSearchParams`.
+
+Docker membership is selected once using exact Compose project and service
+labels from the selected Engine. Stopped containers are included; one-off
+containers, unlabeled services, and planned entries are excluded. The endpoint
+does not fall back to another Engine with the same project name. History merges
+recent per-source tails by RFC3339 instant, scoped container ID, and local
+sequence. Undated lines remain separate and are selected round-robin by source,
+then shown in each source's local order. This is a merge of per-container
+recent tails, not a global Docker event timeline.
+
+History admits two requests process-wide and reads at most two sources at once.
+Inventory is bounded to three seconds, each source to three seconds, and the
+whole request to eight seconds. Per-source decoded data is capped at 512 KiB;
+the response is capped using serialized JSON bytes at 2 MiB. At most `limit`
+entries are returned, with up to 100 undated lines subject to the same total
+entry and response limits. `sources` reports `ok`, `truncated`, `unavailable`,
+`unsupported`, `timeout`, or `rate_limited`; `complete` is true only when every
+selected source reached its tail or EOF without a source limitation or error.
+An empty successful tail remains a successful response.
+
+The project viewer supports service and stdout/stderr filters, case-insensitive
+literal search over the loaded history, and manual history refresh. Browser
+display is bounded to 1,000 lines and 2 MiB of text.
+
+## Compose project log follow
+
+`GET /api/project-logs/stream?engine_id=nas&project=media&services=api,db`
+opens an NDJSON follow for the selected Engine and exact project membership.
+It accepts the same identifier and service rules as project history; `limit` is
+not accepted. The membership snapshot includes only running, paused, and
+restarting real containers. A selection over four eligible sources returns
+`422 project_source_limit`; a valid project with no eligible source returns
+`422 no_follow_sources`.
+
+Each response starts with a `start` event containing the selected Engine,
+project, and eligible source IDs/names/services. Each source then reports
+`following`, `closed`, `unavailable`, `unsupported`, `timeout`, or
+`rate_limited` independently. A `line` carries its source ID, per-source
+sequence, parsed timestamp, stream, text, truncation flag, and `late` flag.
+Heartbeats arrive every 15 seconds; sessions end after 30 minutes. Up to two
+project follow requests are active process-wide, and the existing shared
+four-follower Docker budget applies atomically across project and
+single-container followers. At most two probe/start attempts are staged at a
+time. The browser keeps history and each follow session visibly separate,
+limits its in-memory display to 1,000 rows and 2 MiB of text, and offers an
+explicit restart because Docker logging may leave a gap across transitions or
+reconnects.
 
 `GET /api/containers/{id}/logs` returns a finite snapshot of recent log output.
 `{id}` must be a full 64-character lowercase hexadecimal Docker container ID.
@@ -613,6 +672,42 @@ environment overrides.
 {"schema_version":1,"generated_at":"2026-12-11T12:00:00Z","proxy_hosts":[{"id":12,"enabled":true,"domain_names":["app.example.test"],"forward_scheme":"http","forward_host":"172.20.0.4","forward_port":8080}]}
 ```
 
+Alternatively, NPM can be read directly from a directory of rendered proxy-host
+files. Configure exactly one of `path` or `config_dir`; directory sources require
+explicit `proxy_id` and `network`:
+
+```yaml
+proxy_route_sources:
+  - provider: nginx_proxy_manager
+    proxy_id: npm-main
+    network: frontend
+    config_dir: /run/docker-web/npm-proxy-host
+```
+
+Mount NPM's rendered `proxy_host` directory read-only. For example, add this to
+a Compose override and point `config_dir` at the target:
+
+```yaml
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./npm-proxy-host
+        target: /run/docker-web/npm-proxy-host
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Directory discovery considers only canonical positive decimal `<id>.conf` files
+and supports literal HTTP(S) upstreams using NPM's stock default `/` location.
+Custom routing, variables, redirects, regex locations, and non-stock proxy rules
+are skipped. Each scan is bounded to 4,000 directory entries, 2,000 candidates,
+256 KiB per file, and 4 MiB total. Source status includes `files_seen` and
+`files_skipped`, and `observed_at` is the completed scan time. A partial or
+racing scan is unavailable; unsupported candidates produce incomplete coverage
+when supported routes remain.
+
 Rows may also include a simple path, which is not returned. Credentials,
 queries, fragments, non-root URL paths, unknown schema fields, unsupported
 versions, and oversized exports are rejected. Exports older than 15 minutes are
@@ -624,7 +719,16 @@ topology. File loading uses a bounded descriptor read and request budget.
 Each `proxy_routes` row contains provider and proxy identity, route ID,
 hostnames, a sanitized upstream scheme/host/port, source and freshness,
 enabled state, and resolution (`resolved`, `external`, `unresolved`, or
-`ambiguous`). Matching requires an explicit Docker network, an exact Docker
+`ambiguous`). `engine_id` remains the source Engine. `backend` is nullable and
+contains the target Engine and topology container ID, plus either a full
+network ID for `docker_network_address` evidence or published binding details
+for `published_host_binding`. Existing same-Engine container fields remain
+populated for attachment matches; cross-Engine published matches leave those
+legacy source-Engine fields null. `proxy_route_sources` includes `proxy_id`
+for provider source status. Matching source freshness uses Engine, provider,
+and proxy ID together.
+
+Matching requires an explicit Docker network, an exact Docker
 interface IP, a running container and a matching TCP container port. Hostnames,
 container names, and similar values are never matching evidence. Shared
 addresses, duplicate route IDs, and multiple matching containers remain
@@ -633,8 +737,15 @@ hostname could be a Docker network alias. A numeric address inside a known
 Docker subnet without a unique running/port match is unresolved; an address
 outside the configured network's known subnets is external. Unsupported Traefik
 expressions receive a fixed diagnostic and are not interpreted. Routes are
-details only; they do not add Docker graph edges or change published-port data.
-The UI follows project and network filters through the resolved container.
+details only unless the Graph's opt-in Ingress paths toggle is enabled. That
+overlay shows configured hostname-to-proxy-to-backend paths and does not imply
+traffic or reachability. External numeric upstreams can match a unique
+configured Engine LAN address and published TCP binding. Exact normalized host
+bindings and same-family wildcard bindings are accepted; duplicate Engine
+addresses, multiple owners, and conflicting private ports stay ambiguous.
+Published-port rows remain independent of ingress route classification. The UI
+follows host, project, and network filters through backend identity; network
+filters retain only same-Engine Docker attachment matches.
 HTTP and TCP routes that reuse the same proxy and route ID are treated as
 ambiguous, so visibility intent cannot accidentally attach to either one.
 
@@ -799,3 +910,77 @@ window expires, even when topology polling is configured less frequently.
 Project and network filters follow known container attribution; detached rows
 are omitted while a project, network, search, or published-only filter is
 active.
+
+## Application references
+
+Containers may declare application dependencies with one label per reference.
+The suffix is a 1–64 character reference ID. Values are JSON objects with a
+literal IP or ASCII DNS `host`, TCP `port`, and optional `network` and
+`target_container`. Unknown or duplicate JSON fields, URLs, credentials, and
+invalid hosts are rejected. Labels are parsed into validated declarations;
+raw label values are not included in topology responses.
+
+```yaml
+labels:
+  docker-web.reference.database: '{"host":"db","port":5432,"network":"shop_default","target_container":"shop-db-1"}'
+  docker-web.reference.metrics: '{"host":"172.30.0.6","port":9090,"network":"shop_default"}'
+```
+
+The response adds `application_references` and
+`application_reference_diagnostics`. References are separate from physical
+`edges` and `compose_dependencies`. A network-scoped DNS reference resolves
+only when the explicit target name is unique on the same Engine and both
+running containers have current attachments to the same user-defined bridge.
+A network-scoped IP resolves only to a unique current attachment on that
+network. A literal IP without a network uses the conservative published TCP
+binding lookup. Unresolved records keep a fixed reason and no target identity.
+Invalid labels produce fixed diagnostics without echoing label contents.
+
+The graph's **Application references** layer is off by default. Container
+details show reference provenance, resolution, and any unresolved reason.
+Older topology payloads without these arrays remain valid.
+
+### Opt-in environment and mounted JSON providers
+
+`application_reference_sources` enables exactly selected, bounded providers.
+An empty list performs no file reads or inspect requests. Entries match exact
+Docker Engine, Compose project, and service labels; Compose one-off containers
+are excluded. The JSON-array environment override
+`DOCKER_WEB_APPLICATION_REFERENCE_SOURCES` replaces the YAML list.
+
+```yaml
+application_reference_sources:
+  - engine_id: local
+    project: shop
+    service: web
+    reference_id: billing
+    kind: mounted_json
+    path: /run/docker-web/app-config/web.json
+    pointer: /services/billing/url
+    network: shop_default
+  - engine_id: local
+    project: shop
+    service: web
+    reference_id: database
+    kind: environment
+    key: DATABASE_URL
+    network: shop_default
+    expected_host: db
+    target_container: shop-db-1
+```
+
+Mount JSON files read-only. A mounted JSON pointer must select one string in a
+regular file no larger than 64 KiB; the loader does not follow includes or
+references in that document. Environment sources read only the configured key
+from a bounded Unix-socket container inspect. They use a transient projection
+separate from cached health and issue no inspect requests when disabled. Duplicate
+matching environment keys are invalid.
+
+Values may be `http`, `https`, `postgresql`, or `redis` URLs, or a literal
+`host:port`. Supported URLs default to ports 80, 443, 5432, and 6379. Userinfo,
+paths, queries, and fragments are discarded before a reference is returned.
+DNS mappings require a paired `expected_host` and `target_container`; the
+mapping applies only when the observed normalized host matches exactly. The
+optional loader performs at most eight distinct reads per topology response,
+with two process-wide reads at a time and a 500 ms aggregate deadline. Skipped
+work is reported with fixed diagnostics and does not affect core topology.

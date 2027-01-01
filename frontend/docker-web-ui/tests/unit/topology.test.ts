@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { parse } from 'valibot';
+import { topologySchema } from '../../src/apiSchemas.ts';
 import type {
   Container,
   ContainerNetworkEndpoint,
   Network,
+  ProxyRoute,
   Topology,
 } from '../../src/types.ts';
 import {
@@ -54,7 +57,7 @@ function network(id: string, name: string, hostId?: string): Network {
 }
 
 function topology(containers: Container[], networks: Network[], edges: Topology['edges'] = []): Topology {
-  return {
+  return parse(topologySchema, {
     containers,
     networks,
     volumes: [],
@@ -70,7 +73,7 @@ function topology(containers: Container[], networks: Network[], edges: Topology[
     exposures: [],
     hosts: [],
     timestamp: '2026-12-13T00:00:00Z',
-  };
+  });
 }
 
 test('getContainerNetworkAttachments_resolves_duplicate_names_on_the_container_host', () => {
@@ -123,6 +126,36 @@ test('filterTopology_project_identity_is_host_scoped_and_keeps_empty_network_sea
   assert.deepEqual(selectedProject.topology.containers.map(({ id }) => id), [alpha.id]);
   assert.deepEqual(selectedProject.topology.networks.map(({ id }) => id), [alphaNetwork.id]);
   assert.equal(emptyNetworkSearch.topology.networks.some(({ id }) => id === emptyNetwork.id), true);
+});
+
+test('filterTopology_cross_engine_ingress_scope_uses_backend_identity', () => {
+  // GIVEN a route sourced on alpha whose published backend is on beta
+  const backend = { ...container('beta:backend', 'beta', 'shared', 'beta:shared'), compose_project: 'store', compose_service: 'web', ports: [{ private: 8080, public: 18080, protocol: 'tcp', host_ip: '0.0.0.0' }] };
+  const alphaNetwork = network('alpha:shared', 'shared', 'alpha');
+  const betaNetwork = network('beta:shared', 'shared', 'beta');
+  const route: ProxyRoute = {
+    engine_id: 'alpha', id: 'web', provider: 'nginx_proxy_manager', proxy_id: 'npm', hostnames: ['web.example.test'],
+    upstream: { scheme: 'http', host: '192.0.2.2', port: 18080 }, source: 'fixture', freshness: 'fresh', enabled: true,
+    resolution: 'resolved', container_id: null, container_name: null, network_name: null,
+    backend: { engine_id: 'beta', container_id: backend.id, container_name: backend.name, network_id: null, match_kind: 'published_host_binding', binding: { host_ip: '0.0.0.0', published_port: 18080, private_port: 8080, bind_kind: 'wildcard' } },
+    diagnostic: null, visibility: 'public',
+  };
+  const graph = topology([backend], [alphaNetwork, betaNetwork], [{ source: backend.id, target: betaNetwork.id, kind: 'membership' }]);
+  graph.proxy_routes = [route];
+  graph.exposures = [{ id: 'ingress:web', engine_id: 'alpha', container_id: null, container_name: null, network_name: null, kind: 'ingress', classification: 'public', evidence: 'web.example.test', source: 'fixture', freshness: 'current', binding: null, ingress: { provider: route.provider, proxy_id: route.proxy_id, route_id: route.id, hostnames: route.hostnames, upstream_scheme: 'http', upstream_host: '192.0.2.2', upstream_port: 18080, network_name: null, diagnostic: null, route_freshness: 'fresh', source: 'fixture', backend: route.backend } }];
+
+  // WHEN filtering by backend host, project, or exposure classification
+  const byHost = filterTopology(graph, '', { hostId: 'beta' });
+  const byProject = filterTopology(graph, '', { projectKey: composeProjectKey('beta', 'store') });
+  const byExposure = filterTopology(graph, '', { exposure: 'public' });
+  // THEN the route follows its backend scope and contributes classification to that container
+  assert.equal(byHost.topology.proxy_routes.length, 1);
+  assert.equal(byProject.topology.proxy_routes.length, 1);
+  assert.equal(byProject.topology.exposures[0]?.id, "ingress:web");
+  assert.equal(filterTopology(graph, "unrelated").topology.exposures.length, 0);
+  assert.equal(byExposure.topology.proxy_routes.length, 1);
+  const byNetwork = filterTopology(graph, '', { networkId: betaNetwork.id });
+  assert.equal(byNetwork.topology.proxy_routes.length, 0);
 });
 
 test('getContainerNetworkAttachments_does_not_match_a_peer_host_by_name', () => {

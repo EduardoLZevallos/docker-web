@@ -18,7 +18,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, OnceCell, broadcast};
 
 use crate::config::{Config, ConfigError, DockerEndpoint, parse_docker_endpoint};
-use crate::logs::{LogEntry, parse_log_chunk};
+use crate::logs::{LogEntry, parse_log_chunk_iter};
 
 /// Number of parsed log entries buffered between Docker and the HTTP body.
 const LOG_CHANNEL_CAPACITY: usize = 64;
@@ -440,6 +440,21 @@ pub struct DockerClient {
     engines: Vec<EngineClient>,
     last_successful_refresh: Arc<Mutex<HashMap<String, time::OffsetDateTime>>>,
     events: Arc<broadcast::Sender<TopologyEvent>>,
+}
+
+/// A container selected by exact Compose project and service labels.
+#[derive(Debug, Clone)]
+pub struct ProjectContainer {
+    /// Full 64-character Docker identifier used for log requests.
+    pub raw_id: String,
+    /// Identifier matching the topology representation.
+    pub topology_id: String,
+    /// Container name without Docker's leading slash.
+    pub name: String,
+    /// Compose service label.
+    pub service: String,
+    /// Docker lifecycle state.
+    pub state: String,
 }
 
 /// Sanitized Docker event used to invalidate a client topology snapshot.
@@ -1096,6 +1111,86 @@ impl DockerClient {
             .await)
     }
 
+    /// Select real containers from one configured Engine by exact Compose labels.
+    ///
+    /// Inventory is fetched once and filtered locally because socket proxies may
+    /// reject label-filter query parameters. Planned Compose services and
+    /// one-off containers are never returned.
+    pub async fn project_containers(
+        &self,
+        engine_id: &str,
+        project: &str,
+        services: Option<&[String]>,
+    ) -> Result<Vec<ProjectContainer>, DockerError> {
+        let engine = self
+            .engines
+            .iter()
+            .find(|engine| engine.id == engine_id)
+            .ok_or(DockerError::ContainerNotFound)?;
+        let client = engine.client().await?;
+        let summaries = Self::fetch_containers_with_client(engine, &client).await?;
+        let scope_ids = self.engines.len() > 1;
+        let requested: Option<HashSet<String>> =
+            services.map(|items| items.iter().cloned().collect());
+        let mut requested_present = HashSet::<String>::new();
+        let mut result = Vec::new();
+        for summary in summaries {
+            let labels = summary.labels.as_ref().cloned().unwrap_or_default();
+            if labels.get("com.docker.compose.project").map(String::as_str) != Some(project)
+                || labels
+                    .get("com.docker.compose.oneoff")
+                    .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+            {
+                continue;
+            }
+            let Some(service) = labels.get("com.docker.compose.service") else {
+                continue;
+            };
+            if requested
+                .as_ref()
+                .is_some_and(|items| !items.contains(service))
+            {
+                continue;
+            }
+            requested_present.insert(service.clone());
+            let Some(raw_id) = summary
+                .id
+                .filter(|id| id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            else {
+                continue;
+            };
+            let name = summary
+                .names
+                .unwrap_or_default()
+                .first()
+                .cloned()
+                .unwrap_or_default()
+                .trim_start_matches('/')
+                .to_owned();
+            result.push(ProjectContainer {
+                topology_id: if scope_ids {
+                    format!("{engine_id}:{raw_id}")
+                } else {
+                    raw_id.clone()
+                },
+                raw_id,
+                name,
+                service: service.clone(),
+                state: summary
+                    .state
+                    .map(|state| state.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned()),
+            });
+        }
+        if requested
+            .as_ref()
+            .is_some_and(|items| !items.is_subset(&requested_present))
+        {
+            return Ok(Vec::new());
+        }
+        Ok(result)
+    }
+
     fn logs_options(follow: bool, tail: &str) -> bollard::query_parameters::LogsOptions {
         LogsOptionsBuilder::new()
             .follow(follow)
@@ -1144,12 +1239,76 @@ impl DockerClient {
         follow: bool,
         tail: &str,
     ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_capacity(
+            engine_id,
+            container_id,
+            follow,
+            tail,
+            LOG_CHANNEL_CAPACITY,
+        )
+        .await
+    }
+
+    /// Read container logs through a small cancellation-aware buffer.
+    ///
+    /// Project history uses capacity two because each decoded line is bounded
+    /// to 64 KiB, keeping pending line payloads within 128 KiB per source.
+    pub async fn project_container_logs(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        tail: &str,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_capacity(engine_id, container_id, false, tail, 2)
+            .await
+    }
+
+    /// Start a project follower that owns its shared upstream permit until Docker exits.
+    pub async fn project_follow_container_logs(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_permit(engine_id, container_id, true, "0", 2, Some(permit))
+            .await
+    }
+
+    async fn container_logs_with_capacity(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        follow: bool,
+        tail: &str,
+        channel_capacity: usize,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
+        self.container_logs_with_permit(
+            engine_id,
+            container_id,
+            follow,
+            tail,
+            channel_capacity,
+            None,
+        )
+        .await
+    }
+
+    async fn container_logs_with_permit(
+        &self,
+        engine_id: &str,
+        container_id: &str,
+        follow: bool,
+        tail: &str,
+        channel_capacity: usize,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<BoxStream<'static, Result<LogEntry, DockerError>>, DockerError> {
         let docker = self.logs_client(engine_id).await?;
         let container_id = container_id.to_owned();
         let options = Self::logs_options(follow, tail);
-        let (sender, receiver) = tokio::sync::mpsc::channel(LOG_CHANNEL_CAPACITY);
+        let (sender, receiver) = tokio::sync::mpsc::channel(channel_capacity);
 
         tokio::spawn(async move {
+            let _permit = permit;
             let mut stream = docker.logs(&container_id, Some(options));
             loop {
                 tokio::select! {
@@ -1157,7 +1316,7 @@ impl DockerClient {
                     output = stream.next() => match output {
                         Some(Ok(output)) => {
                             let (stream_name, text) = log_output_parts(output);
-                            for entry in parse_log_chunk(&text, stream_name) {
+                            for entry in parse_log_chunk_iter(&text, stream_name) {
                                 if sender.send(Ok(entry)).await.is_err() {
                                     return;
                                 }
@@ -1387,6 +1546,57 @@ impl DockerClient {
                 }
             })
             .unwrap_or_else(|_| unavailable())
+    }
+
+    /// Read only selected Config.Env keys through the bounded Unix inspect transport.
+    pub(crate) async fn inspect_application_environment(
+        &self,
+        engine_id: &str,
+        scoped_id: &str,
+        keys: &[String],
+    ) -> Option<HashMap<String, Option<String>>> {
+        let engine = self.engines.iter().find(|engine| engine.id == engine_id)?;
+        let client = engine.health_http.as_ref()?;
+        let id = scoped_id
+            .strip_prefix(&format!("{engine_id}:"))
+            .unwrap_or(scoped_id);
+        if !valid_container_id(id) {
+            return None;
+        }
+        let response = tokio::time::timeout(
+            HEALTH_INSPECT_TIMEOUT,
+            client
+                .get(format!("http://localhost/v1.44/containers/{id}/json"))
+                .send(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = bounded_response(response, 65_536).await?;
+        let inspect: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let env = inspect
+            .get("Config")
+            .and_then(|config| config.get("Env"))
+            .and_then(serde_json::Value::as_array);
+        let mut result = HashMap::new();
+        for key in keys {
+            let matches: Vec<_> = env
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .filter_map(|entry| entry.split_once('='))
+                .filter(|(name, _)| *name == key)
+                .map(|(_, value)| value.to_owned())
+                .collect();
+            result.insert(
+                key.clone(),
+                (matches.len() == 1).then(|| matches[0].clone()),
+            );
+        }
+        Some(result)
     }
 
     async fn fetch_containers(engine: &EngineClient) -> Result<Vec<ContainerSummary>, DockerError> {
@@ -1634,6 +1844,8 @@ impl DockerClient {
             .as_deref()
             .is_some_and(|mode| mode.starts_with("container:"));
         let labels = c.labels.unwrap_or_default();
+        let (application_references, application_reference_errors, application_reference_limit) =
+            parse_application_reference_labels(&labels);
         let compose_project = labels
             .get("com.docker.compose.project")
             .cloned()
@@ -1661,6 +1873,9 @@ impl DockerClient {
             compose_project,
             compose_service,
             proxy_labels,
+            application_references,
+            application_reference_errors,
+            application_reference_limit,
             compose_oneoff,
             status: c.status.unwrap_or_default(),
             state: normalize_optional_string(c.state.map(|state| state.to_string())),
@@ -1888,6 +2103,104 @@ pub struct ContainerNetworkInfo {
     pub mac_address: Option<String>,
 }
 
+/// Validated, credential-free application reference label value.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ApplicationReferenceDeclaration {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) network: Option<String>,
+    pub(crate) target_container: Option<String>,
+}
+
+fn parse_application_reference_labels(
+    labels: &HashMap<String, String>,
+) -> (
+    Vec<(String, ApplicationReferenceDeclaration)>,
+    Vec<Option<String>>,
+    bool,
+) {
+    let mut declarations = Vec::new();
+    let mut errors = Vec::new();
+    let mut limit = false;
+    let mut entries: Vec<_> = labels
+        .iter()
+        .filter_map(|(key, value)| {
+            key.strip_prefix("docker-web.reference.")
+                .map(|id| (id, value))
+        })
+        .collect();
+    entries.sort_by_key(|entry| entry.0);
+    for (id, raw) in entries {
+        if declarations.len() >= 16 {
+            limit = true;
+            continue;
+        }
+        let valid_id = (1..=64).contains(&id.len())
+            && id.as_bytes()[0].is_ascii_alphanumeric()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !valid_id || raw.len() > 512 {
+            if errors.len() < 16 {
+                errors.push(valid_id.then(|| id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        }
+        let Ok(declaration) = serde_json::from_str::<ApplicationReferenceDeclaration>(raw) else {
+            if errors.len() < 16 {
+                errors.push(Some(id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        };
+        if declaration.port == 0
+            || declaration.network.as_ref().is_some_and(|v| v.is_empty())
+            || declaration
+                .target_container
+                .as_ref()
+                .is_some_and(|v| v.is_empty())
+        {
+            if errors.len() < 16 {
+                errors.push(Some(id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        }
+        let host_ok = declaration.host.len() <= 253
+            && !declaration.host.is_empty()
+            && (declaration.host.parse::<std::net::IpAddr>().is_ok()
+                || (declaration.host.is_ascii()
+                    && declaration.host.split('.').all(|label| {
+                        !label.is_empty()
+                            && label.len() <= 63
+                            && label
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                            && label.as_bytes()[0].is_ascii_alphanumeric()
+                            && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                    })));
+        let literal_ip = declaration.host.parse::<std::net::IpAddr>().is_ok();
+        if !host_ok
+            || (literal_ip && declaration.target_container.is_some())
+            || (!literal_ip && declaration.network.is_none())
+        {
+            if errors.len() < 16 {
+                errors.push(Some(id.to_owned()));
+            } else {
+                limit = true;
+            }
+            continue;
+        }
+        declarations.push((id.to_owned(), declaration));
+    }
+    (declarations, errors, limit)
+}
+
 /// A Docker container with its metadata.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ContainerInfo {
@@ -1904,6 +2217,14 @@ pub struct ContainerInfo {
     /// Allowlisted Traefik Docker-provider labels, never serialized to clients.
     #[serde(skip)]
     pub(crate) proxy_labels: HashMap<String, String>,
+    /// Validated declarations, retained without raw label values.
+    #[serde(skip)]
+    pub(crate) application_references: Vec<(String, ApplicationReferenceDeclaration)>,
+    /// Invalid declaration IDs that passed ID validation, or `None` for invalid IDs.
+    #[serde(skip)]
+    pub(crate) application_reference_errors: Vec<Option<String>>,
+    #[serde(skip)]
+    pub(crate) application_reference_limit: bool,
     /// Whether Compose marked this container as a one-off `compose run` container.
     pub compose_oneoff: bool,
     /// Human-readable Docker status string.

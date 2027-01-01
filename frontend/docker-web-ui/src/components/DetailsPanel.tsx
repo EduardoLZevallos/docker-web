@@ -6,6 +6,7 @@ import { analyzeSubnetOverlaps, formatCidr } from '../utils/subnetOverlap';
 import {
   classifyHostBinding,
   currentPublishedBindings,
+  exposureContainerId,
   formatPort,
   formatPortBinding,
   formatUnixSeconds,
@@ -158,10 +159,11 @@ interface DetailsPanelProps {
   selection: NodeSelection | null;
   projectKey: string | null;
   metricsEnabled: boolean;
+  stale?: boolean;
   onSelectNetwork: (networkId: string) => void;
 }
 
-function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSources, visibleContainers, selection, projectKey, metricsEnabled, onSelectNetwork }: DetailsPanelProps) {
+function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSources, visibleContainers, selection, projectKey, metricsEnabled, stale = false, onSelectNetwork }: DetailsPanelProps) {
   if (!topology || !selection) return null;
 
   if (selection.kind === 'planned-service') {
@@ -249,6 +251,9 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
       container.compose_project,
       container.compose_service,
     );
+    const applicationReferences = topology.application_references.filter((reference) =>
+      reference.source_engine_id === (container.host_id ?? 'local') && reference.source_container_id === container.id,
+    );
     const createdDate = new Date(container.created * 1000);
     const createdIso = Number.isNaN(createdDate.getTime())
       ? undefined
@@ -269,6 +274,7 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
             </h2>
           </div>
         </div>
+        {stale && <p role="status" data-testid="details-stale">Showing details from the last successful refresh.</p>}
         <dl className="details-grid" data-testid="details-container">
           <div>
             <dt>Compose project</dt>
@@ -279,6 +285,14 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
             <dd data-testid="details-container-compose-service">{textOrDash(container.compose_service)}</dd>
           </div>
           <ComposeDependencyDetails dependencies={dependencies} title="Compose dependencies" />
+          {applicationReferences.length > 0 && <div className="details-wide">
+            <dt>Application references</dt>
+            <dd><ul data-testid="application-references">{applicationReferences.map((reference) => <li key={`${reference.provenance}:${reference.reference_id}`}>
+              <strong>{reference.reference_id}</strong> · {reference.provenance} · {reference.host}:{reference.port} · {reference.resolution}
+              {reference.reason ? ` (${reference.reason})` : ''}
+              {reference.target_container_id ? ` → ${reference.target_engine_id}/${reference.target_container_id}` : ''}
+            </li>)}</ul></dd>
+          </div>}
           {container.host_id && (
             <div>
               <dt>Docker host</dt>
@@ -418,9 +432,9 @@ function DetailsPanel({ topology, exposureRows, hostListeners, hostListenerSourc
           <div className="details-grid-wide">
             <dt>Service exposure evidence</dt>
             <dd data-testid="details-container-exposures">
-              {(exposureRows ?? topology.exposures).filter((row) => row.container_id === container.id).length === 0 ? 'No exposure rows reported.' : (
+              {(exposureRows ?? topology.exposures).filter((row) => exposureContainerId(row) === container.id).length === 0 ? 'No exposure rows reported.' : (
                 <ul className="compact-list">
-                  {(exposureRows ?? topology.exposures).filter((row) => row.container_id === container.id).map((row) => (
+                  {(exposureRows ?? topology.exposures).filter((row) => exposureContainerId(row) === container.id).map((row) => (
                     <li key={row.id} data-testid={`details-exposure-${row.id}`}>
                       <strong>{row.classification}</strong> · {row.evidence} · {row.source} · {row.freshness}
                     </li>

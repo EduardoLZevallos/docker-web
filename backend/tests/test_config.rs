@@ -490,3 +490,67 @@ fn load_with_actual_engine_exposure_keys_returns_config() {
     assert_eq!(config.proxy_route_visibility[0].engine_id, "alpha");
     assert_eq!(config.proxy_route_visibility.len(), 2);
 }
+
+#[test_log::test]
+fn load_with_npm_directory_source_enforces_xor_provider_and_identity_rules() {
+    // GIVEN otherwise valid configs with directory source shape variations
+    let base = "discovery_interval: 30\ndocker_socket_path: /var/run/docker.sock\ndocker_timeout_seconds: 120\nbind_address: 127.0.0.1:8080\nfrontend_theme: light\n";
+    let cases = [
+        (
+            "  - provider: nginx_proxy_manager\n    proxy_id: npm-main\n    network: frontend\n",
+            false,
+        ),
+        (
+            "  - provider: nginx_proxy_manager\n    proxy_id: npm-main\n    network: frontend\n    path: /export.json\n    config_dir: /conf\n",
+            false,
+        ),
+        (
+            "  - provider: traefik\n    proxy_id: traefik-main\n    config_dir: /conf\n",
+            false,
+        ),
+        (
+            "  - provider: nginx_proxy_manager\n    config_dir: /conf\n",
+            false,
+        ),
+        (
+            "  - provider: nginx_proxy_manager\n    proxy_id: npm-main\n    network: frontend\n    config_dir: /conf\n",
+            true,
+        ),
+    ];
+    for (sources, valid) in cases {
+        let content = format!("{base}proxy_route_sources:\n{sources}");
+        let (_dir, config_path) = create_test_config(&content);
+        // WHEN configuration validation runs
+        let result = Config::load(config_path);
+        // THEN only exactly one NPM source form with explicit directory identity validates
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "unexpected config result for {sources}"
+        );
+    }
+}
+
+#[test_log::test]
+fn load_with_directory_and_json_sources_sharing_effective_npm_identity_rejects_config() {
+    // GIVEN a directory source and a legacy JSON source that uses the same effective identity
+    let content = r#"
+        discovery_interval: 30
+        docker_socket_path: /var/run/docker.sock
+        docker_timeout_seconds: 120
+        bind_address: 127.0.0.1:8080
+        frontend_theme: light
+        proxy_route_sources:
+          - provider: nginx_proxy_manager
+            path: /export.json
+          - provider: nginx_proxy_manager
+            proxy_id: nginx-proxy-manager
+            network: frontend
+            config_dir: /conf
+    "#;
+    let (_dir, config_path) = create_test_config(content);
+    // WHEN configuration validation runs
+    let result = Config::load(config_path);
+    // THEN the source switch cannot create ambiguous NPM route identity
+    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+}

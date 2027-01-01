@@ -1,0 +1,24 @@
+.project-logs {
+  margin: 0 0 16px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-bg);
+  color: var(--text);
+}
+.project-logs-header, .project-logs-actions, .project-logs-filters { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.project-logs-header h2 { margin: 0; font-size: 1rem; }
+.project-logs-header p, .project-logs-note, .project-logs-empty { margin: 4px 0; color: var(--text-muted); font-size: .8rem; }
+.project-logs button, .project-logs select, .project-logs input { font: inherit; color: var(--text); background: var(--panel-muted); border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; }
+.project-logs-filters { justify-content: flex-start; margin: 12px 0; }
+.project-logs-filters label { display: flex; gap: 6px; align-items: center; font-size: .8rem; }
+.project-logs-filters input { min-width: 12rem; }
+.project-logs-sources { display: flex; flex-wrap: wrap; gap: 6px 14px; margin: 10px 0; padding: 0; list-style: none; color: var(--text-muted); font-size: .75rem; }
+.project-logs-boundary { margin: 8px 0; padding: 6px; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); color: var(--text-muted); font-size: .72rem; font-weight: 700; text-transform: uppercase; }
+.project-logs-lines { max-height: 420px; overflow: auto; margin: 0; padding: 6px 8px; list-style: none; background: var(--panel-muted); border-radius: 7px; font: .75rem/1.5 'SFMono-Regular', Consolas, monospace; }
+.project-logs-lines li { display: grid; grid-template-columns: auto minmax(9rem, auto) auto 1fr; align-items: baseline; gap: 8px; padding: 2px; }
+.project-logs-lines time, .project-logs-source { color: var(--text-subtle); white-space: nowrap; }
+.project-logs-text { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+.project-logs-badge { padding: 0 4px; border: 1px solid var(--warning-border); border-radius: 4px; font-size: .65rem; }
+.project-logs-error { color: var(--error-text); }
+@media (max-width: 700px) { .project-logs-lines li { grid-template-columns: 1fr; gap: 1px; } }

@@ -25,6 +25,92 @@ async function openContainerLogs(
 }
 
 test.describe('live container logs', () => {
+  test('project_logs_history_merges_sources_and_supports_local_search', async ({ page, docker }) => {
+    // GIVEN two real containers carrying the same Compose project and different services.
+    const project = `project-logs-${Date.now()}`;
+    await docker.createContainer('project-logs-api', { composeProject: project, composeService: 'api', command: ['sh', '-c', 'echo project-api-marker; sleep 3600'] });
+    const db = await docker.createContainer('project-logs-db', { composeProject: project, composeService: 'db', command: ['sh', '-c', 'echo project-db-marker; sleep 3600'] });
+
+    // WHEN the Compose project is selected and its project history is opened.
+    await openApp(page);
+    await page.getByTestId('project-filter').selectOption({ label: project });
+    await page.getByRole('button', { name: new RegExp(`Project logs for ${project}`) }).click();
+    const viewer = page.getByTestId('project-logs');
+    await expect(viewer).toContainText('project-api-marker');
+    await expect(viewer).toContainText('project-db-marker');
+
+    // THEN source outcomes and local literal search work without changing the scoped viewer.
+    await viewer.getByLabel('Search').fill('project-db-marker');
+    await expect(viewer).toContainText('project-db-marker');
+    await expect(viewer).not.toContainText('project-api-marker');
+    await expect(viewer.getByText(/History · no live session/)).toBeVisible();
+
+    // WHEN a previously selected source disappears before refreshing history.
+    await viewer.getByLabel('Search').clear();
+    const source = viewer.getByRole('combobox', { name: 'Source', exact: true });
+    await source.selectOption(db.id);
+    await expect(source).toHaveValue(db.id);
+    docker.removeContainer(db);
+    await viewer.getByRole('button', { name: 'Refresh history' }).click();
+
+    // THEN the source filter falls back to all remaining sources.
+    await expect(source).toHaveValue('');
+    await expect(viewer).toContainText('project-api-marker');
+  });
+
+  test('project_logs_follow_keeps_scope_and_shows_live_source_session', async ({ page, docker }) => {
+    // GIVEN a running Compose service that emits a source-specific live marker.
+    const project = `project-follow-${Date.now()}`;
+    const otherProject = `project-other-${Date.now()}`;
+    const source = await docker.createContainer('project-follow-api', { composeProject: project, composeService: 'api', command: ['sh', '-c', 'while true; do echo project-live-marker; sleep 0.2; done'] });
+    await docker.createContainer('project-follow-other', { composeProject: otherProject, composeService: 'worker', command: ['sh', '-c', 'echo other-scope-marker; sleep 3600'] });
+
+    // WHEN project logs are opened and follow is restarted for that scope.
+    await openApp(page);
+    await page.getByTestId('project-filter').selectOption({ label: project });
+    await page.getByRole('button', { name: new RegExp(`Project logs for ${project}`) }).click();
+    const viewer = page.getByTestId('project-logs');
+    await viewer.getByRole('button', { name: 'Start follow' }).click();
+    const firstFollow = viewer.getByRole('region', { name: 'Live follow session 1' });
+    await expect(firstFollow).toContainText('project-live-marker');
+
+    // THEN live rows retain their Engine/project source labels, session boundary, and selected scope.
+    await expect(firstFollow).toContainText(`api · ${source.name}`);
+    await page.getByTestId('project-filter').selectOption({ label: otherProject });
+    await expect(viewer).toContainText(`Engine local`);
+    await expect(viewer).toContainText(project);
+    await expect(viewer).not.toContainText('other-scope-marker');
+    await viewer.getByRole('button', { name: 'Stop follow' }).click();
+    await viewer.getByRole('button', { name: 'Restart follow' }).click();
+    const secondFollow = viewer.getByRole('region', { name: 'Live follow session 2' });
+    await expect(secondFollow).toContainText('project-live-marker');
+    await expect(firstFollow).toContainText('project-live-marker');
+
+    // WHEN a subsequent stream delivers an older timestamp after a newer event.
+    await viewer.getByRole('button', { name: 'Stop follow' }).click();
+    const line = { type: 'line', container_id: source.id, stream: 'stdout', truncated: false };
+    await page.route('**/api/project-logs/stream?*', async (route) => {
+      const frames = [
+        { type: 'start', engine_id: 'local', project, sources: [{ container_id: source.id, container_name: source.name, service: 'api' }] },
+        { ...line, sequence: 0, timestamp: '2026-12-31T07:00:01Z', line: 'newer-line', late: false },
+        { ...line, sequence: 1, timestamp: '2026-12-31T07:00:00Z', line: 'delayed-line', late: true, truncated: true },
+        { type: 'end', reason: 'all_sources_closed' },
+      ];
+      await route.fulfill({ contentType: 'application/x-ndjson', body: `${frames.map((frame) => JSON.stringify(frame)).join('\n')}\n` });
+    });
+    await viewer.getByRole('button', { name: 'Restart follow' }).click();
+
+    // THEN the delayed line is labeled and searchable within its own follow session.
+    const thirdFollow = viewer.getByRole('region', { name: 'Live follow session 3' });
+    const delayed = thirdFollow.getByRole('listitem').filter({ hasText: 'delayed-line' });
+    await expect(delayed.getByText('late', { exact: true })).toBeVisible();
+    await expect(delayed.getByText('truncated', { exact: true })).toBeVisible();
+    await viewer.getByLabel('Search').fill('DELAYED-LINE');
+    await expect(thirdFollow).toContainText('delayed-line');
+    await expect(thirdFollow).not.toContainText('newer-line');
+    await expect(viewer.getByText('History · no live session')).toBeVisible();
+  });
+
   test('container_logs_view_shows_recent_output_and_timestamps', async ({
     page,
     docker,

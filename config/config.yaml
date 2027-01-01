@@ -18,8 +18,12 @@ frontend_theme: "light"
 demo_mode: false
 
 # Optional read-only proxy route sources. Traefik reads allowlisted Docker labels;
-# NPM uses a mounted v1 JSON export. Keep export mounts read-only.
+# NPM can use a mounted v1 JSON export (path) or rendered proxy-host directory
+# (config_dir). Keep both mounts read-only.
 proxy_route_sources: []
+
+# Optional exact Compose selectors for one environment key or mounted JSON pointer.
+application_reference_sources: []
 
 # Optional explicit visibility intent for issue #68. Hostnames do not imply visibility.
 proxy_route_visibility: []

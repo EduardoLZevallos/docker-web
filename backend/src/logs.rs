@@ -38,6 +38,113 @@ pub struct LogsHistoryResponse {
     pub fetched_at: String,
 }
 
+/// A Compose container selected for one project log request.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectLogSource {
+    /// Topology-scoped container identifier.
+    pub container_id: String,
+    /// Docker container name without its leading slash.
+    pub container_name: String,
+    /// Compose service label.
+    pub service: String,
+    /// Docker lifecycle state.
+    pub state: String,
+}
+
+/// One project log line with source identity and request-local sequence.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectLogEntry {
+    /// Topology-scoped container identifier.
+    pub container_id: String,
+    /// Sequence number within this source, starting at zero.
+    pub sequence: usize,
+    /// RFC3339 timestamp, or null when Docker did not provide a valid instant.
+    pub timestamp: Option<String>,
+    /// Source stream.
+    pub stream: String,
+    /// Rendered line.
+    pub line: String,
+    /// Whether the line was shortened to fit the per-line limit.
+    pub truncated: bool,
+}
+
+/// Project source selected at the start of a live follow.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectFollowSource {
+    /// Topology-scoped container identifier.
+    pub container_id: String,
+    /// Docker container name.
+    pub container_name: String,
+    /// Compose service label.
+    pub service: String,
+}
+
+/// NDJSON event for a project-wide log follow.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ProjectFollowEvent {
+    /// Initial scope and source membership.
+    Start {
+        engine_id: String,
+        project: String,
+        sources: Vec<ProjectFollowSource>,
+    },
+    /// One live log line.
+    Line {
+        container_id: String,
+        sequence: usize,
+        timestamp: Option<String>,
+        stream: String,
+        line: String,
+        truncated: bool,
+        late: bool,
+    },
+    /// State of one source follower.
+    SourceStatus {
+        container_id: String,
+        state: &'static str,
+        code: Option<&'static str>,
+    },
+    /// Keepalive event.
+    Heartbeat { at: String },
+    /// End of the overall follow.
+    End { reason: &'static str },
+}
+
+/// Finite recent-tail merge for a Compose project on one Engine.
+#[derive(Debug, Serialize)]
+pub struct ProjectLogsHistoryResponse {
+    /// Selected Docker Engine identifier.
+    pub engine_id: String,
+    /// Exact Compose project name.
+    pub project: String,
+    /// RFC3339 response time.
+    pub fetched_at: String,
+    /// Whether every selected source was read to its requested tail or EOF.
+    pub complete: bool,
+    /// Whether lines or records were shortened or discarded by a cap.
+    pub truncated: bool,
+    /// Selected sources, including sources with no log lines.
+    pub sources: Vec<ProjectLogSourceStatus>,
+    /// Dated entries sorted in ascending instant order.
+    pub entries: Vec<ProjectLogEntry>,
+    /// Undated entries grouped by source and kept in local sequence order.
+    pub undated_entries: Vec<ProjectLogEntry>,
+}
+
+/// A source and its finite history outcome.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectLogSourceStatus {
+    /// Topology-scoped container identifier.
+    pub container_id: String,
+    /// Docker container name without its leading slash.
+    pub container_name: String,
+    /// Compose service label.
+    pub service: String,
+    /// Source state: ok, truncated, unavailable, unsupported, timeout, or rate_limited.
+    pub state: &'static str,
+}
+
 /// One NDJSON event emitted by the follow endpoint.
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -82,6 +189,11 @@ impl LogStreamState {
     /// Try to reserve one follow-stream slot without waiting.
     pub fn try_acquire(&self) -> Result<OwnedSemaphorePermit, TryAcquireError> {
         self.permits.clone().try_acquire_owned()
+    }
+
+    /// Atomically reserve a number of upstream Docker follower slots.
+    pub fn try_acquire_many(&self, count: u32) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        self.permits.clone().try_acquire_many_owned(count)
     }
 
     /// Get a handle that is cancelled when the server begins shutdown.
@@ -145,17 +257,24 @@ fn truncate_line(line: &str) -> (String, bool) {
 ///
 /// Empty lines are skipped and a single trailing newline does not produce an
 /// extra entry. All lines in a chunk share the chunk's leading timestamp.
-pub(crate) fn parse_log_chunk(chunk: &str, stream: &str) -> Vec<LogEntry> {
+#[cfg(test)]
+fn parse_log_chunk(chunk: &str, stream: &str) -> Vec<LogEntry> {
+    parse_log_chunk_iter(chunk, stream).collect::<Vec<_>>()
+}
+
+/// Lazily decode lines from one Docker frame so bounded consumers can apply
+/// backpressure without materializing every split line in the frame.
+pub(crate) fn parse_log_chunk_iter<'a>(
+    chunk: &'a str,
+    stream: &'a str,
+) -> impl Iterator<Item = LogEntry> + 'a {
     let (timestamp, text) = split_timestamp(chunk);
-    let timestamp = timestamp.map(str::to_owned);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines
-        .into_iter()
+    let timestamp = timestamp
+        .filter(|value| value.len() <= 512)
+        .map(str::to_owned);
+    text.split('\n')
         .filter(|line| !line.is_empty())
-        .map(|line| {
+        .map(move |line| {
             let (line, truncated) = truncate_line(line);
             LogEntry {
                 timestamp: timestamp.clone(),
@@ -164,7 +283,6 @@ pub(crate) fn parse_log_chunk(chunk: &str, stream: &str) -> Vec<LogEntry> {
                 truncated,
             }
         })
-        .collect()
 }
 
 #[cfg(test)]

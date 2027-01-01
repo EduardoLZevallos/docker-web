@@ -143,16 +143,25 @@ const proxyRouteSchema = v.object({
   container_id: nullableString,
   container_name: nullableString,
   network_name: nullableString,
+  backend: v.optional(v.nullable(v.object({
+    engine_id: v.string(), container_id: v.string(), container_name: v.string(),
+    network_id: nullableString,
+    match_kind: v.picklist(['docker_network_address', 'published_host_binding']),
+    binding: v.nullable(v.object({ host_ip: v.string(), published_port: v.number(), private_port: v.number(), bind_kind: v.picklist(['exact', 'wildcard']) })),
+  }))),
   diagnostic: optionalNullableString,
   visibility: v.optional(v.nullable(proxyVisibilitySchema), null),
 });
 const proxyRouteSourceSchema = v.object({
   engine_id: v.string(),
   provider: v.union([proxyProviderSchema, v.literal('configured')]),
+  proxy_id: v.optional(nullableString),
   source: v.string(),
   state: v.picklist(['disabled', 'empty', 'fresh', 'stale', 'unavailable', 'invalid']),
   observed_at: nullableString,
   diagnostic: optionalNullableString,
+  files_seen: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0))), null),
+  files_skipped: v.optional(v.nullable(v.pipe(v.number(), v.integer(), v.minValue(0))), null),
 });
 const proxyRouteVisibilitySchema = v.object({
   engine_id: v.string(), provider: proxyProviderSchema, proxy_id: v.string(),
@@ -189,6 +198,11 @@ const exposureSchema = v.object({
     diagnostic: nullableString,
     route_freshness: v.string(),
     source: v.string(),
+    backend: v.optional(v.nullable(v.object({
+      engine_id: v.string(), container_id: v.string(), container_name: v.string(), network_id: nullableString,
+      match_kind: v.picklist(['docker_network_address', 'published_host_binding']),
+      binding: v.nullable(v.object({ host_ip: v.string(), published_port: v.number(), private_port: v.number(), bind_kind: v.picklist(['exact', 'wildcard']) })),
+    }))),
   })),
 });
 export type Exposure = v.InferOutput<typeof exposureSchema>;
@@ -247,6 +261,13 @@ export const topologySchema = v.object({
     host_id: optionalNullableString, project: v.string(), source: v.string(),
     source_service: v.string(), target_service: v.string(), condition: v.optional(v.nullable(v.string())),
   })), []),
+  application_references: v.optional(v.array(v.object({
+    source_engine_id: v.string(), source_container_id: v.string(), reference_id: v.string(),
+    provenance: v.picklist(['label', 'environment', 'mounted_json']), host: v.string(), port: v.pipe(v.number(), v.integer(), v.minValue(1), v.maxValue(65535)),
+    resolution: v.picklist(['resolved', 'unresolved', 'ambiguous']), reason: v.nullable(v.string()), match_kind: v.nullable(v.string()),
+    target_engine_id: v.nullable(v.string()), target_container_id: v.nullable(v.string()), network_id: v.nullable(v.string()),
+  })), []),
+  application_reference_diagnostics: v.optional(v.array(v.object({ source_engine_id: v.string(), source_container_id: v.nullable(v.string()), reference_id: v.nullable(v.string()), code: v.picklist(['invalid_reference', 'source_unavailable', 'invalid_source_value', 'reference_limit']) })), []),
   networks: v.array(networkSchema),
   volumes: v.optional(v.array(volumeSchema), []),
   volume_inventory_degraded: v.optional(v.boolean(), false),
@@ -299,6 +320,50 @@ export const logsHistorySchema = v.object({
   fetched_at: v.string(),
 });
 
+export const projectLogSourceSchema = v.object({
+  container_id: v.string(),
+  container_name: v.string(),
+  service: v.string(),
+  state: v.picklist(['ok', 'truncated', 'unavailable', 'unsupported', 'timeout', 'rate_limited']),
+});
+
+export const projectLogEntrySchema = v.object({
+  container_id: v.string(),
+  sequence: v.number(),
+  timestamp: nullableString,
+  stream: v.picklist(['stdout', 'stderr', 'stdin', 'console']),
+  line: v.string(),
+  truncated: v.boolean(),
+});
+
+export const projectLogsHistorySchema = v.object({
+  engine_id: v.string(),
+  project: v.string(),
+  fetched_at: v.string(),
+  complete: v.boolean(),
+  truncated: v.boolean(),
+  sources: v.array(projectLogSourceSchema),
+  entries: v.array(projectLogEntrySchema),
+  undated_entries: v.array(projectLogEntrySchema),
+});
+
+export const projectFollowSourceSchema = v.object({
+  container_id: v.string(), container_name: v.string(), service: v.string(),
+});
+const projectFollowStartSchema = v.object({ type: v.literal('start'), engine_id: v.string(), project: v.string(), sources: v.array(projectFollowSourceSchema) });
+const projectFollowLineSchema = v.object({
+  type: v.literal('line'), container_id: v.string(), sequence: v.number(), timestamp: nullableString,
+  stream: v.picklist(['stdout', 'stderr', 'stdin', 'console']), line: v.string(), truncated: v.boolean(), late: v.boolean(),
+});
+const projectFollowStatusSchema = v.object({
+  type: v.literal('source_status'), container_id: v.string(),
+  state: v.picklist(['following', 'closed', 'unavailable', 'unsupported', 'timeout', 'rate_limited']),
+  code: v.nullable(v.picklist(['logs_unsupported', 'too_many_requests', 'docker_unavailable', 'docker_timeout'])),
+});
+const projectFollowHeartbeatSchema = v.object({ type: v.literal('heartbeat'), at: v.string() });
+const projectFollowEndSchema = v.object({ type: v.literal('end'), reason: v.picklist(['all_sources_closed', 'duration_limit', 'server_shutdown', 'client_too_slow']) });
+export const projectFollowEventSchema = v.variant('type', [projectFollowStartSchema, projectFollowLineSchema, projectFollowStatusSchema, projectFollowHeartbeatSchema, projectFollowEndSchema]);
+
 const logStreamLineEventSchema = v.object({
   type: v.literal('line'),
   timestamp: nullableString,
@@ -346,6 +411,8 @@ export type ComposeDiagnostic = Topology['compose_diagnostics'][number];
 export type RuntimeConfig = v.InferOutput<typeof runtimeConfigSchema>;
 export type LogEntry = v.InferOutput<typeof logEntrySchema>;
 export type LogsHistory = v.InferOutput<typeof logsHistorySchema>;
+export type ProjectLogsHistory = v.InferOutput<typeof projectLogsHistorySchema>;
+export type ProjectFollowEvent = v.InferOutput<typeof projectFollowEventSchema>;
 export type LogStreamEvent = v.InferOutput<typeof logStreamEventSchema>;
 
 export function validationMessage(issue: v.BaseIssue<unknown>, context: string): string {

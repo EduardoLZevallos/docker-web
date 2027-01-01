@@ -155,6 +155,12 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
 
     // WHEN the browser opens topology and follows a route whose upstream is matched
     await openAppShell(page);
+    const ingressToggle = page.getByRole('checkbox', { name: 'Ingress paths' });
+    await expect(ingressToggle).not.toBeChecked();
+    const ordinaryGraph = await page.evaluate(() => window.__DOCKER_WEB_GRAPH__?.getSnapshot());
+    expect(ordinaryGraph?.edges.some((edge) => edge.kind.startsWith('ingress-'))).toBe(false);
+    await ingressToggle.check();
+    await expect.poll(async () => page.evaluate(() => window.__DOCKER_WEB_GRAPH__?.getSnapshot().edges.some((edge) => edge.kind === 'ingress-host-proxy'))).toBe(true);
     const routes = page.getByRole('region', { name: 'Reverse proxy routes' });
     await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('outside-routes.example.test', { exact: true })).toBeVisible();
@@ -176,6 +182,39 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
     await networkFilter.selectOption({ label: 'bridge' });
     await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toBeVisible();
     await expect(routes.getByText('outside-routes.example.test', { exact: true })).toHaveCount(0);
+    const selectedNetwork = await networkFilter.inputValue();
+    const routePath = routes.getByRole('row').filter({ hasText: 'traefik-routes.example.test' })
+      .getByRole('button', { name: 'Show ingress path' });
+    await ingressToggle.uncheck();
+    await routePath.focus();
+    await routePath.press('Enter');
+    await expect(ingressToggle).toBeChecked();
+    await expect(routePath).toHaveAttribute('aria-pressed', 'true');
+    await expect(networkFilter).toHaveValue(selectedNetwork);
+
+    // A topology search hides the route when its backend is outside the graph.
+    await page.getByTestId('search-input').fill('no-matching-backend');
+    await expect(routePath).toHaveCount(0);
+    await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Clear search' }).click();
+    await expect(routePath).toHaveAttribute('aria-pressed', 'true');
+
+    const topologyPath = '**/api/topology';
+    await page.route(topologyPath, (request) => request.fulfill({ status: 503, json: { error: 'Docker unavailable' } }));
+    try {
+      await page.getByTestId('refresh-button').click();
+      await expect(page.getByTestId('topology-error')).toBeVisible();
+      await expect.poll(() => page.evaluate((id) => {
+        const graph = window.__DOCKER_WEB_GRAPH__?.getSnapshot();
+        return graph?.nodes.some((node) => node.rawId === id)
+          && !graph.edges.some((edge) => edge.kind.startsWith('ingress-'));
+      }, backend.id)).toBe(true);
+    } finally {
+      await page.unroute(topologyPath);
+    }
+    await page.getByTestId('refresh-button').click();
+    await expect(page.getByTestId('topology-error')).toHaveCount(0);
+    await expect(ingressToggle).toBeChecked();
 
     await replaceExport(JSON.stringify({ ...npmExport, generated_at: '2000-01-01T00:00:00Z' }));
     const stale = await loadTopology();

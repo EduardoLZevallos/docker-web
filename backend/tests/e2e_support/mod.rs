@@ -29,6 +29,7 @@ use testcontainers::{
 };
 use tokio::{process::Command as TokioCommand, time::Instant};
 
+pub mod application_references;
 pub mod browser;
 pub mod exposure;
 pub mod fixtures;
@@ -37,6 +38,7 @@ pub mod listeners;
 pub mod logs;
 pub mod metrics;
 pub mod multi_host;
+pub mod project_log_history;
 pub mod proxy_routes;
 pub mod resilience;
 pub mod shutdown;
@@ -56,8 +58,10 @@ pub const HOST_LISTENER_SNAPSHOT_PATH: &str = "/app/host-listeners-fixture/liste
 const HOST_LISTENER_SNAPSHOT_DIR: &str = "/app/host-listeners-fixture";
 const HOST_LISTENER_SNAPSHOT_FILE: &str = "listeners.json";
 pub const PROXY_ROUTE_EXPORT_PATH: &str = "/app/proxy-routes-fixture/routes.json";
+pub const PROXY_ROUTE_CONFIG_DIR: &str = "/app/npm-proxy-host-fixture";
 const PROXY_ROUTE_EXPORT_DIR: &str = "/app/proxy-routes-fixture";
 const PROXY_ROUTE_EXPORT_FILE: &str = "routes.json";
+const APPLICATION_REFERENCE_FIXTURE_DIR: &str = "/app/application-reference-fixture";
 const INNER_READINESS_TIMEOUT_SECONDS: u64 = 2;
 // Streaming image pulls can pause between progress chunks; a short per-connection
 // timeout makes the fixture pull flaky even though the daemon is healthy.
@@ -123,6 +127,8 @@ pub struct HarnessOverrides {
     compose_sources: Vec<(Option<String>, String, String, Vec<String>)>,
     host_listener_snapshot: Option<String>,
     proxy_route_export: Option<String>,
+    proxy_route_config_dir: bool,
+    application_reference_fixture: Option<Option<String>>,
 }
 
 impl HarnessOverrides {
@@ -148,8 +154,18 @@ impl HarnessOverrides {
         self
     }
 
+    pub fn application_reference_fixture(mut self, contents: Option<&str>) -> Self {
+        self.application_reference_fixture = Some(contents.map(str::to_owned));
+        self
+    }
+
     pub fn proxy_route_export(mut self, contents: impl Into<String>) -> Self {
         self.proxy_route_export = Some(contents.into());
+        self
+    }
+
+    pub fn proxy_route_config_directory(mut self) -> Self {
+        self.proxy_route_config_dir = true;
         self
     }
 
@@ -228,6 +244,8 @@ pub struct E2eHarness {
     _config_dir: TempDir,
     host_listener_snapshot_dir: Option<TempDir>,
     proxy_export_dir: Option<TempDir>,
+    proxy_config_dir: Option<TempDir>,
+    application_reference_dir: Option<TempDir>,
     dind: Option<ContainerAsync<GenericImage>>,
     second_dind: Option<ContainerAsync<GenericImage>>,
     third_dind: Option<ContainerAsync<GenericImage>>,
@@ -336,6 +354,19 @@ impl E2eHarness {
         let container_user = format!("{uid}:{gid}");
         let config_dir =
             tempfile::tempdir().map_err(|e| format!("create config directory: {e}"))?;
+        let application_reference_dir =
+            if let Some(contents) = &overrides.application_reference_fixture {
+                let directory = tempfile::tempdir().map_err(|error| {
+                    format!("create application reference fixture directory: {error}")
+                })?;
+                if let Some(contents) = contents {
+                    std::fs::write(directory.path().join("app.json"), contents)
+                        .map_err(|error| format!("write application reference fixture: {error}"))?;
+                }
+                Some(directory)
+            } else {
+                None
+            };
         let config_path = config_dir.path().join("config.yaml");
         std::fs::copy(
             backend_root.join("tests/e2e_assets/config.yaml"),
@@ -355,6 +386,14 @@ impl E2eHarness {
             std::fs::write(config_dir.path().join("password.txt"), contents)
                 .map_err(|error| format!("write password file fixture: {error}"))?;
         }
+        let proxy_config_dir = if overrides.proxy_route_config_dir {
+            Some(
+                tempfile::tempdir()
+                    .map_err(|error| format!("create NPM config directory fixture: {error}"))?,
+            )
+        } else {
+            None
+        };
         let host_listener_snapshot_dir = if let Some(contents) = &overrides.host_listener_snapshot {
             let dir = tempfile::tempdir()
                 .map_err(|error| format!("create host listener fixture directory: {error}"))?;
@@ -554,6 +593,8 @@ impl E2eHarness {
             _config_dir: config_dir,
             host_listener_snapshot_dir,
             proxy_export_dir,
+            proxy_config_dir,
+            application_reference_dir,
             dind: Some(dind),
             second_dind,
             third_dind,
@@ -660,6 +701,24 @@ impl E2eHarness {
                 Mount::bind_mount(
                     directory.path().to_string_lossy().into_owned(),
                     PROXY_ROUTE_EXPORT_DIR,
+                )
+                .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
+            );
+        }
+        if let Some(directory) = &harness.proxy_config_dir {
+            backend = backend.with_mount(
+                Mount::bind_mount(
+                    directory.path().to_string_lossy().into_owned(),
+                    PROXY_ROUTE_CONFIG_DIR,
+                )
+                .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
+            );
+        }
+        if let Some(directory) = &harness.application_reference_dir {
+            backend = backend.with_mount(
+                Mount::bind_mount(
+                    directory.path().to_string_lossy().into_owned(),
+                    APPLICATION_REFERENCE_FIXTURE_DIR,
                 )
                 .with_access_mode(testcontainers::core::AccessMode::ReadOnly),
             );
@@ -816,6 +875,28 @@ impl E2eHarness {
         self.proxy_export_dir
             .as_ref()
             .map(|directory| directory.path().join(PROXY_ROUTE_EXPORT_FILE))
+    }
+
+    pub fn proxy_config_dir(&self) -> Option<PathBuf> {
+        self.proxy_config_dir
+            .as_ref()
+            .map(|directory| directory.path().to_path_buf())
+    }
+
+    pub fn application_reference_fixture_path(&self) -> Option<PathBuf> {
+        self.application_reference_dir
+            .as_ref()
+            .map(|directory| directory.path().join("app.json"))
+    }
+
+    pub fn write_application_reference_fixture(
+        &self,
+        contents: &str,
+    ) -> Result<(), std::io::Error> {
+        let path = self.application_reference_fixture_path().ok_or_else(|| {
+            std::io::Error::other("application reference fixture directory is not configured")
+        })?;
+        std::fs::write(path, contents)
     }
 
     /// Path to the second private DinD socket when the harness has a second engine.

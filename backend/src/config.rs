@@ -110,6 +110,10 @@ pub struct Config {
     #[serde(default)]
     pub compose_sources: Vec<ComposeSource>,
 
+    /// Opt-in bounded providers for application references.
+    #[serde(default)]
+    pub application_reference_sources: Vec<ApplicationReferenceSource>,
+
     /// Opt-in Traefik labels or read-only NPM route exports from the default engine.
     #[serde(default)]
     pub proxy_route_sources: Vec<ProxyRouteSource>,
@@ -154,6 +158,29 @@ pub struct ComposeSource {
     pub active_profiles: Vec<String>,
 }
 
+/// One explicitly selected environment key or mounted JSON pointer.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationReferenceSource {
+    pub engine_id: String,
+    pub project: String,
+    pub service: String,
+    pub reference_id: String,
+    pub kind: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub pointer: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub network: Option<String>,
+    #[serde(default)]
+    pub expected_host: Option<String>,
+    #[serde(default)]
+    pub target_container: Option<String>,
+}
+
 /// One explicitly configured reverse-proxy source on the default Docker engine.
 #[derive(Debug, Serialize, Deserialize, Validate, Clone)]
 pub struct ProxyRouteSource {
@@ -161,6 +188,9 @@ pub struct ProxyRouteSource {
     pub provider: String,
     #[serde(default)]
     pub path: Option<String>,
+    /// Read-only directory containing rendered NPM proxy-host files.
+    #[serde(default)]
+    pub config_dir: Option<String>,
     /// Docker network used for conservative NPM target matching.
     #[serde(default)]
     pub network: Option<String>,
@@ -536,6 +566,12 @@ impl Config {
                 ))
             })?;
         }
+        if let Ok(sources) = std::env::var("DOCKER_WEB_APPLICATION_REFERENCE_SOURCES") {
+            config.application_reference_sources = serde_json::from_str(&sources).map_err(|error| {
+                let _ = error;
+                ConfigError::ValidationError("DOCKER_WEB_APPLICATION_REFERENCE_SOURCES must be a valid JSON array of application reference sources".into())
+            })?;
+        }
         if let Ok(sources) = std::env::var("DOCKER_WEB_PROXY_ROUTE_SOURCES") {
             config.proxy_route_sources = serde_json::from_str(&sources).map_err(|error| {
                 ConfigError::ValidationError(format!(
@@ -587,6 +623,51 @@ impl Config {
                 .map(|host| host.id.as_str())
                 .collect()
         };
+        let mut reference_source_ids = std::collections::HashSet::new();
+        if config.application_reference_sources.len() > 32
+            || config.application_reference_sources.iter().any(|source| {
+                let base_valid = engine_ids.contains(&source.engine_id.as_str())
+                    && valid_compose_identifier(&source.project)
+                    && valid_compose_identifier(&source.service)
+                    && valid_reference_id(&source.reference_id)
+                    && source.network.as_deref().is_none_or(|name| {
+                        !name.is_empty() && name.len() <= 255 && name.is_ascii()
+                    })
+                    && (source.expected_host.is_some() == source.target_container.is_some())
+                    && source
+                        .expected_host
+                        .as_deref()
+                        .is_none_or(valid_reference_host)
+                    && source.target_container.as_deref().is_none_or(|name| {
+                        !name.is_empty() && name.len() <= 255 && !name.starts_with('/')
+                    });
+                let kind_valid =
+                    match source.kind.as_str() {
+                        "mounted_json" => {
+                            source.path.as_deref().is_some_and(|path| {
+                                path.len() <= 512 && Path::new(path).is_absolute()
+                            }) && source.pointer.as_deref().is_some_and(valid_json_pointer)
+                                && source.key.is_none()
+                        }
+                        "environment" => {
+                            source.key.as_deref().is_some_and(valid_environment_key)
+                                && source.path.is_none()
+                                && source.pointer.is_none()
+                        }
+                        _ => false,
+                    };
+                let identity = (
+                    source.engine_id.clone(),
+                    source.project.clone(),
+                    source.service.clone(),
+                    source.kind.clone(),
+                    source.reference_id.clone(),
+                );
+                !base_valid || !kind_valid || !reference_source_ids.insert(identity)
+            })
+        {
+            return Err(ConfigError::ValidationError("Application reference sources must be valid, unique, configured Engine selectors and no more than 32 sources".into()));
+        }
         let mut listener_source_engines = std::collections::HashSet::new();
         if config.host_listener_sources.iter().any(|source| {
             let engine_id = if source.engine_id == "default" {
@@ -671,8 +752,17 @@ impl Config {
                     .path
                     .as_deref()
                     .is_some_and(|path| path.len() > 512 || !Path::new(path).is_absolute())
-                || (source.provider == "nginx_proxy_manager" && source.path.is_none())
-                || (source.provider == "traefik" && source.path.is_some())
+                || (source.provider == "nginx_proxy_manager"
+                    && (source.path.is_some() == source.config_dir.is_some()))
+                || (source.provider == "nginx_proxy_manager"
+                    && source.config_dir.is_some()
+                    && (source.proxy_id.is_none() || source.network.is_none()))
+                || source
+                    .config_dir
+                    .as_deref()
+                    .is_some_and(|path| path.len() > 512 || !Path::new(path).is_absolute())
+                || (source.provider == "traefik"
+                    && (source.path.is_some() || source.config_dir.is_some()))
                 || (source.provider == "traefik" && source.network.is_some())
                 || (source.provider == "traefik" && source.proxy_id.is_none())
                 || source
@@ -687,6 +777,25 @@ impl Config {
             return Err(ConfigError::ValidationError(
                 "Proxy route sources require a supported provider and a safe source path".into(),
             ));
+        }
+        let npm_sources = config
+            .proxy_route_sources
+            .iter()
+            .filter(|source| source.provider == "nginx_proxy_manager")
+            .collect::<Vec<_>>();
+        let mut identity_sources = std::collections::HashMap::<&str, (usize, bool)>::new();
+        for source in &npm_sources {
+            let entry = identity_sources
+                .entry(source.proxy_id.as_deref().unwrap_or("nginx-proxy-manager"))
+                .or_default();
+            entry.0 += 1;
+            entry.1 |= source.config_dir.is_some();
+        }
+        if identity_sources
+            .values()
+            .any(|(count, has_directory)| *count > 1 && *has_directory)
+        {
+            return Err(ConfigError::ValidationError("Nginx Proxy Manager proxy identities must be unique when a directory source is configured".into()));
         }
         if config
             .proxy_route_sources
@@ -732,6 +841,61 @@ fn valid_compose_identifier(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+fn valid_reference_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
+fn valid_environment_key(value: &str) -> bool {
+    (1..=128).contains(&value.len())
+        && value.is_ascii()
+        && (value.as_bytes()[0].is_ascii_alphabetic() || value.as_bytes()[0] == b'_')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn valid_json_pointer(value: &str) -> bool {
+    if value.is_empty() {
+        return true;
+    }
+    if !value.starts_with('/') {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'~' {
+            if i + 1 >= bytes.len() || !matches!(bytes[i + 1], b'0' | b'1') {
+                return false;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn valid_reference_host(value: &str) -> bool {
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    value.len() <= 253
+        && value.is_ascii()
+        && value.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.as_bytes()[0].is_ascii_alphanumeric()
+                && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 fn valid_compose_profile(value: &str) -> bool {
