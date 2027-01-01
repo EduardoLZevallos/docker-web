@@ -374,3 +374,183 @@ fn load_with_invalid_yaml_returns_yaml_error() {
     // THEN a YAML error is returned
     assert!(matches!(result, Err(ConfigError::YamlError(_))));
 }
+
+#[test_log::test]
+fn load_with_traefik_source_missing_proxy_id_returns_validation_error() {
+    // GIVEN an opt-in Traefik source without its required stable proxy identity
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        proxy_route_sources:
+          - provider: traefik
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN the config loader validates the source
+    let result = Config::load(config_path);
+
+    // THEN route identity is rejected before any source is collected
+    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+}
+
+#[test_log::test]
+fn load_with_traefik_source_defaults_exposed_by_default_to_true() {
+    // GIVEN a valid Traefik source with a stable identity and no override
+    let config_content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        proxy_route_sources:
+          - provider: traefik
+            proxy_id: traefik-main
+    "#;
+    let (_dir, config_path) = create_test_config(config_content);
+
+    // WHEN the config loader reads the source
+    let config = Config::load(config_path).expect("valid Traefik source");
+
+    // THEN Traefik's documented exposedByDefault behavior has a compatible default
+    assert!(config.proxy_route_sources[0].exposed_by_default);
+}
+
+#[test_log::test]
+fn load_with_invalid_exposure_lan_scope_returns_validation_error() {
+    // GIVEN an exposure CIDR with an invalid engine key or address family prefix
+    for (engine, cidr) in [
+        ("invalid engine", "198.18.48.0/24"),
+        ("default", "198.18.48.0/33"),
+        ("default", "fd00::/129"),
+    ] {
+        let content = format!(
+            r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        docker_hosts:
+          - id: alpha
+            name: Alpha
+            endpoint: "unix:///var/run/docker-alpha.sock"
+        exposure_lan_networks:
+          - engine_id: {engine}
+            cidr: "{cidr}"
+        "#
+        );
+        let (_dir, config_path) = create_test_config(&content);
+
+        // WHEN the config loader validates the scope
+        let result = Config::load(config_path);
+
+        // THEN the entry cannot classify a binding on this engine
+        assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+    }
+}
+
+#[test_log::test]
+fn load_with_actual_engine_exposure_keys_returns_config() {
+    // GIVEN exposure settings keyed to an explicit configured Engine ID
+    let content = r#"
+        discovery_interval: 30
+        docker_socket_path: "/var/run/docker.sock"
+        docker_timeout_seconds: 30
+        bind_address: "127.0.0.1:8080"
+        frontend_theme: "light"
+        docker_hosts:
+          - id: alpha
+            name: Alpha
+            endpoint: "unix:///var/run/docker-alpha.sock"
+        exposure_lan_networks:
+          - engine_id: alpha
+            cidr: "192.168.1.0/24"
+        proxy_route_visibility:
+          - engine_id: alpha
+            provider: traefik
+            proxy_id: edge
+            route_id: app
+            visibility: public
+          - engine_id: alpha
+            provider: traefik
+            proxy_id: edge
+            route_id: app
+            visibility: lan_only
+    "#;
+    let (_dir, config_path) = create_test_config(content);
+
+    // WHEN the config loader validates the host-scoped settings
+    let config = Config::load(config_path).expect("actual Engine IDs should be accepted");
+
+    // THEN both exposure settings retain their explicit Engine key
+    assert_eq!(config.exposure_lan_networks[0].engine_id, "alpha");
+    assert_eq!(config.proxy_route_visibility[0].engine_id, "alpha");
+    assert_eq!(config.proxy_route_visibility.len(), 2);
+}
+
+#[test_log::test]
+fn load_with_npm_directory_source_enforces_xor_provider_and_identity_rules() {
+    // GIVEN otherwise valid configs with directory source shape variations
+    let base = "discovery_interval: 30\ndocker_socket_path: /var/run/docker.sock\ndocker_timeout_seconds: 120\nbind_address: 127.0.0.1:8080\nfrontend_theme: light\n";
+    let cases = [
+        (
+            "  - provider: nginx_proxy_manager\n    proxy_id: npm-main\n    network: frontend\n",
+            false,
+        ),
+        (
+            "  - provider: nginx_proxy_manager\n    proxy_id: npm-main\n    network: frontend\n    path: /export.json\n    config_dir: /conf\n",
+            false,
+        ),
+        (
+            "  - provider: traefik\n    proxy_id: traefik-main\n    config_dir: /conf\n",
+            false,
+        ),
+        (
+            "  - provider: nginx_proxy_manager\n    config_dir: /conf\n",
+            false,
+        ),
+        (
+            "  - provider: nginx_proxy_manager\n    proxy_id: npm-main\n    network: frontend\n    config_dir: /conf\n",
+            true,
+        ),
+    ];
+    for (sources, valid) in cases {
+        let content = format!("{base}proxy_route_sources:\n{sources}");
+        let (_dir, config_path) = create_test_config(&content);
+        // WHEN configuration validation runs
+        let result = Config::load(config_path);
+        // THEN only exactly one NPM source form with explicit directory identity validates
+        assert_eq!(
+            result.is_ok(),
+            valid,
+            "unexpected config result for {sources}"
+        );
+    }
+}
+
+#[test_log::test]
+fn load_with_directory_and_json_sources_sharing_effective_npm_identity_rejects_config() {
+    // GIVEN a directory source and a legacy JSON source that uses the same effective identity
+    let content = r#"
+        discovery_interval: 30
+        docker_socket_path: /var/run/docker.sock
+        docker_timeout_seconds: 120
+        bind_address: 127.0.0.1:8080
+        frontend_theme: light
+        proxy_route_sources:
+          - provider: nginx_proxy_manager
+            path: /export.json
+          - provider: nginx_proxy_manager
+            proxy_id: nginx-proxy-manager
+            network: frontend
+            config_dir: /conf
+    "#;
+    let (_dir, config_path) = create_test_config(content);
+    // WHEN configuration validation runs
+    let result = Config::load(config_path);
+    // THEN the source switch cannot create ambiguous NPM route identity
+    assert!(matches!(result, Err(ConfigError::ValidationError(_))));
+}

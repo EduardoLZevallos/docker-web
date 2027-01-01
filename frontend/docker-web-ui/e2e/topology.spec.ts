@@ -682,3 +682,52 @@ test.describe('real Docker topology rendered through the real backend', () => {
     ).toBeVisible();
   });
 });
+
+test('named_volume_shared_across_containers_and_stopped_mounts_remain_visible', async ({ page, docker }) => {
+  // GIVEN one named volume shared at two destinations, plus bind and tmpfs mounts and a stopped user.
+  const volume = await docker.createVolume('shared-data');
+  const unmounted = await docker.createVolume('unmounted-data');
+  const first = await docker.createContainer('volume-reader', {
+    mounts: [`type=volume,source=${volume},target=/data,readonly`, 'type=bind,source=/tmp,target=/host-data,readonly', 'type=tmpfs,target=/cache'],
+  });
+  const second = await docker.createContainer('volume-writer', {
+    mounts: [`type=volume,source=${volume},target=/backup`],
+  });
+  const stopped = await docker.createContainer('volume-stopped', {
+    mounts: [`type=volume,source=${volume},target=/saved`],
+  });
+  docker.stop(stopped);
+
+  // WHEN the real UI loads the inventory.
+  await openApp(page);
+  const response = await page.request.get('/api/topology');
+  const topology = await response.json() as { volumes: Array<{ id: string; name: string }>; containers: Array<{ id: string; state: string; mounts: Array<{ kind: string; destination: string; read_only: boolean | null }> }>; networks: Array<{ id: string }>; edges: Array<{ source: string; target: string; kind: string; destination: string }> };
+
+  // THEN verified named-volume edges retain each destination and bind/tmpfs sources stay private details.
+  expect(topology.volumes.some((item) => item.name === volume)).toBeTruthy();
+  const userIds = new Set([first.id, second.id, stopped.id]);
+  const mounts = topology.edges.filter((edge) => edge.kind === 'mount' && edge.target === volume);
+  expect(mounts.filter((edge) => userIds.has(edge.source)).map((edge) => edge.destination).sort()).toEqual(['/backup', '/data', '/saved']);
+  expect(topology.containers.find((container) => container.id === first.id)?.mounts.map((mount) => mount.kind)).toEqual(expect.arrayContaining(['volume', 'bind', 'tmpfs']));
+  expect(JSON.stringify(topology)).not.toContain('/var/lib/docker/volumes/');
+  expect(topology.containers.find((container) => container.id === first.id)?.mounts[0]).not.toHaveProperty('source');
+  expect(topology.containers.find((container) => container.id === first.id)?.mounts[0]).not.toHaveProperty('options');
+  const containerIds = new Set(topology.containers.map((container) => container.id));
+  const networkIds = new Set(topology.networks.map((network) => network.id));
+  const volumeIds = new Set(topology.volumes.map((item) => item.id));
+  for (const edge of topology.edges) {
+    if (edge.kind === 'mount') { expect(containerIds.has(edge.source)).toBeTruthy(); expect(volumeIds.has(edge.target)).toBeTruthy(); }
+    else if (edge.kind === 'membership') { expect(containerIds.has(edge.source) || containerIds.has(edge.target)).toBeTruthy(); expect(networkIds.has(edge.source) || networkIds.has(edge.target)).toBeTruthy(); }
+  }
+  expect(topology.containers.find((container) => container.id === stopped.id)?.state).toBe('exited');
+  await listButton(page, 'container', first.id).click();
+  await expect(page.getByTestId('details-container-mounts')).toContainText('/host-data');
+  await expect(page.getByTestId('details-container-mounts')).toContainText('Read-only');
+  await page.getByTestId(`node-select-volume-${volume}`).click();
+  await expect(page.getByTestId('details-panel')).toContainText('/backup');
+  await expect(page.getByTestId('details-panel')).toContainText('/saved');
+  await page.getByTestId('search-input').fill(volume);
+  await expect(page.getByTestId(`node-select-volume-${volume}`)).toBeVisible();
+  await expect(page.getByTestId('details-panel')).toContainText('/backup');
+  await expect(page.getByTestId('topology-list-containers')).toContainText('volume-reader');
+});

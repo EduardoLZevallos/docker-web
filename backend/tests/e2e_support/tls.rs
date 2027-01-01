@@ -38,11 +38,18 @@ fn tls_config(endpoint: String, cert_dir: &Path, missing_client_credentials: boo
                 }),
             }),
         }],
+        application_reference_sources: Vec::new(),
         docker_timeout_seconds: 10,
         bind_address: "127.0.0.1:0".into(),
         frontend_theme: "light".into(),
         demo_mode: false,
         compose_sources: Vec::new(),
+        proxy_route_sources: Vec::new(),
+        proxy_route_visibility: Vec::new(),
+        exposure_lan_networks: Vec::new(),
+        host_listener_sources: Vec::new(),
+        host_listener_hints: Vec::new(),
+        host_listener_estimates_enabled: false,
         auth: None,
     }
 }

@@ -204,7 +204,7 @@ pub async fn require_session(
     Ok(response)
 }
 
-fn session_valid(request: &HttpRequest, sessions: &Sessions) -> bool {
+pub(crate) fn session_valid(request: &HttpRequest, sessions: &Sessions) -> bool {
     let Some(cookie) = request
         .cookie(COOKIE_NAME)
         .filter(|cookie| canonical_token(cookie.value()))
@@ -216,6 +216,25 @@ fn session_valid(request: &HttpRequest, sessions: &Sessions) -> bool {
     };
     map.retain(|_, expires| *expires > Instant::now());
     map.contains_key(cookie.value())
+}
+
+/// Copy a validated session token for long-lived stream tasks.
+pub(crate) fn session_token(request: &HttpRequest) -> Option<String> {
+    request
+        .cookie(COOKIE_NAME)
+        .map(|cookie| cookie.value().to_owned())
+}
+
+/// Check a copied session token without retaining an Actix request in a worker.
+pub(crate) fn session_token_valid(token: &str, sessions: &Sessions) -> bool {
+    if !canonical_token(token) {
+        return false;
+    }
+    let Ok(mut map) = sessions.tokens.lock() else {
+        return false;
+    };
+    map.retain(|_, expires| *expires > Instant::now());
+    map.contains_key(token)
 }
 fn same_origin(request: &HttpRequest, configured_origin: Option<&str>) -> bool {
     let Some(origin) = request
