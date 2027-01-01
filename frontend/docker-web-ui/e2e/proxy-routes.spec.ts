@@ -192,6 +192,13 @@ test('proxy_routes_configured_providers_show_attribution_and_link_only_resolved_
     await expect(routePath).toHaveAttribute('aria-pressed', 'true');
     await expect(networkFilter).toHaveValue(selectedNetwork);
 
+    // A topology search can hide the backend even while the route is listed.
+    await page.getByTestId('search-input').fill('no-matching-backend');
+    await expect(routePath).toHaveCount(0);
+    await expect(routes.getByText('traefik-routes.example.test', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Clear search' }).click();
+    await expect(routePath).toHaveAttribute('aria-pressed', 'true');
+
     const topologyPath = '**/api/topology';
     await page.route(topologyPath, (request) => request.fulfill({ status: 503, json: { error: 'Docker unavailable' } }));
     try {
