@@ -326,7 +326,8 @@ async fn given_mounted_npm_config_directory_when_files_change_then_routes_and_co
     E2eHarness::run_with_overrides(overrides, |h| {
         Box::pin(async move {
             fixtures::ensure_image(h).await;
-            let target_id = create_proxy_target(h, "npm-config-target", HashMap::new()).await;
+            let target_id =
+                create_proxy_target(h, "npm-config-target", "bridge", HashMap::new()).await;
             let inspect = fixtures::inspect(h, &target_id).await;
             let address = inspect
                 .network_settings
