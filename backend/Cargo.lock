@@ -870,6 +870,7 @@ dependencies = [
  "log",
  "rand 0.10.5",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",

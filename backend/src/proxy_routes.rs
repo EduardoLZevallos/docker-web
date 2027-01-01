@@ -1,4 +1,6 @@
 //! Read-only, opt-in reverse proxy route projection.
+
+mod npm_config;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -113,6 +115,12 @@ pub struct ProxyRouteSourceStatus {
     pub observed_at: Option<String>,
     /// Fixed, sanitized source diagnostic.
     pub diagnostic: Option<String>,
+    /// Candidate rendered files observed by a directory scan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_seen: Option<usize>,
+    /// Candidate rendered files skipped as unsupported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files_skipped: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +179,8 @@ pub fn collect(
                         state: "unavailable".into(),
                         observed_at: None,
                         diagnostic: Some("Default Docker engine inventory is unavailable.".into()),
+                        files_seen: None,
+                        files_skipped: None,
                     });
                     continue;
                 }
@@ -191,19 +201,27 @@ pub fn collect(
                     state: if found { "fresh" } else { "empty" }.into(),
                     observed_at: None,
                     diagnostic: None,
+                    files_seen: None,
+                    files_skipped: None,
                 });
             }
             "nginx_proxy_manager" => {
                 let path = source.path.as_deref().unwrap_or_default();
-                let (found_routes, status) = collect_npm(
-                    path,
-                    containers,
-                    networks,
-                    source.proxy_id.as_deref().unwrap_or("nginx-proxy-manager"),
-                    source.network.as_deref(),
-                    visibility,
-                    engine_id,
-                );
+                let (found_routes, status) = if let Some(directory) = source.config_dir.as_deref() {
+                    collect_npm_directory(
+                        directory, source, containers, networks, visibility, engine_id,
+                    )
+                } else {
+                    collect_npm(
+                        path,
+                        containers,
+                        networks,
+                        source.proxy_id.as_deref().unwrap_or("nginx-proxy-manager"),
+                        source.network.as_deref(),
+                        visibility,
+                        engine_id,
+                    )
+                };
                 routes.extend(found_routes);
                 statuses.push(status);
             }
@@ -297,6 +315,8 @@ fn collect_npm(
         state: state.into(),
         observed_at: None,
         diagnostic: Some(diagnostic.into()),
+        files_seen: None,
+        files_skipped: None,
     };
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -374,132 +394,21 @@ fn collect_npm(
         );
     }
     let stale = now - observed > time::Duration::minutes(15);
-    let source_has_rows = !export.proxy_hosts.is_empty();
-    let id_counts: HashMap<String, usize> = export
-        .proxy_hosts
-        .iter()
-        .filter_map(|row| safe_id(&row.id))
-        .fold(HashMap::new(), |mut counts, id| {
-            *counts.entry(id).or_default() += 1;
-            counts
-        });
-    let mut routes = Vec::new();
-    let mut valid_rows = 0;
-    for host in export.proxy_hosts {
-        let Some(id) = safe_id(&host.id) else {
-            continue;
-        };
-        if !valid_domains(&host.domain_names)
-            || !valid_dns_or_ip(&host.forward_host)
-            || !matches!(host.forward_scheme.as_str(), "http" | "https")
-            || host.forward_port == 0
-            || host.path.as_deref().is_some_and(|path| {
-                path.len() > 256 || !path.starts_with('/') || path.contains(['?', '#'])
-            })
-        {
-            continue;
-        }
-        valid_rows += 1;
-        let mut seen_hostnames = HashSet::new();
-        let mut hostnames = host
-            .domain_names
-            .into_iter()
-            .map(|hostname| hostname.to_ascii_lowercase())
-            .filter(|hostname| seen_hostnames.insert(hostname.clone()))
-            .collect::<Vec<_>>();
-        hostnames.sort_unstable();
-        let mut resolved = if host.enabled {
-            resolve(
-                &host.forward_host,
-                host.forward_port,
-                network,
-                containers,
-                networks,
-            )
-        } else {
-            ResolveResult {
-                resolution: "unresolved".into(),
-                container: None,
-                network_name: network.map(str::to_owned),
-                network_id: None,
-            }
-        };
-        let duplicate_id = id_counts.get(&id).is_some_and(|count| *count > 1);
-        let published_lookup_allowed = host.forward_host.parse::<IpAddr>().is_ok();
-        let visibility_conflict =
-            visibility_conflicts(visibility, engine_id, "nginx_proxy_manager", proxy_id, &id);
-        if duplicate_id {
-            resolved.resolution = "ambiguous".into();
-            resolved.container = None;
-            resolved.network_id = None;
-        }
-        let resolution = resolved.resolution;
-        let (container_id, container_name) = resolved
-            .container
-            .map_or((None, None), |(id, name)| (Some(id), Some(name)));
-        let network_name = resolved.network_name;
-        routes.push(ProxyRoute {
-            engine_id: engine_id.into(),
-            id: id.clone(),
-            provider: "nginx_proxy_manager".into(),
-            proxy_id: proxy_id.into(),
-            hostnames,
-            upstream: ProxyUpstream {
-                scheme: host.forward_scheme,
-                host: host.forward_host,
-                port: host.forward_port,
-            },
-            source: source_label.clone(),
-            freshness: if stale { "stale" } else { "fresh" }.into(),
-            enabled: host.enabled,
-            resolution,
-            container_id,
-            container_name,
-            network_name,
-            backend: None,
-            published_lookup_allowed,
-            matched_network_id: resolved.network_id,
-            diagnostic: if visibility_conflict {
-                Some("Conflicting configured visibility intent; route classification remains unknown.".into())
-            } else { duplicate_id
-                .then(|| "Duplicate route identifier in source export.".into())
-                .or_else(|| {
-                    host.path
-                        .map(|_| "Path-based route; path is omitted from the topology view.".into())
-                        .or_else(|| {
-                            network.is_none().then(|| {
-                        "No Docker network is configured for conservative NPM target matching."
-                            .into()
-                    })
-                        })
-                }) },
-            visibility: (!duplicate_id && !visibility_conflict)
-                .then(|| {
-                    visibility_value(visibility, engine_id, "nginx_proxy_manager", proxy_id, &id)
-                })
-                .flatten(),
-        });
-    }
-    let status = ProxyRouteSourceStatus {
-        engine_id: engine_id.into(),
-        provider: "nginx_proxy_manager".into(),
-        proxy_id: Some(proxy_id.into()),
-        source: source_label,
-        state: if valid_rows == 0 && source_has_rows {
-            "invalid"
-        } else if stale {
-            "stale"
-        } else if valid_rows == 0 {
-            "empty"
-        } else {
-            "fresh"
-        }
-        .into(),
-        observed_at: Some(export.generated_at),
-        diagnostic: (valid_rows == 0 && source_has_rows)
-            .then(|| "Export contains no valid proxy host rows.".into()),
-    };
-    (routes, status)
+    project_npm_hosts(
+        export.proxy_hosts,
+        NpmProjection {
+            containers,
+            networks,
+            proxy_id,
+            network,
+            visibility,
+            engine_id,
+            source_label,
+            stale,
+            observed_at: export.generated_at,
+            file_counts: None,
+        },
+    )
 }
 
 fn collect_traefik(
@@ -1105,6 +1014,241 @@ fn parse_safe_target(url: &str) -> Option<(String, String, Option<u16>)> {
         host,
         parsed.port().or_else(|| parsed.port_or_known_default()),
     ))
+}
+
+fn collect_npm_directory(
+    directory: &str,
+    source: &ProxyRouteSource,
+    containers: &[ContainerInfo],
+    networks: &[NetworkInfo],
+    visibility: &[ProxyRouteVisibility],
+    engine_id: &str,
+) -> (Vec<ProxyRoute>, ProxyRouteSourceStatus) {
+    let proxy_id = source.proxy_id.as_deref().unwrap_or("nginx-proxy-manager");
+    let source_label = format!("Nginx Proxy Manager config directory ({proxy_id})");
+    let failed = |state: &str, diagnostic: &str| {
+        (
+            Vec::new(),
+            ProxyRouteSourceStatus {
+                engine_id: engine_id.into(),
+                provider: "nginx_proxy_manager".into(),
+                proxy_id: Some(proxy_id.into()),
+                source: source_label.clone(),
+                state: state.into(),
+                observed_at: None,
+                diagnostic: Some(diagnostic.into()),
+                files_seen: None,
+                files_skipped: None,
+            },
+        )
+    };
+    let scan = match npm_config::scan(directory) {
+        Ok(scan) => scan,
+        Err(npm_config::Failure::Unavailable) => {
+            return failed(
+                "unavailable",
+                "Configured proxy directory could not be read consistently.",
+            );
+        }
+        Err(npm_config::Failure::Invalid) => {
+            return failed(
+                "invalid",
+                "Configured proxy directory exceeds its processing limits.",
+            );
+        }
+    };
+    let generated_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let hosts = scan
+        .records
+        .into_iter()
+        .map(|record| NpmProxyHost {
+            id: serde_json::Value::String(record.id),
+            enabled: true,
+            domain_names: record.domains,
+            forward_scheme: record.scheme,
+            forward_host: record
+                .host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned(),
+            forward_port: record.port,
+            path: None,
+        })
+        .collect();
+    project_npm_hosts(
+        hosts,
+        NpmProjection {
+            containers,
+            networks,
+            proxy_id,
+            network: source.network.as_deref(),
+            visibility,
+            engine_id,
+            source_label,
+            stale: false,
+            observed_at: generated_at,
+            file_counts: Some((scan.seen, scan.skipped)),
+        },
+    )
+}
+
+struct NpmProjection<'a> {
+    containers: &'a [ContainerInfo],
+    networks: &'a [NetworkInfo],
+    proxy_id: &'a str,
+    network: Option<&'a str>,
+    visibility: &'a [ProxyRouteVisibility],
+    engine_id: &'a str,
+    source_label: String,
+    stale: bool,
+    observed_at: String,
+    file_counts: Option<(usize, usize)>,
+}
+
+fn project_npm_hosts(
+    hosts: Vec<NpmProxyHost>,
+    projection: NpmProjection<'_>,
+) -> (Vec<ProxyRoute>, ProxyRouteSourceStatus) {
+    let NpmProjection {
+        containers,
+        networks,
+        proxy_id,
+        network,
+        visibility,
+        engine_id,
+        source_label,
+        stale,
+        observed_at,
+        file_counts,
+    } = projection;
+    let source_has_rows = !hosts.is_empty();
+    let id_counts = hosts.iter().filter_map(|row| safe_id(&row.id)).fold(
+        HashMap::<String, usize>::new(),
+        |mut counts, id| {
+            *counts.entry(id).or_default() += 1;
+            counts
+        },
+    );
+    let mut routes = Vec::new();
+    let mut valid_rows = 0;
+    let mut skipped_rows = 0;
+    for host in hosts {
+        let Some(id) = safe_id(&host.id) else {
+            skipped_rows += 1;
+            continue;
+        };
+        if !valid_domains(&host.domain_names)
+            || !valid_dns_or_ip(&host.forward_host)
+            || !matches!(host.forward_scheme.as_str(), "http" | "https")
+            || host.forward_port == 0
+            || host.path.as_deref().is_some_and(|path| {
+                path.len() > 256 || !path.starts_with('/') || path.contains(['?', '#'])
+            })
+        {
+            skipped_rows += 1;
+            continue;
+        }
+        valid_rows += 1;
+        let mut seen_hostnames = HashSet::new();
+        let mut hostnames = host
+            .domain_names
+            .into_iter()
+            .map(|hostname| hostname.to_ascii_lowercase())
+            .filter(|hostname| seen_hostnames.insert(hostname.clone()))
+            .collect::<Vec<_>>();
+        hostnames.sort_unstable();
+        let mut resolved = if host.enabled {
+            resolve(
+                &host.forward_host,
+                host.forward_port,
+                network,
+                containers,
+                networks,
+            )
+        } else {
+            ResolveResult {
+                resolution: "unresolved".into(),
+                container: None,
+                network_name: network.map(str::to_owned),
+                network_id: None,
+            }
+        };
+        let duplicate_id = id_counts.get(&id).is_some_and(|count| *count > 1);
+        let published_lookup_allowed = host.forward_host.parse::<IpAddr>().is_ok();
+        let visibility_conflict =
+            visibility_conflicts(visibility, engine_id, "nginx_proxy_manager", proxy_id, &id);
+        if duplicate_id {
+            resolved.resolution = "ambiguous".into();
+            resolved.container = None;
+            resolved.network_id = None;
+        }
+        let resolution = resolved.resolution;
+        let (container_id, container_name) = resolved
+            .container
+            .map_or((None, None), |(id, name)| (Some(id), Some(name)));
+        let network_name = resolved.network_name;
+        routes.push(ProxyRoute {
+            engine_id: engine_id.into(), id: id.clone(), provider: "nginx_proxy_manager".into(), proxy_id: proxy_id.into(), hostnames,
+            upstream: ProxyUpstream { scheme: host.forward_scheme, host: host.forward_host, port: host.forward_port },
+            source: source_label.clone(), freshness: if stale { "stale" } else { "fresh" }.into(), enabled: host.enabled,
+            resolution, container_id, container_name, network_name, backend: None, published_lookup_allowed,
+            matched_network_id: resolved.network_id,
+            diagnostic: if visibility_conflict { Some("Conflicting configured visibility intent; route classification remains unknown.".into()) }
+                else if duplicate_id { Some("Duplicate route identifier in source export.".into()) }
+                else if host.path.is_some() { Some("Path-based route; path is omitted from the topology view.".into()) }
+                else { network.is_none().then(|| "No Docker network is configured for conservative NPM target matching.".into()) },
+            visibility: (!duplicate_id && !visibility_conflict).then(|| visibility_value(visibility, engine_id, "nginx_proxy_manager", proxy_id, &id)).flatten(),
+        });
+    }
+    let effective_skipped = file_counts.map_or(0, |(_, skipped)| skipped) + skipped_rows;
+    let (state, diagnostic) = if file_counts.is_some() {
+        let candidates = file_counts.map_or(0, |(seen, _)| seen);
+        let state = if candidates == 0 {
+            "empty"
+        } else if valid_rows == 0 {
+            "invalid"
+        } else {
+            "fresh"
+        };
+        (
+            state,
+            (effective_skipped > 0 && valid_rows > 0)
+                .then(|| {
+                    "Some rendered proxy files were skipped because their routing is unsupported."
+                        .into()
+                })
+                .or_else(|| {
+                    (state == "invalid")
+                        .then(|| "No supported default-root proxy hosts were found.".into())
+                }),
+        )
+    } else if valid_rows == 0 && source_has_rows {
+        (
+            "invalid",
+            Some("Export contains no valid proxy host rows.".into()),
+        )
+    } else if stale {
+        ("stale", None)
+    } else if valid_rows == 0 {
+        ("empty", None)
+    } else {
+        ("fresh", None)
+    };
+    let counts = file_counts.map(|(seen, _)| (seen, effective_skipped));
+    let status = ProxyRouteSourceStatus {
+        engine_id: engine_id.into(),
+        provider: "nginx_proxy_manager".into(),
+        proxy_id: Some(proxy_id.into()),
+        source: source_label,
+        state: state.into(),
+        observed_at: Some(observed_at),
+        diagnostic,
+        files_seen: counts.map(|value| value.0),
+        files_skipped: counts.map(|value| value.1),
+    };
+    (routes, status)
 }
 
 #[cfg(test)]

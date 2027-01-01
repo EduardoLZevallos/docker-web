@@ -613,6 +613,42 @@ environment overrides.
 {"schema_version":1,"generated_at":"2026-12-11T12:00:00Z","proxy_hosts":[{"id":12,"enabled":true,"domain_names":["app.example.test"],"forward_scheme":"http","forward_host":"172.20.0.4","forward_port":8080}]}
 ```
 
+Alternatively, NPM can be read directly from a directory of rendered proxy-host
+files. Configure exactly one of `path` or `config_dir`; directory sources require
+explicit `proxy_id` and `network`:
+
+```yaml
+proxy_route_sources:
+  - provider: nginx_proxy_manager
+    proxy_id: npm-main
+    network: frontend
+    config_dir: /run/docker-web/npm-proxy-host
+```
+
+Mount NPM's rendered `proxy_host` directory read-only. For example, add this to
+a Compose override and point `config_dir` at the target:
+
+```yaml
+services:
+  backend:
+    volumes:
+      - type: bind
+        source: ./npm-proxy-host
+        target: /run/docker-web/npm-proxy-host
+        read_only: true
+        bind:
+          create_host_path: false
+```
+
+Directory discovery considers only canonical positive decimal `<id>.conf` files
+and supports literal HTTP(S) upstreams using NPM's stock default `/` location.
+Custom routing, variables, redirects, regex locations, and non-stock proxy rules
+are skipped. Each scan is bounded to 4,000 directory entries, 2,000 candidates,
+256 KiB per file, and 4 MiB total. Source status includes `files_seen` and
+`files_skipped`, and `observed_at` is the completed scan time. A partial or
+racing scan is unavailable; unsupported candidates produce incomplete coverage
+when supported routes remain.
+
 Rows may also include a simple path, which is not returned. Credentials,
 queries, fragments, non-root URL paths, unknown schema fields, unsupported
 versions, and oversized exports are rejected. Exports older than 15 minutes are
