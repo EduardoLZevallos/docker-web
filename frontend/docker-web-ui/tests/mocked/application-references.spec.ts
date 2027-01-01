@@ -23,19 +23,20 @@ const topology: Topology = {
   hosts: [engine], timestamp: '2026-12-31T00:00:00Z',
 };
 
-async function mock(page: Page, payload: unknown): Promise<void> {
+async function mock(page: Page, readTopology: () => Topology): Promise<void> {
   await page.route('**/api/**', async (route) => {
     const path = new URL(route.request().url()).pathname;
     if (path === '/api/auth/status') await route.fulfill({ json: { enabled: false, authenticated: true } });
     else if (path === '/api/config') await route.fulfill({ json: { theme: 'light', demo_mode: false, discovery_interval: 3600 } });
-    else if (path === '/api/topology') await route.fulfill({ json: payload });
+    else if (path === '/api/topology') await route.fulfill({ json: readTopology() });
     else await route.abort();
   });
 }
 
 test('application_reference_layer_is_off_by_default_and_details_keep_provenance', async ({ page }) => {
-  // GIVEN a topology with two references from the selected container and an older payload shape
-  await mock(page, topology);
+  // GIVEN a topology with two references from one container
+  let currentTopology = topology;
+  await mock(page, () => currentTopology);
   await page.goto('/');
   const toggle = page.getByRole('checkbox', { name: 'Application references' });
 
@@ -49,4 +50,19 @@ test('application_reference_layer_is_off_by_default_and_details_keep_provenance'
   await page.getByTestId(`node-select-container-${web}`).click();
   await expect(page.getByTestId('application-references')).toContainText('database · label');
   await expect(page.getByTestId('application-references')).toContainText('cache · environment');
+
+  // WHEN Docker resolves the same reference to another visible target
+  currentTopology = {
+    ...topology,
+    application_references: [reference('database', 'label', cache), reference('cache', 'environment', db)],
+  };
+  await page.getByTestId('refresh-button').click();
+
+  // THEN each rendered edge follows its new target without hiding either container
+  await expect.poll(async () => (await readGraphSnapshot(page))?.edges
+    .filter((edge) => edge.kind === 'application_reference')
+    .map(({ label, targetInternalId }) => [label, targetInternalId])).toEqual([
+      ['database · label', `container:${cache}`],
+      ['cache · environment', `container:${db}`],
+    ]);
 });

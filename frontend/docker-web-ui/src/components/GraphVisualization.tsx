@@ -504,6 +504,11 @@ function applyGraphElements(
   for (const definition of definitions) {
     const existing = cy.getElementById(definition.data.id);
     if (existing.length > 0) {
+      if (definition.group === 'edges' &&
+          (existing.source().id() !== definition.data.source || existing.target().id() !== definition.data.target)) {
+        existing.move({ source: definition.data.source, target: definition.data.target });
+        structuralChange = true;
+      }
       if (definition.group === 'nodes' && (
         existing.data('group') !== definition.data.group ||
         existing.data('label') !== definition.data.label ||
