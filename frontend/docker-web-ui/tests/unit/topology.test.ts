@@ -149,6 +149,8 @@ test('filterTopology_cross_engine_ingress_scope_uses_backend_identity', () => {
   // THEN the route follows its backend scope and contributes classification to that container
   assert.equal(byHost.topology.proxy_routes.length, 1);
   assert.equal(byProject.topology.proxy_routes.length, 1);
+  assert.equal(byProject.topology.exposures[0]?.id, "ingress:web");
+  assert.equal(filterTopology(graph, "unrelated").topology.exposures.length, 0);
   assert.equal(byExposure.topology.proxy_routes.length, 1);
   const byNetwork = filterTopology(graph, '', { networkId: betaNetwork.id });
   assert.equal(byNetwork.topology.proxy_routes.length, 0);

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import type { Container, ProxyRoute, ProxyRouteSource } from '../types';
-import { composeProjectKey } from '../utils/topology';
+import { composeProjectKey, ingressRouteKey } from '../utils/topology';
 import './ProxyRoutesPanel.css';
 
 interface Props {
@@ -9,8 +9,8 @@ interface Props {
   containers: Container[];
   hostId: string;
   projectKey: string;
-  networkName: string;
-  networkHostId: string | null;
+  networkId: string;
+  availableIngressKeys: ReadonlySet<string>;
   inventoryAvailable: boolean;
   activeIngressKey: string | null;
   onShowPath: (route: ProxyRoute) => void;
@@ -43,20 +43,17 @@ function formatUpstream({ scheme, host, port }: ProxyRoute['upstream']): string 
   return `${scheme}://${address}${port ? `:${port}` : ''}`;
 }
 
-export default function ProxyRoutesPanel({ routes, sources, containers, hostId, projectKey, networkName, networkHostId, inventoryAvailable, activeIngressKey, onShowPath, onSelect }: Props) {
+export default function ProxyRoutesPanel({ routes, sources, containers, hostId, projectKey, networkId, availableIngressKeys, inventoryAvailable, activeIngressKey, onShowPath, onSelect }: Props) {
   const [hostnameSearch, setHostnameSearch] = useState('');
   const inventory = useMemo(() => new Map(containers.map((container) => [container.id, container])), [containers]);
-  const filtered = Boolean(hostId || projectKey || networkName);
+  const filtered = Boolean(hostId || projectKey || networkId);
   const visibleRoutes = filtered ? routes.filter((route) => {
-    const targetId = route.backend?.container_id ?? (route.backend === undefined && route.resolution === 'resolved' ? route.container_id : null);
+    const targetId = route.backend?.container_id ?? (route.backend === undefined && route.resolution === 'resolved' && route.freshness === 'fresh' ? route.container_id : null);
     const targetEngine = route.backend?.engine_id ?? route.engine_id;
     const container = targetId ? inventory.get(targetId) : undefined;
-    const networkMatches = !networkName || Boolean(
-      route.backend?.match_kind === 'docker_network_address' &&
-      route.backend.engine_id === networkHostId && route.network_name === networkName &&
-      route.backend.network_id && container && container.networks[networkName],
-    );
-    return (!hostId || targetEngine === hostId) &&
+    const networkMatches = !networkId || (route.backend?.match_kind === 'docker_network_address' &&
+      route.backend.network_id === networkId);
+    return (!hostId || (container && targetEngine === hostId)) &&
       (!projectKey || (container?.compose_project && composeProjectKey(container.host_id ?? null, container.compose_project) === projectKey)) &&
       networkMatches;
   }) : routes;
@@ -94,10 +91,8 @@ export default function ProxyRoutesPanel({ routes, sources, containers, hostId, 
                 const backendId = route.backend?.container_id ?? (route.backend === undefined && route.resolution === 'resolved' && route.freshness === 'fresh' ? route.container_id : null);
                 const container = backendId ? inventory.get(backendId) : undefined;
                 const selectable = inventoryAvailable && route.enabled && route.freshness === 'fresh' && route.resolution === 'resolved' && container && container.state === 'running';
-                const routeKey = JSON.stringify([route.engine_id, route.provider, route.proxy_id, route.id]);
-                const pathAvailable = inventoryAvailable && route.enabled && route.freshness === 'fresh'
-                  && route.hostnames.length > 0 && sources.some((source) => source.engine_id === route.engine_id
-                    && source.provider === route.provider && source.proxy_id === route.proxy_id && source.state === 'fresh');
+                const routeKey = ingressRouteKey(route);
+                const pathAvailable = availableIngressKeys.has(routeKey);
                 const rowKey = `${routeKey}:${index}`;
                 return (
                   <tr key={rowKey}>
