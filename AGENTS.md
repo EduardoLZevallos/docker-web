@@ -32,6 +32,23 @@ a small number of realistic E2E tests over a large suite of isolated unit tests.
 - Remove redundant tests; do not duplicate coverage.
 - Backend tests live in `backend/tests/`; frontend E2E tests use Playwright.
 
+### Mutation testing
+
+Run the complete backend mutation suite from the repository root:
+
+```sh
+DOCKER_WEB_E2E_RUNNER="$PWD/scripts/e2e_runner.py" \
+TMPDIR=/var/tmp \
+cargo mutants --manifest-path backend/Cargo.toml \
+  --config backend/.cargo/mutants-all.toml --jobs 1
+```
+
+This manual diagnostic requires `cargo-mutants` 27.1.0, Linux, Docker with
+privileged containers, Python 3.9+, and registry access on the first run. It
+includes the isolated E2E suite and can take hours; use one job to avoid Docker
+resource contention. See [mutation testing](docs/mutation-testing.md) for
+installation, the faster profile, and interpreting reports.
+
 ## Rust
 
 - `backend/` is the Rust project. Add dependencies with `cargo add <crate>`;
