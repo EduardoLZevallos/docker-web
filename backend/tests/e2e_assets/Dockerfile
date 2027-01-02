@@ -1,4 +1,4 @@
-FROM rust:1.100-bookworm AS build
+FROM rust:1.101-bookworm AS build
 WORKDIR /src
 COPY backend/Cargo.toml ./Cargo.toml
 COPY backend/Cargo.lock ./Cargo.lock
