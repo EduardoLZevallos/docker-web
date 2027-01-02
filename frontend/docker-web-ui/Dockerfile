@@ -14,7 +14,7 @@ COPY frontend/docker-web-ui/public ./public
 COPY frontend/docker-web-ui/src ./src
 RUN npm run build
 
-FROM cgr.dev/chainguard/wolfi-base:latest@sha256:08fde33c72c0d405d41a7176291e445d12572ce9adc8fe494aa0be6e92f826a5
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:b21adfae7b9dbb0d111b082ad484b38ec007d86b3bdc5b67b2bdeafbeebb82d1
 
 RUN apk add --no-cache nginx wget
 
