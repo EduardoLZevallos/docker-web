@@ -18,7 +18,7 @@
     "test:unit": "node --experimental-strip-types --test tests/unit/*.test.ts"
   },
   "dependencies": {
-    "cytoscape": "^3.35.0",
+    "cytoscape": "^3.35.1",
     "ipaddr.js": "^2.5.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
